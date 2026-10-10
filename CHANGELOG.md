@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+- Windows PowerShell 5.1 CI for syntax, analyzer errors, regressions, AutoMap/launcher scenarios, and offline GUI smoke tests, using pinned Pester and analyzer dependencies. Preserve test logs and an NUnit XML report as artifacts; retain the separate SARIF scan and add manual workflow dispatch.
+
+### Changed
+- Document function-scoped analyzer exceptions for the native `net use` and `cmdkey` argument wrappers, allowing CI to reject analyzer errors without changing credential handling.
+
 ## [2.6.0] - 2026-09-29
 
 ### Added

@@ -2575,6 +2575,8 @@ function Invoke-NetUseQuery {
 }
 
 function Invoke-NetUseWithCredential {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
+        Justification='Internal net use boundary requires separate string arguments for explicit native credentials.')]
     param(
         [string]$DriveLetter,
         [string]$SharePath,
@@ -2640,6 +2642,8 @@ function Invoke-CmdKeyDelete {
 }
 
 function Invoke-CmdKeyAdd {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
+        Justification='Internal cmdkey boundary requires separate string arguments to preserve credential argument boundaries.')]
     param(
         [string]$Target,
         [string]$Username,

@@ -9,10 +9,14 @@
 
 .PARAMETER TestsPath
     Optional path to the Pester test file.
+
+.PARAMETER OutputPath
+    Optional path for an NUnit XML test report.
 #>
 
 param(
-    [string]$TestsPath = "$PSScriptRoot\Share_Manager.Tests.ps1"
+    [string]$TestsPath = "$PSScriptRoot\Share_Manager.Tests.ps1",
+    [string]$OutputPath
 )
 
 # Pester 3.4 exception assertions misbehave in modern PowerShell. Always test
@@ -26,7 +30,9 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
         exit 1
     }
     Write-Host "Running compatibility tests in Windows PowerShell 5.1 (invoked from PowerShell $($PSVersionTable.PSVersion))." -ForegroundColor Cyan
-    & $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -TestsPath $TestsPath
+    $compatibilityArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-TestsPath', $TestsPath)
+    if ($OutputPath) { $compatibilityArgs += @('-OutputPath', $OutputPath) }
+    & $windowsPowerShell @compatibilityArgs
     exit $LASTEXITCODE
 }
 
@@ -56,7 +62,14 @@ Write-Host "  Pester: $($pesterModule.Version)" -ForegroundColor Gray
 Write-Host "  Host  : PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))" -ForegroundColor Gray
 Write-Host "  Tests : $resolvedTests`n" -ForegroundColor Gray
 
-$results = Invoke-Pester -Script $resolvedTests -PassThru
+$pesterArgs = @{ Script = $resolvedTests; PassThru = $true }
+if ($OutputPath) {
+    $reportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    New-Item -ItemType Directory -Path (Split-Path -Parent $reportPath) -Force -ErrorAction Stop | Out-Null
+    $pesterArgs.OutputFile = $reportPath
+    $pesterArgs.OutputFormat = 'NUnitXml'
+}
+$results = Invoke-Pester @pesterArgs
 
 if (-not $results -or $results.TotalCount -eq 0) {
     Write-Host "[X] No regression tests ran." -ForegroundColor Red

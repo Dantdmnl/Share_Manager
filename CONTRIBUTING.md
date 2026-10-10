@@ -52,6 +52,8 @@ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Bypass
 
 ## Running Validation and Linting
 
+GitHub Actions runs these checks for pushes and pull requests to `main`, weekly, and on manual dispatch. The Windows job uses PowerShell 5.1, Pester 4.10.1, and PSScriptAnalyzer 1.25.0. It runs syntax checks, regressions, isolated AutoMap/launcher scenarios, and both offline GUI smoke tests. Test failures and analyzer errors fail the job; analyzer warnings remain visible in the diagnostics. The native `net use` and `cmdkey` argument wrappers have documented, function-scoped exceptions to the username/password parameter rule. Logs, analyzer diagnostics, and an NUnit XML regression report are uploaded for 14 days, including when checks fail. The separate analyzer job continues publishing SARIF results to GitHub code scanning.
+
 Run the comprehensive validation script:
 
 ```powershell
@@ -65,6 +67,8 @@ Direct invocation of `Debug/test_regression.ps1` from PowerShell 7 automatically
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Debug\test_regression.ps1
 ```
+
+To save a regression report, add `-OutputPath .\Debug\test-results\regression.xml`. Reports in `Debug/test-results/` are ignored by Git.
 
 Run isolated AutoMap startup and CMD launcher tests:
 
