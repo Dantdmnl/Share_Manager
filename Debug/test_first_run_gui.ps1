@@ -18,6 +18,9 @@ if (-not $definition) { throw 'First-run GUI choice function was not found.' }
 $themeDefinition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-GuiVisualStyle' }, $true)
 if (-not $themeDefinition) { throw 'GUI theme helper was not found.' }
 . ([scriptblock]::Create($themeDefinition.Extent.Text))
+$scalingDefinition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Enable-GuiFormScaling' }, $true)
+if (-not $scalingDefinition) { throw 'GUI scaling helper was not found.' }
+. ([scriptblock]::Create($scalingDefinition.Extent.Text))
 Set-GuiVisualStyle -Theme 'Modern'
 if ([System.Windows.Forms.Application]::VisualStyleState -ne [System.Windows.Forms.VisualStyles.VisualStyleState]::ClientAndNonClientAreasEnabled) {
     throw 'Modern visual style was not applied.'

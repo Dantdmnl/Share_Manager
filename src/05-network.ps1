@@ -1,0 +1,802 @@
+#region Network Checks and Mapping
+
+function ConvertTo-UncPathInput {
+    param([string]$Path)
+    $value = $Path.Trim()
+    if ($value.Length -ge 2 -and (($value[0] -eq '"' -and $value[$value.Length - 1] -eq '"') -or
+        ($value[0] -eq "'" -and $value[$value.Length - 1] -eq "'"))) {
+        $value = $value.Substring(1, $value.Length - 2).Trim()
+    }
+    $suggestion = $null
+    # Only repair the accidental backtick/separator before the server, never path components.
+    if ($value.StartsWith('\\`\')) { $suggestion = '\\' + $value.Substring(4) }
+    if ($value -and -not $value.StartsWith('\')) { $value = '\\' + $value }
+    [PSCustomObject]@{ Path = $value; Suggestion = $suggestion }
+}
+
+function Resolve-GuiUncPathInput {
+    param([string]$Path)
+    $inputPath = ConvertTo-UncPathInput -Path $Path
+    if ($inputPath.Suggestion) {
+        $answer = (Show-GuiMessage -Message ("There is a stray backtick and separator before the server name. Use this path instead?`n`n$($inputPath.Suggestion)") -Title ('Confirm Network Path') -Buttons 'YesNo' -Icon 'Question')
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return $null }
+        $inputPath.Path = $inputPath.Suggestion
+    }
+    $validation = Get-UncPathValidation -Path $inputPath.Path
+    if (-not $validation.Valid -and $validation.Suggestion) {
+        $answer = (Show-GuiMessage -Message ("$($validation.Message) Use this path instead?`n`n$($validation.Suggestion)") -Title ('Confirm Network Path') -Buttons 'YesNo' -Icon 'Question')
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { return $validation.Suggestion }
+        return $null
+    }
+    if (-not $validation.Valid) {
+        [void](Show-GuiMessage -Message ($validation.Message) -Title ('Invalid Network Path') -Buttons 'OK' -Icon 'Warning')
+        return $null
+    }
+    return $inputPath.Path
+}
+
+function Test-ValidUncPath {
+    <#
+    .SYNOPSIS
+        Validates UNC path format
+    .DESCRIPTION
+        Checks if path is a valid UNC format: \\server\share
+        Server name must be at least 2 characters, share name at least 1 character
+    #>
+    param ([string]$Path)
+    
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    
+    # Valid UNC: \\servername\sharename with optional subfolders
+    # Server: 2+ chars, Share: 1+ chars
+    if ($Path -notmatch '^\\\\([^\\]{2,})\\[^\\]+(\\[^\\]+)*\\?$') { return $false }
+    $server = $Matches[1]
+    if ($server -match '[\s/:*?"<>|]') { return $false }
+    if ($server.Contains('..')) { return $false }
+    if ($server -match '^[0-9.]+$' -and $server.Contains('.')) {
+        if ($server -notmatch '^(\d{1,3}\.){3}\d{1,3}$') { return $false }
+        foreach ($octet in $server.Split('.')) {
+            if ([int]$octet -gt 255) { return $false }
+        }
+    }
+    return $true
+}
+
+function Test-ShareOnline {
+    param ([string]$SharePath)
+    
+    # Validate UNC format first
+    if (-not (Test-ValidUncPath -Path $SharePath)) {
+        return $false
+    }
+    
+    if ($SharePath -match '^\\\\([^\\]+)\\') {
+        $shareHost = $Matches[1]
+    }
+    else {
+        return $false
+    }
+    try {
+        $reachable = Test-Connection -ComputerName $shareHost -Count 1 -Quiet -ErrorAction SilentlyContinue
+        if ($reachable) { return $true }
+    }
+    catch {
+        $reachable = $false
+    }
+
+    # Fallback for environments where ICMP is blocked: quick UNC probe with timeout.
+    $uncTimeout = Get-PreferenceValue -Name "UncProbeTimeoutSeconds" -Default 3 -AsInteger
+    if ($uncTimeout -lt 1) { $uncTimeout = 1 }
+    if ($uncTimeout -gt 30) { $uncTimeout = 30 }
+
+    $job = $null
+    try {
+        $job = Start-Job -ScriptBlock {
+            param($path)
+            Test-Path $path
+        } -ArgumentList $SharePath
+
+        $completed = Wait-Job -Job $job -Timeout $uncTimeout
+        if ($completed) {
+            $result = Receive-Job -Job $job -ErrorAction SilentlyContinue
+            return [bool]$result
+        }
+    }
+    catch {
+        return $false
+    }
+    finally {
+        if ($job) {
+            try { Stop-Job -Job $job -ErrorAction Stop | Out-Null } catch { }
+            try { Remove-Job -Job $job -Force | Out-Null } catch { }
+        }
+    }
+
+    return $false
+}
+
+function Test-DrivePath {
+    param([string]$DriveLetter)
+
+    return (Test-Path "$DriveLetter`:")
+}
+
+function Invoke-NetUseDelete {
+    param([string]$DriveLetter)
+
+    $output = cmd /c "net use `"${DriveLetter}:`" /delete /y" 2>&1
+    return [PSCustomObject]@{
+        Output = ($output | Out-String)
+        ExitCode = $LASTEXITCODE
+    }
+}
+
+function Invoke-NetUseQuery {
+    param([string]$DriveLetter)
+
+    return (net use "$DriveLetter`:" 2>&1 | Out-String)
+}
+
+function Invoke-NetUseWithCredential {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
+        Justification='Internal net use boundary requires separate string arguments for explicit native credentials.')]
+    param(
+        [string]$DriveLetter,
+        [string]$SharePath,
+        [string]$Username,
+        [string]$Password,
+        [string]$PersistentFlag,
+        [int]$TimeoutSeconds
+    )
+
+    $job = $null
+    try {
+        $job = Start-Job -ScriptBlock {
+            param($drive, $share, $username, $password, $flag)
+            $output = net use "$drive`:" $share /USER:$username $password $flag 2>&1
+            $exitCode = $LASTEXITCODE
+            [PSCustomObject]@{
+                Output = ($output | Out-String)
+                ExitCode = $exitCode
+            }
+        } -ArgumentList $DriveLetter, $SharePath, $Username, $Password, $PersistentFlag
+
+        $completed = Wait-Job -Job $job -Timeout $TimeoutSeconds
+        if ($completed) {
+            $jobResult = Receive-Job -Job $job -ErrorAction SilentlyContinue
+            if ($jobResult) {
+                return [PSCustomObject]@{
+                    Output = $jobResult.Output
+                    ExitCode = [int]$jobResult.ExitCode
+                }
+            }
+        }
+
+        return [PSCustomObject]@{
+            Output = "net use timed out after ${TimeoutSeconds}s"
+            ExitCode = 1460
+        }
+    }
+    catch {
+        return [PSCustomObject]@{
+            Output = "net use failed: $_"
+            ExitCode = 1
+        }
+    }
+    finally {
+        if ($job) {
+            try { Stop-Job -Job $job -ErrorAction Stop | Out-Null } catch { }
+            try { Remove-Job -Job $job -Force | Out-Null } catch { }
+        }
+    }
+}
+
+function Invoke-CmdKeyDelete {
+    param([string]$Target)
+
+    cmdkey /delete:$Target 2>&1 | Out-Null
+    return $LASTEXITCODE
+}
+
+function Invoke-CmdKeyAdd {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
+        Justification='Internal cmdkey boundary requires separate string arguments to preserve credential argument boundaries.')]
+    param(
+        [string]$Target,
+        [string]$Username,
+        [string]$Password
+    )
+
+    $cmdkeyArgs = @(('/add:' + $Target), ('/user:' + $Username), ('/pass:' + $Password))
+    $output = & cmdkey $cmdkeyArgs 2>&1
+    return [PSCustomObject]@{
+        Output = ($output | Out-String)
+        ExitCode = $LASTEXITCODE
+    }
+}
+
+function Get-CredentialTargetsForSharePath {
+    param([string]$SharePath)
+
+    if ($SharePath -match '^\\\\([^\\]+)') {
+        $server = $Matches[1]
+        return @($server, "\\$server") | Sort-Object -Unique
+    }
+    return @($SharePath)
+}
+
+function Connect-NetworkShare {
+    param (
+        [string]$SharePath,
+        [string]$DriveLetter,
+        [System.Management.Automation.PSCredential]$Credential,
+        [switch]$Silent,
+        [switch]$ReturnStatus
+    )
+
+    # Get preferences using helper functions
+    $persistent = Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean
+    $autoUnmap = Get-PreferenceValue -Name "UnmapOldMapping" -Default $false -AsBoolean
+    $persistentFlag = if ($persistent) { "/PERSISTENT:YES" } else { "/PERSISTENT:NO" }
+
+    if (Test-DrivePath -DriveLetter $DriveLetter) {
+        # Auto-unmap if preference is set
+        if ($autoUnmap) {
+            try {
+                Invoke-NetUseDelete -DriveLetter $DriveLetter | Out-Null
+                if (-not $Silent -and -not $UseGUI) {
+                    Write-Host "  Unmapped existing drive $DriveLetter" -ForegroundColor Gray
+                }
+            } catch {
+                Write-ActionLog -Message "Auto-unmap failed for drive ${DriveLetter}: $($_)" -Level 'WARN' -Category 'Mapping' -OncePerSeconds 60
+            }
+        } else {
+            if ($UseGUI -and -not $Silent) {
+                [void](Show-GuiMessage -Message ("Drive $DriveLetter is already in use.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
+            }
+            elseif (-not $UseGUI) {
+                Write-Host "Drive $DriveLetter is already mapped. Unmap it first." -ForegroundColor Yellow
+            }
+            if ($ReturnStatus) {
+                return @{ Success = $false; ErrorType = "DriveInUse"; ErrorMessage = "Drive already mapped" }
+            }
+            return
+        }
+    }
+
+    if (-not (Test-ShareOnline -SharePath $SharePath)) {
+        if ($UseGUI -and -not $Silent) {
+            [void](Show-GuiMessage -Message ("Share host not reachable. Skipping mapping.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
+        }
+        elseif (-not $UseGUI) {
+            Write-Host "Share host not reachable. Skipping mapping." -ForegroundColor Yellow
+        }
+        Write-ActionLog -Message "Skipped mapping $DriveLetter -> $SharePath (offline)" -Level DEBUG
+        if ($ReturnStatus) {
+            return @{ Success = $false; ErrorType = "Offline"; ErrorMessage = "Share host not reachable" }
+        }
+        return
+    }
+
+    $target = $null
+    $plainPassword = $null
+    try {
+        $user = $Credential.UserName
+        $bstrPtr = [IntPtr]::Zero
+
+        try {
+            # Securely extract password for mapping command.
+            $bstrPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Credential.Password)
+            $plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstrPtr)
+        }
+        finally {
+            # CRITICAL: Always zero and free the BSTR to prevent password leaks.
+            if ($bstrPtr -ne [IntPtr]::Zero) {
+                [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstrPtr)
+            }
+        }
+
+        if ($persistent) {
+            $credentialTargets = @(Get-CredentialTargetsForSharePath -SharePath $SharePath)
+
+            foreach ($target in $credentialTargets) {
+                # Matching usernames do not establish that the stored password is current.
+                $cmdkeyResult = Invoke-CmdKeyAdd -Target $target -Username $user -Password $plainPassword
+                if ($cmdkeyResult.ExitCode -ne 0) {
+                    Write-ActionLog -Message "Credential Manager update failed (exit code: $($cmdkeyResult.ExitCode)); continuing with supplied mapping credentials" -Level WARN -Category 'Credentials'
+                }
+            }
+        }
+        
+        $netUseTimeout = Get-PreferenceValue -Name "NetUseTimeoutSeconds" -Default 15 -AsInteger
+        if ($netUseTimeout -lt 5) { $netUseTimeout = 5 }
+        if ($netUseTimeout -gt 120) { $netUseTimeout = 120 }
+
+        # Enhanced retry logic with exponential backoff
+        $maxAttempts = $script:MAX_CONNECTION_RETRIES
+        $mapped = $false
+        $lastError = $null
+        
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            if ($attempt -gt 1) {
+                $backoff = [math]::Pow($script:CONNECTION_RETRY_BACKOFF_BASE, $attempt - 1)  # 2s, 4s, 8s
+                Write-ActionLog -Message "Retry attempt $attempt/$maxAttempts after ${backoff}s delay" -Level DEBUG -Category 'Mapping'
+                Start-Sleep -Seconds $backoff
+            }
+            
+            $netResult = $null
+            $netExitCode = 1
+
+            $netUseResult = Invoke-NetUseWithCredential `
+                -DriveLetter $DriveLetter `
+                -SharePath $SharePath `
+                -Username $user `
+                -Password $plainPassword `
+                -PersistentFlag $persistentFlag `
+                -TimeoutSeconds $netUseTimeout
+            $netResult = $netUseResult.Output
+            $netExitCode = [int]$netUseResult.ExitCode
+
+            if ($netExitCode -eq 0) {
+                $mapped = $true
+                break
+            } else {
+                $lastError = $netResult | Out-String
+                
+                # Classify error for better diagnostics
+                $errorType = "Unknown"
+                if ($lastError -match "1326|Logon failure") { $errorType = "Authentication" }
+                elseif ($lastError -match "53|network path") { $errorType = "PathNotFound" }
+                elseif ($lastError -match "67|network name") { $errorType = "InvalidPath" }
+                elseif ($lastError -match "1219|multiple connections") { $errorType = "MultipleConnections" }
+                elseif ($lastError -match "85|local device.*in use") { $errorType = "DriveInUse" }
+                elseif ($lastError -match "1203|1231|network busy|timeout") { $errorType = "NetworkTimeout" }
+                
+                Write-ActionLog -Message "Mapping attempt $attempt failed: $errorType" -Level WARN -Category 'Mapping' -Data @{ 
+                    attempt = $attempt
+                    errorType = $errorType
+                    exitCode = $netExitCode
+                }
+            }
+        }
+
+        if ($mapped) {
+            # Verify connection by checking net use output matches expected share path
+            $verified = $false
+            try {
+                $netUseOutput = Invoke-NetUseQuery -DriveLetter $DriveLetter
+                if ($netUseOutput -match "Remote name\s+(.+)") {
+                    $remotePath = $Matches[1].Trim()
+                    if ($remotePath -eq $SharePath) {
+                        $verified = $true
+                        Write-ActionLog -Message "Connection verified: $DriveLetter -> $SharePath" -Level DEBUG -Category 'Mapping'
+                    } else {
+                        Write-ActionLog -Message "Connection mismatch: Expected $SharePath, got $remotePath" -Level WARN -Category 'Mapping'
+                    }
+                }
+            } catch {
+                Write-ActionLog -Message "Connection verification failed: $_" -Level WARN -Category 'Mapping'
+            }
+            
+            # Update connection statistics
+            try {
+                $config = Get-CachedConfig -Force
+                $shareObj = $config.Shares | Where-Object { $_.DriveLetter -eq $DriveLetter }
+                if ($shareObj) {
+                    # Increment connection count
+                    if (-not $shareObj.PSObject.Properties['ConnectionCount']) {
+                        $shareObj | Add-Member -MemberType NoteProperty -Name ConnectionCount -Value 1
+                    } else {
+                        $shareObj.ConnectionCount++
+                    }
+                    
+                    # Clear last error
+                    if ($shareObj.PSObject.Properties['LastError']) {
+                        $shareObj.LastError = $null
+                    }
+                    
+                    Save-AllShares -Config $config | Out-Null
+                    
+                    # Record to history
+                    Add-ConnectionHistory -ShareId $shareObj.Id -ShareName $shareObj.Name -Action "Connect" -Result "Success"
+                }
+            } catch {
+                Write-ActionLog -Message "Failed to update connection stats: $_" -Level DEBUG -Category 'Mapping'
+            }
+            
+            # Sync drive label
+            try {
+                $syncLabel = Get-PreferenceValue -Name "SyncShareNameToDriveLabel" -Default $true -AsBoolean
+                if ($syncLabel) {
+                    $cfg = Get-CachedConfig
+                    $shareObj = $null
+                    if ($cfg -and $cfg.Shares) {
+                        $shareObj = $cfg.Shares | Where-Object { $_.DriveLetter -eq $DriveLetter }
+                    }
+                    $label = if ($shareObj -and $shareObj.Name) { $shareObj.Name } else { $null }
+                    if ($label) {
+                        Set-MappedDriveLabel -DriveLetter $DriveLetter -SharePath $SharePath -Label $label
+                    }
+                }
+            } catch {
+                Write-ActionLog -Message "Failed to sync drive label for $DriveLetter - $_" -Level WARN -Category 'Mapping'
+            }
+
+            Write-ActionLog -Message "Mapped $DriveLetter to $SharePath" -Level INFO -Category 'Mapping'
+            
+            if ($ReturnStatus) {
+                return @{ Success = $true; ErrorType = $null; Verified = $verified }
+            }
+        }
+        else {
+            # Classify final error for user message
+            $errorMsg = "Connection failed after $maxAttempts attempts. Check path and credentials."
+            $errorType = "Unknown"
+            if ($lastError -match "1326|Logon failure") { 
+                $errorMsg = "Authentication failed. Verify username and password are correct." 
+                $errorType = "Authentication"
+            }
+            elseif ($lastError -match "53|network path") { 
+                $errorMsg = "Network path not found. Verify the share path is correct and accessible." 
+                $errorType = "PathNotFound"
+            }
+            elseif ($lastError -match "67|network name") { 
+                $errorMsg = "Invalid network path format. Check UNC path syntax." 
+                $errorType = "InvalidPath"
+            }
+            elseif ($lastError -match "1219|multiple connections") { 
+                $errorMsg = "Multiple connections to server not allowed with different credentials. Disconnect other shares from this server first." 
+                $errorType = "MultipleConnections"
+            }
+            elseif ($lastError -match "85|local device.*in use") { 
+                $errorMsg = "Drive letter already in use by another resource." 
+                $errorType = "DriveInUse"
+            }
+            elseif ($lastError -match "1203|1231|network busy|timeout") {
+                $errorMsg = "Network timeout or server busy. Verify server is online and try again."
+                $errorType = "NetworkTimeout"
+            }
+            
+            if ($UseGUI -and -not $Silent) {
+                [void](Show-GuiMessage -Message ($errorMsg) -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+            }
+            elseif (-not $UseGUI -and -not $Silent) {
+                Write-Host "Failed to map drive: $errorMsg" -ForegroundColor Red
+            }
+            Write-ActionLog -Message "Failed mapping $DriveLetter -> $SharePath after $maxAttempts attempts" -Level ERROR -Category 'Mapping' -Data @{ 
+                drive = $DriveLetter
+                share = $SharePath
+                attempts = $maxAttempts
+                lastError = $lastError
+                netUseOutput = $lastError
+            }
+            
+            # Record failure in share metadata
+            try {
+                $config = Get-CachedConfig -Force
+                $shareObj = $config.Shares | Where-Object { $_.DriveLetter -eq $DriveLetter }
+                if ($shareObj) {
+                    if (-not $shareObj.PSObject.Properties['LastError']) {
+                        $shareObj | Add-Member -MemberType NoteProperty -Name LastError -Value $errorMsg
+                    } else {
+                        $shareObj.LastError = $errorMsg
+                    }
+                    Save-AllShares -Config $config | Out-Null
+                    
+                    # Record to history
+                    Add-ConnectionHistory -ShareId $shareObj.Id -ShareName $shareObj.Name -Action "Connect" -Result "Failed" -ErrorMessage $errorMsg
+                }
+            } catch {
+                Write-ActionLog -Message "Failed to update error status: $_" -Level DEBUG -Category 'Mapping'
+            }
+            
+            if ($ReturnStatus) {
+                return @{ Success = $false; ErrorType = $errorType; ErrorMessage = $errorMsg }
+            }
+        }
+    }
+    catch {
+        if ($UseGUI -and -not $Silent) {
+            [void](Show-GuiMessage -Message ("Error during mapping:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+        }
+        elseif (-not $UseGUI -and -not $Silent) {
+            Write-Host "Error during mapping: $_" -ForegroundColor Red
+        }
+        Write-ActionLog -Message "Error during mapping: $_" -Level ERROR -Category 'Mapping' -Data @{ error = ("$_") }
+        
+        if ($ReturnStatus) {
+            return @{ Success = $false; ErrorType = "Exception"; ErrorMessage = "$_" }
+        }
+    }
+    finally {
+        $plainPassword = $null
+    }
+}
+
+function Disconnect-NetworkShare {
+    param (
+        [string]$DriveLetter,
+        [switch]$Silent,
+        [switch]$ReturnStatus
+    )
+    try {
+        # Get preferences using helper function
+        $persistent = Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean
+        $sharePath = $null
+        
+        # Try to get sharePath from multi-config
+        $multiCfg = Get-CachedConfig
+        if ($multiCfg) {
+            $share = $multiCfg.Shares | Where-Object { $_.DriveLetter -eq $DriveLetter }
+            if ($share) {
+                $sharePath = $share.SharePath
+            }
+        } else {
+            # Fallback to legacy config
+            $cfg = Import-ShareConfig
+            if ($cfg) {
+                $persistent = [bool]$cfg.Preferences.PersistentMapping
+                $sharePath = $cfg.SharePath
+            }
+        }
+        $netUseResult = Invoke-NetUseDelete -DriveLetter $DriveLetter
+        $netUseExitCode = if ($netUseResult.PSObject.Properties['ExitCode']) { [int]$netUseResult.ExitCode } else { [int]$netUseResult }
+        $netUseOutput = if ($netUseResult.PSObject.Properties['Output']) { [string]$netUseResult.Output } else { "" }
+
+        if ($netUseExitCode -eq 0) {
+            # If persistent, remove credentials from Credential Manager
+                if ($persistent -and $sharePath) {
+                foreach ($target in @(Get-CredentialTargetsForSharePath -SharePath $sharePath)) {
+                    Invoke-CmdKeyDelete -Target $target | Out-Null
+                }
+            }
+            # Regenerate or remove logon script based on current preference
+            if ($persistent) { Install-LogonScript -Silent:$Silent } else { Remove-LogonScript -Silent:$Silent }
+            if ($UseGUI -and -not $Silent) {
+                [void](Show-GuiMessage -Message ("Drive $DriveLetter unmapped.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
+            }
+            elseif (-not $UseGUI -and -not $Silent) {
+                Write-Host "Drive $DriveLetter unmapped." -ForegroundColor Green
+            }
+            Write-ActionLog -Message "Unmapped $DriveLetter" -Category 'Mapping'
+            if ($ReturnStatus) {
+                return @{ Success = $true; ErrorType = $null; ErrorMessage = $null }
+            }
+        }
+        elseif (-not (Test-ShareConnection -DriveLetter $DriveLetter)) {
+            if ($UseGUI -and -not $Silent) {
+                [void](Show-GuiMessage -Message ("Drive $DriveLetter not mapped.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
+            }
+            elseif (-not $UseGUI -and -not $Silent) {
+                Write-Host "Drive $DriveLetter not mapped." -ForegroundColor Yellow
+            }
+            if ($ReturnStatus) {
+                return @{ Success = $false; ErrorType = "NotMapped"; ErrorMessage = "Drive not mapped" }
+            }
+        }
+        else {
+            if ($UseGUI -and -not $Silent) {
+                [void](Show-GuiMessage -Message ("Failed to unmap drive.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+            }
+            elseif (-not $UseGUI -and -not $Silent) {
+                Write-Host "Failed to unmap drive." -ForegroundColor Red
+            }
+            Write-ActionLog -Message "Failed unmapping $DriveLetter" -Level ERROR -Category 'Mapping' -Data @{ exitCode = $netUseExitCode; output = $netUseOutput }
+            if ($ReturnStatus) {
+                return @{ Success = $false; ErrorType = "NetUseFailed"; ErrorMessage = "net use delete failed with exit code $netUseExitCode"; Output = $netUseOutput }
+            }
+        }
+    }
+    catch {
+        if ($UseGUI -and -not $Silent) {
+            [void](Show-GuiMessage -Message ("Error during unmapping:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+        }
+        elseif (-not $UseGUI -and -not $Silent) {
+            Write-Host "Error during unmapping: $_" -ForegroundColor Red
+        }
+        Write-ActionLog -Message "Error during unmapping: $_" -Level ERROR -Category 'Mapping' -Data @{ error = ("$_") }
+        if ($ReturnStatus) {
+            return @{ Success = $false; ErrorType = "Exception"; ErrorMessage = "$_" }
+        }
+    }
+}
+
+function Set-MappedDriveLabel {
+    <#
+    .SYNOPSIS
+        Sets the Explorer display label for a mapped network drive.
+    .DESCRIPTION
+        Updates HKCU MountPoints2 registry keys so that the mapped drive (and its
+        underlying UNC path) display a friendly name matching the Share Name.
+        Safe, user-scope only. Errors are logged as WARN and do not interrupt flow.
+    .PARAMETER DriveLetter
+        The drive letter (single character) without colon, e.g., 'Z'
+    .PARAMETER SharePath
+        The UNC path, e.g., \\server\share
+    .PARAMETER Label
+        The desired display label (typically the Share Name)
+    #>
+    param(
+        [Parameter(Mandatory)][ValidatePattern('^[A-Za-z]$')][string]$DriveLetter,
+        [Parameter()][string]$SharePath,
+        [Parameter(Mandatory)][string]$Label
+    )
+    try {
+        if ([string]::IsNullOrWhiteSpace($Label)) { return }
+        $baseKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2'
+
+        # Set label on UNC mount key if possible
+        $uncKeyName = $null
+        if ($SharePath -and $SharePath -match '^\\\\([^\\]+)\\([^\\]+)') {
+            $server = $Matches[1]; $share = $Matches[2]
+            $uncKeyName = "##$server#$share"
+        }
+        if ($uncKeyName) {
+            $uncKey = Join-Path $baseKey $uncKeyName
+            if (-not (Test-Path $uncKey)) { New-Item -Path $uncKey -Force | Out-Null }
+            New-ItemProperty -Path $uncKey -Name '_LabelFromReg' -Value $Label -PropertyType String -Force | Out-Null
+        }
+
+        # Also set per-letter key to improve reliability
+        $dl = $DriveLetter.ToUpper()
+        $driveKey = Join-Path $baseKey $dl
+        if (-not (Test-Path $driveKey)) { New-Item -Path $driveKey -Force | Out-Null }
+        New-ItemProperty -Path $driveKey -Name '_LabelFromReg' -Value $Label -PropertyType String -Force | Out-Null
+
+        Write-ActionLog -Message "Set Explorer label for drive $dl to '$Label'" -Level DEBUG -Category 'Mapping'
+    } catch {
+        Write-ActionLog -Message "Failed to set Explorer label for drive $DriveLetter - $_" -Level WARN -Category 'Mapping'
+    }
+}
+
+function Invoke-LogFileOpen {
+    param(
+        [ValidateSet('text','events','folder')] [string]$Target = 'text',
+        [switch]$Prompt
+    )
+
+    # If CLI and no explicit target, offer a quick choice
+    if (-not $UseGUI -and ($Prompt -or -not $PSBoundParameters.ContainsKey('Target'))) {
+        Write-Host "Open which log?" -ForegroundColor Cyan
+        Write-Host "  1) Human-readable log (Share_Manager.log)" -ForegroundColor Gray
+        Write-Host "  2) Structured events (Share_Manager.events.jsonl)" -ForegroundColor Gray
+        Write-Host "  3) Logs folder" -ForegroundColor Gray
+        $sel = Read-CliPrompt "Choose (1-3) [1]"
+        if ([string]::IsNullOrWhiteSpace($sel)) { $Target = 'text' }
+        elseif ($sel -eq '2') { $Target = 'events' }
+        elseif ($sel -eq '3') { $Target = 'folder' }
+        else { $Target = 'text' }
+    }
+
+    if ($Target -eq 'folder') {
+        try {
+            if (-not (Test-Path $baseFolder)) { New-Item -Path $baseFolder -ItemType Directory -Force | Out-Null }
+            Start-Process -FilePath $baseFolder -ErrorAction Stop
+            Write-ActionLog -Message "Opened logs folder" -Level DEBUG -Category 'Log'
+        } catch {
+            if ($UseGUI) {
+                [void](Show-GuiMessage -Message ("Unable to open logs folder:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+            } else {
+                Write-Host "Unable to open logs folder: $_" -ForegroundColor Red
+            }
+            Write-ActionLog -Message "Failed to open logs folder: $_" -Level ERROR -Category 'Log' -Data @{ error = ("$_") }
+        }
+        return
+    }
+
+    $pathToOpen = if ($Target -eq 'events') { $eventsPath } else { $logPath }
+
+    if (-not (Test-Path $pathToOpen)) {
+        try {
+            New-Item -Path $pathToOpen -ItemType File -Force | Out-Null
+        }
+        catch {
+            if ($UseGUI) {
+                [void](Show-GuiMessage -Message ("Failed to create log file:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+            }
+            else {
+                Write-Host "Failed to create log file: $_" -ForegroundColor Red
+            }
+            return
+        }
+    }
+    try {
+        Start-Process -FilePath $pathToOpen -ErrorAction Stop
+        $what = (Split-Path $pathToOpen -Leaf)
+        Write-ActionLog -Message "Opened log file: $what" -Level DEBUG -Category 'Log'
+    }
+    catch {
+        if ($UseGUI) {
+            [void](Show-GuiMessage -Message ("Unable to open log file:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
+        }
+        else {
+            Write-Host "Unable to open log file: $_" -ForegroundColor Red
+        }
+        Write-ActionLog -Message "Failed to open log file: $_" -Level ERROR -Category 'Log' -Data @{ error = ("$_") }
+    }
+}
+
+function Get-LogEvents {
+    <#
+    .SYNOPSIS
+        Query and filter JSONL structured log events.
+    .DESCRIPTION
+        Reads Share_Manager.events.jsonl and filters events by category, level, time range, or session.
+        Returns PowerShell objects for further processing or formatted display.
+    .PARAMETER Category
+        Filter by category (Config, Credentials, BackupRestore, Migration, Mapping, Log, Startup, AutoMap).
+    .PARAMETER Level
+        Filter by severity level (DEBUG, INFO, WARN, ERROR).
+    .PARAMETER Last
+        Return only the last N events (after other filters applied).
+    .PARAMETER Since
+        Return events since this DateTime.
+    .PARAMETER SessionId
+        Filter by specific session ID (GUID).
+    .PARAMETER Format
+        Display format: 'Table' (default), 'List', or 'Raw' (JSON objects).
+    .EXAMPLE
+        Get-LogEvents -Category Mapping -Level ERROR -Last 10
+        Get-LogEvents -Since (Get-Date).AddHours(-1) -Format List
+    #>
+    param(
+        [string]$Category,
+        [ValidateSet('DEBUG','INFO','WARN','ERROR')] [string]$Level,
+        [int]$Last,
+        [DateTime]$Since,
+        [string]$SessionId,
+        [ValidateSet('Table','List','Raw')] [string]$Format = 'Table'
+    )
+
+    if (-not (Test-Path $eventsPath)) {
+        Write-Host "No events log found at: $eventsPath" -ForegroundColor Yellow
+        return
+    }
+
+    try {
+        $events = Get-Content -Path $eventsPath -Encoding UTF8 | ForEach-Object {
+            try { $_ | ConvertFrom-Json } catch { $null }
+        } | Where-Object { $_ -ne $null }
+
+        if ($Category) {
+            $events = $events | Where-Object { $_.category -eq $Category }
+        }
+        if ($Level) {
+            $events = $events | Where-Object { $_.level -eq $Level }
+        }
+        if ($SessionId) {
+            $events = $events | Where-Object { $_.sessionId -eq $SessionId }
+        }
+        if ($Since) {
+            $events = $events | Where-Object { 
+                try { [DateTime]::Parse($_.ts) -ge $Since } catch { $false }
+            }
+        }
+        if ($Last -gt 0) {
+            $events = $events | Select-Object -Last $Last
+        }
+
+        if ($events.Count -eq 0) {
+            Write-Host "No events matched the filters." -ForegroundColor Yellow
+            return
+        }
+
+        switch ($Format) {
+            'Raw' { 
+                return $events 
+            }
+            'List' {
+                $events | Format-List ts, level, category, msg, sessionId, data
+            }
+            'Table' {
+                $events | Select-Object @{N='Time';E={$_.ts}}, level, category, @{N='Message';E={$_.msg}} | Format-Table -AutoSize
+            }
+        }
+    }
+    catch {
+        Write-Host "Error reading events log: $_" -ForegroundColor Red
+        Write-ActionLog -Message "Failed to query log events: $_" -Level ERROR -Category 'Log' -Data @{ error = ("$_") }
+    }
+}
+
+#endregion

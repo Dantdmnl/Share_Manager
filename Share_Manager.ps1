@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.6.0
+    2.7.0
 
 .NOTES
     - No administrator permissions required
@@ -60,12 +60,16 @@
 param(
     [string]$StartupMode,
     [switch]$CleanupData,
-    [switch]$ApplyCleanup
+    [switch]$ApplyCleanup,
+    # Internal: run by the updater with the new script to refresh generated files.
+    [switch]$PostUpdate,
+    # Internal: stay in this PowerShell host instead of moving the GUI to PowerShell 7.
+    [switch]$NoHostSwitch
 )
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.6.0'
+$version        = '2.7.0'
 $author         = 'Dantdmnl'
 $script:ApplicationPath = $PSCommandPath
 
@@ -76,9 +80,7 @@ $script:LOG_ROTATION_DAYS = 30
 $script:LOG_ROTATION_SIZE_MB = 5
 $script:CONNECTION_RETRY_BACKOFF_BASE = 2  # Exponential backoff base (2^n seconds)
 $script:CONNECTION_HISTORY_MAX = 100  # Maximum connection history entries
-$script:HEALTH_CHECK_INTERVAL_SECONDS = 300  # 5 minutes
-$script:CONNECTION_TIMEOUT_SECONDS = 5  # Timeout for connection tests
-$script:ENABLE_AUTO_RECONNECT = $false  # Set to $true to enable automatic reconnection
+$script:KEEP_CONNECTED_INTERVAL_SECONDS = 120  # "Reconnect dropped drives" check while the GUI is open
 
 $baseFolder     = Join-Path $env:APPDATA "Share_Manager"
 if (-not (Test-Path $baseFolder)) {
@@ -143,8 +145,7 @@ function New-DefaultSharesConfig {
             UnmapOldMapping   = $true
             PreferredMode     = "Prompt"
             PersistentMapping = $false
-            AutoReconnect     = $true
-            ReconnectInterval = 300
+            KeepConnected     = $false
             Theme             = "Classic"
             SyncShareNameToDriveLabel = $true
             UncProbeTimeoutSeconds = 3
@@ -154,10 +155,19 @@ function New-DefaultSharesConfig {
 }
 
 $script:UseGUI = $false
+# WinForms or Fluent (WPF, PowerShell 7.5+); set when the GUI starts.
+$script:GuiFlavor = 'WinForms'
+$script:PowerShell7InstalledThisSession = $false
+# Background runner for GUI network work (see Invoke-GuiRunner). 'Inline' runs work on the GUI thread.
+$script:GuiRunner = $null
+$script:GuiRunnerMode = 'Background'
+$script:GuiRunnerDepth = 0
+$script:GuiBusyChanged = $null
+$script:GuiBulkOperationInProgress = $false
 
 #endregion
 
-#region Helper Functions: InputBox, Logging, Config & Credential Key
+#region Updates, Data Cleanup and Logging
 
 function ConvertTo-ShareManagerReleaseInfo {
     param([Parameter(Mandatory=$true)]$Release)
@@ -282,48 +292,54 @@ function Invoke-ShareManagerUpdateTask {
     }
 
     # Only updater functions enter the worker; application startup and credentials stay out.
-    $definitions = foreach ($name in @('ConvertTo-ShareManagerReleaseInfo', 'Get-ShareManagerRelease', 'Get-ShareManagerScriptVersion', 'Install-ShareManagerUpdate')) {
-        "function $name {`n$((Get-Command $name -CommandType Function).Definition)`n}"
-    }
-    $worker = [PowerShell]::Create()
-    $dialog = New-Object System.Windows.Forms.Form
-    $timer = New-Object System.Windows.Forms.Timer
-    try {
-        $dialog.Text = 'Share Manager Update'
-        $dialog.ClientSize = New-Object System.Drawing.Size(460, 95)
-        $dialog.FormBorderStyle = 'FixedDialog'
-        $dialog.StartPosition = 'CenterScreen'
-        $dialog.ControlBox = $false
-        $label = New-Object System.Windows.Forms.Label
-        $label.Dock = 'Top'
-        $label.Height = 50
-        $label.TextAlign = 'MiddleCenter'
-        $label.Text = if ($Operation -eq 'Check') { 'Checking GitHub for updates...' } else { 'Downloading and verifying the update...' }
-        $progress = New-Object System.Windows.Forms.ProgressBar
-        $progress.Dock = 'Bottom'
-        $progress.Style = 'Marquee'
-        $dialog.Controls.AddRange(@($label, $progress))
-        $null = $worker.AddScript($definitions -join "`n")
-        $null = $worker.AddScript({
+    $message = if ($Operation -eq 'Check') { 'Checking GitHub for updates...' } else { 'Downloading and verifying the update...' }
+    return Invoke-GuiBackgroundTask -Title 'Share Manager Update' -Message $message `
+        -FunctionName @('ConvertTo-ShareManagerReleaseInfo', 'Get-ShareManagerRelease', 'Get-ShareManagerScriptVersion', 'Install-ShareManagerUpdate') `
+        -ScriptBlock {
             param($operation, $release, $path)
             $ErrorActionPreference = 'Stop'
             if ($operation -eq 'Check') { Get-ShareManagerRelease }
             else { Install-ShareManagerUpdate -Release $release -CurrentScriptPath $path }
-        }).AddArgument($Operation).AddArgument($Release).AddArgument($script:ApplicationPath)
-        $pending = $worker.BeginInvoke()
-        $timer.Interval = 100
-        $timer.Add_Tick({ if ($pending.IsCompleted) { $timer.Stop(); $dialog.Close() } })
-        $timer.Start()
-        $null = $dialog.ShowDialog()
-        $result = $worker.EndInvoke($pending)
-        if ($worker.HadErrors) { throw $worker.Streams.Error[0] }
-        return $result
+        } -ArgumentList @($Operation, $Release, $script:ApplicationPath)
+}
+
+function Start-HiddenProcess {
+    param([Parameter(Mandatory = $true)][string]$FilePath, [string]$ArgumentList)
+    return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -PassThru -ErrorAction Stop)
+}
+
+function Invoke-ShareManagerPostUpdate {
+    <# .SYNOPSIS
+        Runs the newly installed script with -PostUpdate so files it generates (such as the AutoMap
+        logon script) match the new version even before Share Manager restarts. Returns $true on success.
+    #>
+    param([string]$ScriptPath = $script:ApplicationPath, [int]$TimeoutSeconds = 60)
+    try {
+        $arguments = Get-ShareManagerLaunchArguments -ScriptPath $ScriptPath -PostUpdate
+        $process = Start-HiddenProcess -FilePath (Get-PowerShellHostPath) -ArgumentList $arguments
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            Write-ActionLog -Message "Post-update maintenance did not finish within $TimeoutSeconds seconds" -Level WARN -Category 'Update'
+            return $false
+        }
+        if ($process.ExitCode -ne 0) {
+            Write-ActionLog -Message "Post-update maintenance exited with code $($process.ExitCode)" -Level WARN -Category 'Update'
+            return $false
+        }
+        Write-ActionLog -Message 'Post-update maintenance completed' -Category 'Update'
+        return $true
+    } catch {
+        Write-ActionLog -Message "Post-update maintenance failed: $_" -Level WARN -Category 'Update'
+        return $false
     }
-    finally {
-        $timer.Stop()
-        $timer.Dispose()
-        $dialog.Dispose()
-        $worker.Dispose()
+}
+
+function Invoke-ShareManagerPostUpdateTask {
+    <# .SYNOPSIS
+        Entry point for -PostUpdate: refreshes generated files without user interaction.
+    #>
+    Write-ActionLog -Message "Post-update maintenance for v$version" -Category 'Update'
+    if (Get-PreferenceValue -Name 'PersistentMapping' -Default $false -AsBoolean) {
+        Install-LogonScript -Silent
     }
 }
 
@@ -339,9 +355,9 @@ function Update-ShareManager {
         if ([version]$release.Version -le [version]$version) {
             $message = "No newer stable release. Running: $version; latest release: $($release.Version)."
         } else {
-            $question = "Install Share Manager $($release.Version)?`n`nCurrent version: $version`nRelease notes: $($release.ReleaseUrl)`n`nThis replaces the script file and keeps a backup beside it. Local script edits will be replaced. Restart afterward to use the update."
+            $question = "Install Share Manager $($release.Version)?`n`nCurrent version: $version`nRelease notes: $($release.ReleaseUrl)`n`nThis replaces the script file and keeps a backup beside it. Local script edits will be replaced."
             if ($UseGUI) {
-                $approved = [System.Windows.Forms.MessageBox]::Show($question, 'Share Manager Update', 'YesNo', 'Question', 'Button2') -eq 'Yes'
+                $approved = (Show-GuiMessage -Message $question -Title 'Share Manager Update' -Buttons YesNo -Icon Question -DefaultButton Second -YesText 'Install' -NoText 'Not now') -eq 'Yes'
             } else {
                 Write-Host $question
                 $approved = (Read-CliPrompt 'Install update? [y/N]').Trim() -ieq 'y'
@@ -349,26 +365,45 @@ function Update-ShareManager {
             if (-not $approved) { return }
             if (-not $UseGUI) { Write-Host 'Downloading and verifying the update...' -ForegroundColor Cyan }
             $installed = Invoke-ShareManagerUpdateTask -Operation Install -Release $release -UseGUI:$UseGUI
-            $message = "Installed $($installed.Version). Close and reopen Share Manager to use it.`nBackup: $($installed.BackupPath)"
+            # The new script refreshes files it generates (AutoMap logon script) right away.
+            $maintained = Invoke-ShareManagerPostUpdate
+            $note = if ($maintained) { '' } else { "`nGenerated files refresh on the next start." }
+            $restartQuestion = "Installed $($installed.Version).$note`nBackup: $($installed.BackupPath)`n`nRestart Share Manager now to use it?"
+            if ($UseGUI) {
+                $restart = (Show-GuiMessage -Message $restartQuestion -Title 'Share Manager Update' -Buttons YesNo -Icon Information -YesText 'Restart now' -NoText 'Later') -eq 'Yes'
+                if ($restart) { Restart-ShareManagerGui }
+            } else {
+                Write-Host $restartQuestion -ForegroundColor Green
+                $restartAnswer = try { [string](Read-CliPrompt 'Restart now? [Y/n]') } catch [System.OperationCanceledException] { 'n' }
+                if ($restartAnswer.Trim() -notin @('n', 'N')) {
+                    Write-ActionLog -Message "Restarting CLI after update to $($installed.Version)" -Category 'Update'
+                    & (Get-PowerShellHostPath) -NoProfile -ExecutionPolicy Bypass -File $script:ApplicationPath -StartupMode CLI
+                    exit
+                }
+            }
+            return
         }
-        if ($UseGUI) { [System.Windows.Forms.MessageBox]::Show($message, 'Share Manager Update', 'OK', 'Information') | Out-Null }
+        if ($UseGUI) { [void](Show-GuiMessage -Message $message -Title 'Share Manager Update') }
         else { Write-Host $message -ForegroundColor Green }
     }
     catch {
         $message = "Update failed: $($_.Exception.Message)`nYou can retry or download manually: https://github.com/Dantdmnl/Share_Manager/releases"
-        if ($UseGUI) { [System.Windows.Forms.MessageBox]::Show($message, 'Share Manager Update', 'OK', 'Error') | Out-Null }
+        if ($UseGUI) { [void](Show-GuiMessage -Message $message -Title 'Share Manager Update' -Icon Error) }
         else { Write-Host $message -ForegroundColor Yellow }
     }
 }
 
-function Show-InputBox {
-    param (
-        [string]$Prompt,
-        [string]$Title,
-        [string]$DefaultValue = ""
-    )
-    Add-Type -AssemblyName Microsoft.VisualBasic
-    return [Microsoft.VisualBasic.Interaction]::InputBox($Prompt, $Title, $DefaultValue)
+function Restart-ShareManagerGui {
+    <# .SYNOPSIS
+        Closes every window and starts the GUI again in the preferred host.
+    #>
+    Write-ActionLog -Message 'Restarting GUI' -Category 'Lifecycle'
+    $forms = @([System.Windows.Forms.Application]::OpenForms)
+    foreach ($f in $forms) {
+        try { $f.Close() } catch { Write-ActionLog -Message "Failed to close form during restart: $_" -Level DEBUG -Category 'Lifecycle' -OncePerSeconds 5 }
+    }
+    Start-ShareManagerProcess -Mode GUI
+    [System.Environment]::Exit(0)
 }
 
 function Set-TerminalBlackBackground {
@@ -609,9 +644,11 @@ function Write-ActionLog {
     }
 }
 
-if (-not $CleanupData -and -not $ApplyCleanup) { Invoke-LogRotation }
+if (-not $CleanupData -and -not $ApplyCleanup -and -not $ShareManagerLibraryMode) { Invoke-LogRotation }
 
-#region New Multi-Share Functions
+#endregion
+
+#region Share Configuration
 
 function New-ShareEntry {
     <#
@@ -747,12 +784,9 @@ function Import-AllShares {
             if (-not $config.PSObject.Properties['Preferences']) {
                 $config | Add-Member -MemberType NoteProperty -Name Preferences -Value (New-DefaultSharesConfig).Preferences
             } else {
-                # Add missing preference properties
-                if (-not $config.Preferences.PSObject.Properties['AutoReconnect']) {
-                    $config.Preferences | Add-Member -MemberType NoteProperty -Name AutoReconnect -Value $true
-                }
-                if (-not $config.Preferences.PSObject.Properties['ReconnectInterval']) {
-                    $config.Preferences | Add-Member -MemberType NoteProperty -Name ReconnectInterval -Value 300
+                # Settings from before 2.7 that never had an effect; dropped on the next save.
+                foreach ($obsolete in @('AutoReconnect', 'ReconnectInterval')) {
+                    if ($config.Preferences.PSObject.Properties[$obsolete]) { $config.Preferences.PSObject.Properties.Remove($obsolete) }
                 }
                 if (-not $config.Preferences.PSObject.Properties['Theme']) {
                     $config.Preferences | Add-Member -MemberType NoteProperty -Name Theme -Value "Classic"
@@ -1058,12 +1092,7 @@ function Save-AllShares {
     catch {
         Write-ActionLog -Message "Failed to save shares config: $_" -Level ERROR -Category 'Config' -Data @{ error = ("$_") }
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Failed to save configuration: $_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Failed to save configuration: $_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         }
         return $false
     }
@@ -1098,12 +1127,7 @@ function Add-ShareConfiguration {
     $existing = $config.Shares | Where-Object { $_.DriveLetter -eq $DriveLetter }
     if ($existing) {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Drive letter $DriveLetter is already assigned to share '$($existing.Name)'",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Drive letter $DriveLetter is already assigned to share '$($existing.Name)'") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
         } else {
             Write-Host "Warning: Drive $DriveLetter already assigned to '$($existing.Name)'" -ForegroundColor Yellow
         }
@@ -1145,12 +1169,7 @@ function Update-ShareConfiguration {
     $share = $config.Shares | Where-Object { $_.Id -eq $ShareId }
     if (-not $share) {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Share not found.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Share not found.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
         } else {
             Write-Host "Share not found." -ForegroundColor Yellow
         }
@@ -1163,12 +1182,7 @@ function Update-ShareConfiguration {
         $conflict = $config.Shares | Where-Object { $_.Id -ne $ShareId -and $_.Enabled -and $_.DriveLetter -eq $DriveLetter }
         if ($conflict) {
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Drive letter $DriveLetter is already assigned to share '$($conflict.Name)'.",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning
-                )
+                [void](Show-GuiMessage -Message ("Drive letter $DriveLetter is already assigned to share '$($conflict.Name)'.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
             } else {
                 Write-Host "Warning: Drive $DriveLetter already assigned to '$($conflict.Name)'" -ForegroundColor Yellow
             }
@@ -1380,36 +1394,6 @@ function Add-ConnectionHistory {
     }
 }
 
-function Get-ConnectionHistory {
-    <#
-    .SYNOPSIS
-        Retrieves connection history with optional filtering
-    #>
-    param(
-        [string]$ShareId,
-        [int]$Last = 10
-    )
-    
-    $historyPath = Join-Path $baseFolder "connection_history.jsonl"
-    if (-not (Test-Path $historyPath)) { return @() }
-    
-    try {
-        $history = Get-Content $historyPath -Encoding UTF8 | ForEach-Object {
-            try { $_ | ConvertFrom-Json } catch { $null }
-        } | Where-Object { $_ -ne $null }
-        
-        if ($ShareId) {
-            $history = $history | Where-Object { $_.ShareId -eq $ShareId }
-        }
-        
-        return @($history | Select-Object -Last $Last)
-    }
-    catch {
-        Write-ActionLog -Message "Failed to read connection history: $_" -Level WARN -Category 'History'
-        return @()
-    }
-}
-
 function Test-ShareConnection {
     <#
     .SYNOPSIS
@@ -1461,7 +1445,8 @@ function Get-CredentialForShare {
     # Prefer JSON multi-credential store
     $store = Import-CredentialStore
     if ($store -and $store.Entries) {
-        $entry = $store.Entries | Where-Object { $_.Username -eq $Username }
+        # A store edited by hand can hold the same username twice; use the first entry.
+        $entry = @($store.Entries | Where-Object { $_.Username -eq $Username })[0]
         if ($entry) {
             try {
                 $securePW = $null
@@ -1655,12 +1640,7 @@ function Import-ShareConfiguration {
     catch {
         Write-ActionLog -Message "Failed to import configuration: $_" -Level ERROR -Category 'BackupRestore' -Data @{ path = $ImportPath; error = ("$_") }
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Failed to import: $_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Failed to import: $_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         }
         return @{ Success = $false; Added = 0; Skipped = 0; Updated = 0 }
     }
@@ -1761,8 +1741,6 @@ function Get-ShareCredentialDiagnostics {
     return @($diagnostics)
 }
 
-#endregion
-
 function Convert-LegacyConfig {
     <#
     .SYNOPSIS
@@ -1817,12 +1795,7 @@ function Convert-LegacyConfig {
         # Note: key.bin is kept for legacy credential decryption compatibility
         
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Your configuration has been upgraded to v2.0 format.`n`nYou can now manage multiple network shares!`n`nOld files backed up to *.v1.backup and removed.",
-                "Share Manager v$version - Upgraded",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("Your configuration has been upgraded to v2.0 format.`n`nYou can now manage multiple network shares!`n`nOld files backed up to *.v1.backup and removed.") -Title ("Share Manager v$version - Upgraded") -Buttons 'OK' -Icon 'Information')
         } else {
             Write-Host "`nConfiguration upgraded to v2.0 format!" -ForegroundColor Green
             Write-Host "You can now manage multiple shares." -ForegroundColor Cyan
@@ -1847,12 +1820,7 @@ function Import-ShareConfig {
         }
         catch {
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Config is invalid and will be recreated.",
-                    "Config Error",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning
-                )
+                [void](Show-GuiMessage -Message ("Config is invalid and will be recreated.") -Title ("Config Error") -Buttons 'OK' -Icon 'Warning')
             }
             else {
                 Write-Host "Warning: Config invalid; recreating." -ForegroundColor Yellow
@@ -1863,79 +1831,12 @@ function Import-ShareConfig {
     return $null
 }
 
-function Save-Config {
-    param (
-        [string]$SharePath,
-        [string]$DriveLetter,
-        [string]$Username,
-        [bool]  $UnmapOldMapping,
-        [string]$PreferredMode,
-        [bool]  $PersistentMapping = $false
-    )
-    $obj = [PSCustomObject]@{
-        SharePath   = $SharePath
-        DriveLetter = $DriveLetter
-        Username    = $Username
-        Preferences = [PSCustomObject]@{
-            UnmapOldMapping   = $UnmapOldMapping
-            PreferredMode     = $PreferredMode
-            PersistentMapping = $PersistentMapping
-        }
-    }
-    try {
-        $obj | ConvertTo-Json -Depth 4 | Set-Content -Path $configPath -Encoding UTF8 -Force
-        if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Configuration saved.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
-        }
-        else {
-            Write-Host "Configuration saved to $configPath" -ForegroundColor Green
-        }
-        Write-ActionLog -Message "Saved legacy config: SharePath=$SharePath, DriveLetter=$DriveLetter" -Category 'Config' -Level DEBUG
-        # Automate logon script management
-        if ($PersistentMapping) {
-            Install-LogonScript
-        } else {
-            Remove-LogonScript
-        }
-    }
-    catch {
-        if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Error: Failed to save config.`n$_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
-        }
-        else {
-            Write-Host "Error: Failed to save config: $_" -ForegroundColor Red
-        }
-        Write-ActionLog -Message "Failed to save legacy config: $_" -Level ERROR -Category 'Config' -Data @{ error = ("$_") }
-    }
-}
-
 #endregion
 
-#region Credential Storage: DPAPI-Protected SecureString
-
-function Initialize-AesKey {
-    # Legacy compatibility: keep AES key if it exists for migration
-    if (-not (Test-Path $keyPath)) {
-        # Generate 256-bit AES key (only for legacy migration)
-        $aesKey = New-Object byte[] 32
-        [System.Security.Cryptography.RNGCryptoServiceProvider]::Create().GetBytes($aesKey)
-        [System.IO.File]::WriteAllBytes($keyPath, $aesKey)
-        Write-ActionLog -Message "Generated new AES key at $keyPath (legacy compatibility)" -Category 'Credentials' -Level DEBUG
-    }
-}
+#region Credential Storage (DPAPI)
 
 function Get-Key {
-    # Legacy compatibility only
+    # Reads key.bin from before 2.0; only Invoke-CredentialStorageMigration and old entries need it.
     if (Test-Path $keyPath) {
         return [System.IO.File]::ReadAllBytes($keyPath)
     }
@@ -1981,12 +1882,7 @@ function Save-Credential {
     }
     catch {
         if ($UseGUI) {
-            [void][System.Windows.Forms.MessageBox]::Show(
-                "Error: Failed to save credentials.`n$_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Error: Failed to save credentials.`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         }
         else {
             Write-Host "Error: Failed to save credentials: $_" -ForegroundColor Red
@@ -2016,6 +1912,8 @@ function Get-StartupFolder {
     }
     return $startupPath
 }
+
+
 
 # Utility: Add Ctrl+A support to textbox for select all
 function Add-CtrlASupport {
@@ -2118,6 +2016,116 @@ function Import-CredentialStore {
         }
     }
     return [PSCustomObject]@{ Entries = @() }
+}
+
+function ConvertTo-DpapiCredentialEntries {
+    <# .SYNOPSIS
+        Re-encrypts credential entries that are not DPAPI yet (legacy AES with key.bin, or old DPAPI
+        entries without a marker). Returns Entries, Converted and Unreadable. Entries that cannot be
+        read are kept unchanged.
+    #>
+    param([object[]]$Entries = @(), [byte[]]$AesKey)
+    $converted = 0
+    $unreadable = 0
+    foreach ($entry in @($Entries)) {
+        if (-not $entry) { continue }
+        if ($entry.PSObject.Properties['EncryptionType'] -and $entry.EncryptionType -eq 'DPAPI') { continue }
+        $secure = $null
+        if ($AesKey) {
+            try { $secure = $entry.Encrypted | ConvertTo-SecureString -Key $AesKey -ErrorAction Stop } catch { $secure = $null }
+        }
+        if (-not $secure) {
+            # Old DPAPI entries were stored without a marker.
+            try { $secure = $entry.Encrypted | ConvertTo-SecureString -ErrorAction Stop } catch { $secure = $null }
+        }
+        if (-not $secure) { $unreadable++; continue }
+        $entry.Encrypted = $secure | ConvertFrom-SecureString
+        if ($entry.PSObject.Properties['EncryptionType']) { $entry.EncryptionType = 'DPAPI' }
+        else { $entry | Add-Member -MemberType NoteProperty -Name EncryptionType -Value 'DPAPI' }
+        $converted++
+    }
+    return [PSCustomObject]@{ Entries = @($Entries); Converted = $converted; Unreadable = $unreadable }
+}
+
+function Convert-CredentialStoreFile {
+    <# .SYNOPSIS
+        Converts the legacy entries of one credential file (the store or a backup) to DPAPI in place.
+        Returns Converted and Unreadable counts.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path, [byte[]]$AesKey)
+    $result = [PSCustomObject]@{ Converted = 0; Unreadable = 0 }
+    if (-not (Test-Path -LiteralPath $Path)) { return $result }
+    try {
+        $store = (Get-Content -LiteralPath $Path -Raw -Encoding UTF8) | ConvertFrom-Json
+    } catch {
+        Write-ActionLog -Message "Skipped unreadable credential file $Path - $_" -Level WARN -Category 'Migration'
+        return $result
+    }
+    if (-not $store -or -not $store.PSObject.Properties['Entries']) { return $result }
+    $conversion = ConvertTo-DpapiCredentialEntries -Entries @($store.Entries) -AesKey $AesKey
+    $result.Converted = $conversion.Converted
+    $result.Unreadable = $conversion.Unreadable
+    if ($conversion.Converted -gt 0) {
+        $store.Entries = @($conversion.Entries)
+        $store | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Path -Encoding UTF8 -Force
+    }
+    return $result
+}
+
+function Invoke-CredentialStorageMigration {
+    <# .SYNOPSIS
+        Finishes the move from pre-2.0 credential storage. Converts AES entries in creds.json and in
+        credential backups in the data folder to DPAPI, recovers the password from cred.txt (or the
+        cred.txt.v1.backup left by the 2.0 upgrade), then removes key.bin and those files once nothing
+        needs them. Does nothing when no legacy files exist.
+    #>
+    $legacyCredFiles = @(@($credentialPath, "$credentialPath.v1.backup") | Where-Object { Test-Path -LiteralPath $_ })
+    if (-not (Test-Path -LiteralPath $keyPath) -and $legacyCredFiles.Count -eq 0) { return $null }
+
+    $aesKey = Get-Key
+    $summary = [PSCustomObject]@{ Converted = 0; Recovered = 0; Unreadable = 0; Removed = @() }
+
+    # 1. A single legacy credential that never reached the store.
+    $store = Import-CredentialStore
+    if (-not $store) { $store = [PSCustomObject]@{ Entries = @() } }
+    $known = @($store.Entries | ForEach-Object { [string]$_.Username })
+    $storeChanged = $false
+    foreach ($file in $legacyCredFiles) {
+        try {
+            $lines = @(Get-Content -LiteralPath $file -Encoding UTF8)
+            if ($lines.Count -lt 2 -or -not $aesKey) { continue }
+            $user = [string]$lines[0]
+            if (-not $user -or $known -contains $user) { continue }
+            $secure = $lines[1] | ConvertTo-SecureString -Key $aesKey -ErrorAction Stop
+            $store.Entries = @($store.Entries) + [PSCustomObject]@{ Username = $user; Encrypted = ($secure | ConvertFrom-SecureString); EncryptionType = 'DPAPI' }
+            $known += $user
+            $storeChanged = $true
+            $summary.Recovered++
+        } catch {
+            Write-ActionLog -Message "Could not recover legacy credential from $file - $_" -Level WARN -Category 'Migration'
+            $summary.Unreadable++
+        }
+    }
+    if ($storeChanged) { $store | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $credentialsStorePath -Encoding UTF8 -Force }
+
+    # 2. AES entries in the store and in backups kept in the data folder.
+    $files = @($credentialsStorePath) + @(Get-ChildItem -LiteralPath $baseFolder -Filter 'creds_backup_*.json' -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    foreach ($file in $files) {
+        $result = Convert-CredentialStoreFile -Path $file -AesKey $aesKey
+        $summary.Converted += $result.Converted
+        $summary.Unreadable += $result.Unreadable
+    }
+
+    # 3. Remove the key and old files only when nothing still depends on them.
+    if ($summary.Unreadable -eq 0) {
+        foreach ($file in @($legacyCredFiles) + @($keyPath)) {
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop; $summary.Removed += (Split-Path -Leaf $file) }
+            catch { Write-ActionLog -Message "Could not remove $file - $_" -Level WARN -Category 'Migration' }
+        }
+    }
+    Write-ActionLog -Message "Credential storage migration: converted $($summary.Converted), recovered $($summary.Recovered), unreadable $($summary.Unreadable), removed $($summary.Removed -join ', ')" -Category 'Migration'
+    return $summary
 }
 
 function Get-AllCredentials {
@@ -2228,12 +2236,7 @@ function Export-Credentials {
 
     if (-not (Test-Path $credentialsStorePath)) {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "No credentials to export.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("No credentials to export.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
         } else {
             Write-Host "No credentials to export." -ForegroundColor Yellow
         }
@@ -2249,12 +2252,7 @@ function Export-Credentials {
         Copy-Item -Path $credentialsStorePath -Destination $ExportPath -Force
         
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Credentials exported to:`n$ExportPath`n`nNote: This file is DPAPI-encrypted and can only be restored on this machine by your user account.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("Credentials exported to:`n$ExportPath`n`nNote: This file is DPAPI-encrypted and can only be restored on this machine by your user account.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
         } else {
             Write-Host "  [OK] Credentials exported to: $ExportPath" -ForegroundColor Green
             Write-Host "  [i] Note: DPAPI-encrypted, machine/user-specific" -ForegroundColor Gray
@@ -2264,17 +2262,24 @@ function Export-Credentials {
     }
     catch {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Failed to export credentials:`n$_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Failed to export credentials:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         } else {
             Write-Host "Error: Failed to export credentials: $_" -ForegroundColor Red
         }
         Write-ActionLog -Message "Failed to export credentials: $_" -Level ERROR -Category 'BackupRestore' -Data @{ error = ("$_") }
     }
+}
+
+function Get-CredentialImportLegacyNote {
+    <# .SYNOPSIS
+        Converts pre-2.0 entries of a just-imported store to DPAPI. Returns a note for the user when
+        some can no longer be read (key.bin is gone), otherwise an empty string.
+    #>
+    $conversion = Convert-CredentialStoreFile -Path $credentialsStorePath -AesKey (Get-Key)
+    if ($conversion.Unreadable -gt 0) {
+        return "`n`n$($conversion.Unreadable) password(s) in this backup use the encryption from before version 2.0 and can no longer be read. Enter them again in the Credential Center."
+    }
+    return ''
 }
 
 function Import-Credentials {
@@ -2296,12 +2301,7 @@ function Import-Credentials {
 
     if (-not (Test-Path $ImportPath)) {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Import file not found:`n$ImportPath",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Import file not found:`n$ImportPath") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         } else {
             Write-Host "Error: Import file not found: $ImportPath" -ForegroundColor Red
         }
@@ -2335,16 +2335,13 @@ function Import-Credentials {
             }
             
             $existingStore | ConvertTo-Json -Depth 5 | Set-Content -Path $credentialsStorePath -Encoding UTF8 -Force
+            $legacyNote = Get-CredentialImportLegacyNote
             
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Credentials merged:`n- Added: $added`n- Skipped (duplicates): $skipped",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ("Credentials merged:`n- Added: $added`n- Skipped (duplicates): $skipped$legacyNote") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
             } else {
                 Write-Host "  [OK] Credentials merged: $added added, $skipped duplicates skipped" -ForegroundColor Green
+                if ($legacyNote) { Write-Host ("  [!] " + $legacyNote.Trim()) -ForegroundColor Yellow }
             }
             
             Write-ActionLog -Message "Imported credentials (merge)" -Category 'BackupRestore' -Data @{ path = $ImportPath; added = $added; skipped = $skipped }
@@ -2352,17 +2349,14 @@ function Import-Credentials {
         else {
             # Replace all
             Copy-Item -Path $ImportPath -Destination $credentialsStorePath -Force
+            $legacyNote = Get-CredentialImportLegacyNote
             
             $count = $importedStore.Entries.Count
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Credentials imported: $count entries",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ("Credentials imported: $count entries$legacyNote") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
             } else {
                 Write-Host "  [OK] Credentials imported: $count entries" -ForegroundColor Green
+                if ($legacyNote) { Write-Host ("  [!] " + $legacyNote.Trim()) -ForegroundColor Yellow }
             }
             
             Write-ActionLog -Message "Imported credentials (replace)" -Category 'BackupRestore' -Data @{ path = $ImportPath; count = $count }
@@ -2370,12 +2364,7 @@ function Import-Credentials {
     }
     catch {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Failed to import credentials:`n$_`n`nNote: Credentials can only be imported on the same machine/user that created them.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Failed to import credentials:`n$_`n`nNote: Credentials can only be imported on the same machine/user that created them.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         } else {
             Write-Host "Error: Failed to import credentials: $_" -ForegroundColor Red
             Write-Host "  [i] Note: DPAPI-encrypted files can only be restored on the same machine/user" -ForegroundColor Gray
@@ -2384,9 +2373,7 @@ function Import-Credentials {
     }
 }
 
-#endregion
-
-#region Read-Password (CLI, masked with asterisks)
+# --- Read-Password (CLI, masked with asterisks) ---
 
 function Read-Password {
     param (
@@ -2427,7 +2414,144 @@ function Read-Password {
 
 #endregion
 
-#region Network Check & Mapping Functions
+#region Desktop Shortcut
+
+function Get-DesktopShortcutPath {
+    return (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Share Manager.lnk')
+}
+
+function Get-ShortcutScriptPath {
+    <# .SYNOPSIS
+        Returns the script path from shortcut arguments such as -File "C:\Tools\Share_Manager.ps1".
+    #>
+    param([string]$Arguments)
+    if ($Arguments -match '-File\s+"([^"]+)"') { return $Matches[1] }
+    if ($Arguments -match '-File\s+(\S+)') { return $Matches[1] }
+    return $null
+}
+
+function Get-DesktopShortcutStatus {
+    <# .SYNOPSIS
+        Describes the desktop shortcut. State is Missing, Current (opens this copy), Other (opens
+        another copy that still exists), Broken (its script or PowerShell is gone) or Unreadable.
+    #>
+    param([string]$ShortcutPath = (Get-DesktopShortcutPath), [string]$ScriptPath = $script:ApplicationPath)
+    $status = [PSCustomObject]@{ State = 'Missing'; Path = $ShortcutPath; TargetScript = $null }
+    if (-not (Test-Path -LiteralPath $ShortcutPath)) { return $status }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($ShortcutPath)
+        $status.TargetScript = Get-ShortcutScriptPath -Arguments $link.Arguments
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        if (-not $status.TargetScript -or -not (Test-Path -LiteralPath $status.TargetScript) -or -not (Test-Path -LiteralPath $link.TargetPath)) {
+            $status.State = 'Broken'
+        } elseif ([string]::Equals([IO.Path]::GetFullPath($status.TargetScript), [IO.Path]::GetFullPath($ScriptPath), [StringComparison]::OrdinalIgnoreCase)) {
+            $status.State = 'Current'
+        } else {
+            $status.State = 'Other'
+        }
+    } catch {
+        Write-ActionLog -Message "Could not read desktop shortcut: $_" -Level DEBUG -Category 'Shortcut'
+        $status.State = 'Unreadable'
+    }
+    return $status
+}
+
+function Get-DesktopShortcutView {
+    <# .SYNOPSIS
+        Text and action for the desktop shortcut setting, shared by the GUI and the CLI.
+    #>
+    param([Parameter(Mandatory = $true)]$Status)
+    switch ($Status.State) {
+        'Current' { return [PSCustomObject]@{ Text = 'On your desktop. It opens this copy of Share Manager.'; Action = 'Remove'; ButtonText = 'Remove' } }
+        'Other' { return [PSCustomObject]@{ Text = "It opens another copy: $($Status.TargetScript)"; Action = 'Update'; ButtonText = 'Use this copy' } }
+        'Broken' { return [PSCustomObject]@{ Text = "It points to a location that no longer exists: $($Status.TargetScript)"; Action = 'Update'; ButtonText = 'Update' } }
+        'Unreadable' { return [PSCustomObject]@{ Text = 'A shortcut named Share Manager exists but could not be read.'; Action = 'Update'; ButtonText = 'Replace' } }
+        default { return [PSCustomObject]@{ Text = 'Start Share Manager from your desktop.'; Action = 'Create'; ButtonText = 'Create' } }
+    }
+}
+
+function Get-DesktopShortcutHostPath {
+    <# .SYNOPSIS
+        PowerShell 7.5+ when installed: it runs both interfaces, so switching to the Windows 11 style
+        later needs no restart in another host. Otherwise Windows PowerShell, which every supported
+        system has. If PowerShell 7 is removed, the shortcut shows as broken and can be updated.
+    #>
+    $pwsh = Get-PowerShell7Installation
+    if ($pwsh -and [version]$pwsh.Version -ge (Get-FluentRequirement).PowerShell) { return $pwsh.Path }
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $windowsPowerShell) { return $windowsPowerShell }
+    return (Get-PowerShellHostPath)
+}
+
+function Set-DesktopShortcut {
+    <# .SYNOPSIS
+        Creates or replaces the desktop shortcut so it opens this copy. Returns $true on success.
+    #>
+    param([string]$ShortcutPath = (Get-DesktopShortcutPath), [string]$ScriptPath = $script:ApplicationPath)
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($ShortcutPath)
+        $link.TargetPath = Get-DesktopShortcutHostPath
+        # No startup mode: the shortcut follows the Preferences setting.
+        $link.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath)
+        $link.WorkingDirectory = Split-Path -Parent $ScriptPath
+        $link.IconLocation = (Join-Path $env:SystemRoot 'System32\shell32.dll') + ',9'
+        $link.Description = 'Share Manager - connect and manage network shares'
+        $link.WindowStyle = 1
+        $link.Save()
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        Write-ActionLog -Message "Desktop shortcut saved: $ShortcutPath -> $ScriptPath" -Category 'Shortcut'
+        return $true
+    } catch {
+        Write-ActionLog -Message "Could not save desktop shortcut: $_" -Level WARN -Category 'Shortcut'
+        return $false
+    }
+}
+
+function Remove-DesktopShortcut {
+    param([string]$ShortcutPath = (Get-DesktopShortcutPath))
+    try {
+        if (Test-Path -LiteralPath $ShortcutPath) { Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction Stop }
+        Write-ActionLog -Message "Desktop shortcut removed: $ShortcutPath" -Category 'Shortcut'
+        return $true
+    } catch {
+        Write-ActionLog -Message "Could not remove desktop shortcut: $_" -Level WARN -Category 'Shortcut'
+        return $false
+    }
+}
+
+function Invoke-DesktopShortcutAction {
+    <# .SYNOPSIS
+        Runs Create, Update or Remove and returns a short message for the user.
+    #>
+    param([Parameter(Mandatory = $true)][ValidateSet('Create', 'Update', 'Remove')][string]$Action)
+    if ($Action -eq 'Remove') {
+        if (Remove-DesktopShortcut) { return 'Desktop shortcut removed.' }
+        return 'The desktop shortcut could not be removed. See the log for details.'
+    }
+    if (Set-DesktopShortcut) {
+        if ($Action -eq 'Update') { return 'Desktop shortcut updated. It now opens this copy.' }
+        return 'Desktop shortcut created.'
+    }
+    return 'The desktop shortcut could not be saved. See the log for details.'
+}
+
+function Get-DesktopShortcutHint {
+    <# .SYNOPSIS
+        A startup hint when the desktop shortcut no longer works; otherwise $null.
+    #>
+    try {
+        if ((Get-DesktopShortcutStatus).State -eq 'Broken') {
+            return 'Your desktop shortcut points to an old location. Update it in Preferences.'
+        }
+    } catch { Write-ActionLog -Message "Desktop shortcut check failed: $_" -Level DEBUG -Category 'Shortcut' }
+    return $null
+}
+
+#endregion
+
+#region Network Checks and Mapping
 
 function ConvertTo-UncPathInput {
     param([string]$Path)
@@ -2447,26 +2571,18 @@ function Resolve-GuiUncPathInput {
     param([string]$Path)
     $inputPath = ConvertTo-UncPathInput -Path $Path
     if ($inputPath.Suggestion) {
-        $answer = [System.Windows.Forms.MessageBox]::Show(
-            "There is a stray backtick and separator before the server name. Use this path instead?`n`n$($inputPath.Suggestion)",
-            'Confirm Network Path', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question)
+        $answer = (Show-GuiMessage -Message ("There is a stray backtick and separator before the server name. Use this path instead?`n`n$($inputPath.Suggestion)") -Title ('Confirm Network Path') -Buttons 'YesNo' -Icon 'Question')
         if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return $null }
         $inputPath.Path = $inputPath.Suggestion
     }
     $validation = Get-UncPathValidation -Path $inputPath.Path
     if (-not $validation.Valid -and $validation.Suggestion) {
-        $answer = [System.Windows.Forms.MessageBox]::Show(
-            "$($validation.Message) Use this path instead?`n`n$($validation.Suggestion)",
-            'Confirm Network Path', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question)
+        $answer = (Show-GuiMessage -Message ("$($validation.Message) Use this path instead?`n`n$($validation.Suggestion)") -Title ('Confirm Network Path') -Buttons 'YesNo' -Icon 'Question')
         if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { return $validation.Suggestion }
         return $null
     }
     if (-not $validation.Valid) {
-        [void][System.Windows.Forms.MessageBox]::Show($validation.Message,
-            'Invalid Network Path', [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        [void](Show-GuiMessage -Message ($validation.Message) -Title ('Invalid Network Path') -Buttons 'OK' -Icon 'Warning')
         return $null
     }
     return $inputPath.Path
@@ -2628,12 +2744,6 @@ function Invoke-NetUseWithCredential {
     }
 }
 
-function Invoke-CmdKeyList {
-    param([string]$Target)
-
-    return (cmdkey /list:$Target 2>&1 | Out-String)
-}
-
 function Invoke-CmdKeyDelete {
     param([string]$Target)
 
@@ -2695,12 +2805,7 @@ function Connect-NetworkShare {
             }
         } else {
             if ($UseGUI -and -not $Silent) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Drive $DriveLetter is already in use.",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning
-                )
+                [void](Show-GuiMessage -Message ("Drive $DriveLetter is already in use.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
             }
             elseif (-not $UseGUI) {
                 Write-Host "Drive $DriveLetter is already mapped. Unmap it first." -ForegroundColor Yellow
@@ -2714,12 +2819,7 @@ function Connect-NetworkShare {
 
     if (-not (Test-ShareOnline -SharePath $SharePath)) {
         if ($UseGUI -and -not $Silent) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Share host not reachable. Skipping mapping.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Share host not reachable. Skipping mapping.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
         }
         elseif (-not $UseGUI) {
             Write-Host "Share host not reachable. Skipping mapping." -ForegroundColor Yellow
@@ -2740,7 +2840,7 @@ function Connect-NetworkShare {
         try {
             # Securely extract password for mapping command.
             $bstrPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Credential.Password)
-            $plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstrPtr)
+            $plainPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstrPtr)
         }
         finally {
             # CRITICAL: Always zero and free the BSTR to prevent password leaks.
@@ -2911,12 +3011,7 @@ function Connect-NetworkShare {
             }
             
             if ($UseGUI -and -not $Silent) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    $errorMsg,
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Error
-                )
+                [void](Show-GuiMessage -Message ($errorMsg) -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
             }
             elseif (-not $UseGUI -and -not $Silent) {
                 Write-Host "Failed to map drive: $errorMsg" -ForegroundColor Red
@@ -2955,12 +3050,7 @@ function Connect-NetworkShare {
     }
     catch {
         if ($UseGUI -and -not $Silent) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Error during mapping:`n$_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Error during mapping:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         }
         elseif (-not $UseGUI -and -not $Silent) {
             Write-Host "Error during mapping: $_" -ForegroundColor Red
@@ -3016,12 +3106,7 @@ function Disconnect-NetworkShare {
             # Regenerate or remove logon script based on current preference
             if ($persistent) { Install-LogonScript -Silent:$Silent } else { Remove-LogonScript -Silent:$Silent }
             if ($UseGUI -and -not $Silent) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Drive $DriveLetter unmapped.",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ("Drive $DriveLetter unmapped.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
             }
             elseif (-not $UseGUI -and -not $Silent) {
                 Write-Host "Drive $DriveLetter unmapped." -ForegroundColor Green
@@ -3033,12 +3118,7 @@ function Disconnect-NetworkShare {
         }
         elseif (-not (Test-ShareConnection -DriveLetter $DriveLetter)) {
             if ($UseGUI -and -not $Silent) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Drive $DriveLetter not mapped.",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ("Drive $DriveLetter not mapped.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
             }
             elseif (-not $UseGUI -and -not $Silent) {
                 Write-Host "Drive $DriveLetter not mapped." -ForegroundColor Yellow
@@ -3049,12 +3129,7 @@ function Disconnect-NetworkShare {
         }
         else {
             if ($UseGUI -and -not $Silent) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Failed to unmap drive.",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Error
-                )
+                [void](Show-GuiMessage -Message ("Failed to unmap drive.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
             }
             elseif (-not $UseGUI -and -not $Silent) {
                 Write-Host "Failed to unmap drive." -ForegroundColor Red
@@ -3067,12 +3142,7 @@ function Disconnect-NetworkShare {
     }
     catch {
         if ($UseGUI -and -not $Silent) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Error during unmapping:`n$_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Error during unmapping:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         }
         elseif (-not $UseGUI -and -not $Silent) {
             Write-Host "Error during unmapping: $_" -ForegroundColor Red
@@ -3158,12 +3228,7 @@ function Invoke-LogFileOpen {
             Write-ActionLog -Message "Opened logs folder" -Level DEBUG -Category 'Log'
         } catch {
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Unable to open logs folder:`n$_",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Error
-                )
+                [void](Show-GuiMessage -Message ("Unable to open logs folder:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
             } else {
                 Write-Host "Unable to open logs folder: $_" -ForegroundColor Red
             }
@@ -3180,12 +3245,7 @@ function Invoke-LogFileOpen {
         }
         catch {
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Failed to create log file:`n$_",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Error
-                )
+                [void](Show-GuiMessage -Message ("Failed to create log file:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
             }
             else {
                 Write-Host "Failed to create log file: $_" -ForegroundColor Red
@@ -3200,12 +3260,7 @@ function Invoke-LogFileOpen {
     }
     catch {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Unable to open log file:`n$_",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Unable to open log file:`n$_") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
         }
         else {
             Write-Host "Unable to open log file: $_" -ForegroundColor Red
@@ -3299,7 +3354,7 @@ function Get-LogEvents {
 
 #endregion
 
-#region First-Run Configuration
+#region First-Run Setup
 
 function Test-FirstRunNeeded {
     param($Config)
@@ -3492,20 +3547,46 @@ function Set-GuiVisualStyle {
     }
 }
 
+function Set-ExplorerControlTheme {
+    <# .SYNOPSIS
+        Gives a list or tree control the native Explorer look (hover, selection, flat header).
+        Has no effect where the theme is unavailable.
+    #>
+    param([Parameter(Mandatory = $true)][System.Windows.Forms.Control]$Control)
+    try {
+        if (-not ('ShareManagerUxTheme' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShareManagerUxTheme {
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    public static extern int SetWindowTheme(IntPtr hWnd, string appName, string idList);
+}
+"@
+        }
+        [void][ShareManagerUxTheme]::SetWindowTheme($Control.Handle, 'Explorer', $null)
+    } catch {
+        Write-ActionLog -Message "Explorer control theme unavailable: $_" -Level DEBUG -Category 'GUI' -OncePerSeconds 60
+    }
+}
+
+
 function Show-FirstRunChoiceGUI {
     param([PSCustomObject]$Preferences, [string]$PreferredShareId)
+    if ($script:GuiFlavor -eq 'Fluent') {
+        return (Show-FluentFirstRunChoice -Preferences $Preferences -PreferredShareId $PreferredShareId)
+    }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Share Manager v$version - First Setup"
-    $form.ClientSize = New-Object System.Drawing.Size(440, 292)
+    $form.ClientSize = New-Object System.Drawing.Size(440, 306)
     $form.FormBorderStyle = 'FixedDialog'
     $form.StartPosition = 'CenterScreen'
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
     $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
-    $form.AutoScroll = $true
     $shares = @(Get-ShareConfiguration)
     $existingCount = $shares.Count
     $heading = New-Object System.Windows.Forms.Label
@@ -3516,16 +3597,16 @@ function Show-FirstRunChoiceGUI {
     $label = New-Object System.Windows.Forms.Label
     $label.Text = 'Choose what to set up now.'
     $label.ForeColor = [System.Drawing.Color]::DimGray
-    $label.SetBounds(20, 52, 400, 24)
+    $label.SetBounds(20, 50, 400, 20)
     $form.Controls.Add($label)
     foreach ($option in @(
-        @{ Text = 'Add Share'; Action = 'Add'; Top = 84; Left = 20 },
-        @{ Text = 'Restore Backup'; Action = 'Restore'; Top = 84; Left = 226 }
+        @{ Text = 'Add Share'; Action = 'Add'; Top = 80; Left = 20 },
+        @{ Text = 'Restore Backup'; Action = 'Restore'; Top = 80; Left = 224 }
     )) {
         $button = New-Object System.Windows.Forms.Button
         $button.Text = $option.Text
         $button.Tag = $option.Action
-        $button.SetBounds($option.Left, $option.Top, 194, 34)
+        $button.SetBounds($option.Left, $option.Top, 196, 36)
         $button.Add_Click({
             $form.Tag = [PSCustomObject]@{ Action = [string]$this.Tag }
             $form.Close()
@@ -3536,20 +3617,19 @@ function Show-FirstRunChoiceGUI {
     $shareLabel = New-Object System.Windows.Forms.Label
     $shareLabel.Text = 'Your shares'
     $shareLabel.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
-    $shareLabel.SetBounds(20, 140, 260, 22)
+    $shareLabel.SetBounds(20, 134, 260, 20)
     $form.Controls.Add($shareLabel)
     $countLabel = New-Object System.Windows.Forms.Label
     $countLabel.Text = "$existingCount configured"
     $countLabel.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
     $countLabel.ForeColor = [System.Drawing.Color]::DimGray
-    $countLabel.SetBounds(285, 140, 135, 22)
+    $countLabel.SetBounds(285, 134, 135, 20)
     $form.Controls.Add($countLabel)
     $sectionEnd = 204
     if ($existingCount -gt 0) {
-        $form.ClientSize = New-Object System.Drawing.Size(440, 400)
         $sectionEnd = 310
         $shareList = New-Object System.Windows.Forms.ListView
-        $shareList.SetBounds(20, 166, 400, 96)
+        $shareList.SetBounds(20, 160, 400, 100)
         $shareList.View = [System.Windows.Forms.View]::Details
         $shareList.FullRowSelect = $true
         $shareList.MultiSelect = $false
@@ -3574,7 +3654,7 @@ function Show-FirstRunChoiceGUI {
         }
         $editButton = New-Object System.Windows.Forms.Button
         $editButton.Text = 'Edit selected'
-        $editButton.SetBounds(196, 270, 108, 28)
+        $editButton.SetBounds(204, 268, 104, 30)
         $editButton.Add_Click({
             if ($shareList.SelectedItems.Count -eq 0) { return }
             $form.Tag = [PSCustomObject]@{ Action = 'Edit'; ShareId = [string]$shareList.SelectedItems[0].Tag }
@@ -3583,7 +3663,7 @@ function Show-FirstRunChoiceGUI {
         $form.Controls.Add($editButton)
         $removeButton = New-Object System.Windows.Forms.Button
         $removeButton.Text = 'Remove selected'
-        $removeButton.SetBounds(310, 270, 110, 28)
+        $removeButton.SetBounds(316, 268, 104, 30)
         $removeButton.Add_Click({
             if ($shareList.SelectedItems.Count -eq 0) { return }
             $form.Tag = [PSCustomObject]@{ Action = 'Remove'; ShareId = [string]$shareList.SelectedItems[0].Tag }
@@ -3601,7 +3681,7 @@ function Show-FirstRunChoiceGUI {
         $emptyLabel = New-Object System.Windows.Forms.Label
         $emptyLabel.Text = 'No shares yet. You can finish setup now and add them later.'
         $emptyLabel.ForeColor = [System.Drawing.Color]::DimGray
-        $emptyLabel.SetBounds(20, 174, 400, 32)
+        $emptyLabel.SetBounds(20, 160, 400, 36)
         $form.Controls.Add($emptyLabel)
     }
     $separator = New-Object System.Windows.Forms.Label
@@ -3611,35 +3691,37 @@ function Show-FirstRunChoiceGUI {
     $prefSummary = New-Object System.Windows.Forms.Label
     $prefSummary.Text = if ($Preferences) { "$($Preferences.PreferredMode) at startup  |  $($Preferences.Theme) theme" } else { 'GUI at startup  |  Modern theme' }
     $prefSummary.ForeColor = [System.Drawing.Color]::DimGray
-    $prefSummary.SetBounds(20, ($sectionEnd + 12), 280, 28)
+    # Same row and height as the button beside it, text centred vertically.
+    $prefSummary.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $prefSummary.AutoEllipsis = $true
+    $prefSummary.SetBounds(20, ($sectionEnd + 12), 272, 30)
     $form.Controls.Add($prefSummary)
     $prefButton = New-Object System.Windows.Forms.Button
     $prefButton.Text = 'Preferences...'
-    $prefButton.SetBounds(298, ($sectionEnd + 8), 122, 30)
+    $prefButton.SetBounds(300, ($sectionEnd + 12), 120, 30)
     $prefButton.Add_Click({ $form.Tag = [PSCustomObject]@{ Action = 'Preferences' }; $form.Close() })
     $form.Controls.Add($prefButton)
     $finish = New-Object System.Windows.Forms.Button
     $finish.Text = 'Finish Setup'
-    $finish.SetBounds(196, ($sectionEnd + 52), 122, 28)
+    $finish.SetBounds(204, ($sectionEnd + 58), 104, 30)
     $finish.Add_Click({ $form.Tag = [PSCustomObject]@{ Action = 'Finish' }; $form.Close() })
     $form.Controls.Add($finish)
     $form.AcceptButton = if ($existingCount -eq 0) { $addButton } else { $finish }
     $cancel = New-Object System.Windows.Forms.Button
     $cancel.Text = 'Cancel'
-    $cancel.SetBounds(320, ($sectionEnd + 52), 100, 28)
+    $cancel.SetBounds(316, ($sectionEnd + 58), 104, 30)
     $cancel.Add_Click({ $form.Tag = [PSCustomObject]@{ Action = 'Cancel' }; $form.Close() })
     $form.Controls.Add($cancel)
     $form.CancelButton = $cancel
+    $form.ClientSize = New-Object System.Drawing.Size(440, ($sectionEnd + 58 + 30 + 18))
     $form.Add_FormClosing({
         if ((-not $form.Tag -or $form.Tag.Action -eq 'Cancel') -and $existingCount -gt 0) {
-            $answer = [System.Windows.Forms.MessageBox]::Show(
-                'Shares you added are saved. Setup will resume the next time you open Share Manager. Close setup now?',
-                'Close setup', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Question)
+            $answer = (Show-GuiMessage -Message ('Shares you added are saved. Setup will resume the next time you open Share Manager. Close setup now?') -Title ('Close setup') -Buttons 'YesNo' -Icon 'Question')
             if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $_.Cancel = $true; return }
         }
         if (-not $form.Tag) { $form.Tag = [PSCustomObject]@{ Action = 'Cancel' } }
     })
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
     $choice = $form.Tag
     $form.Dispose()
@@ -3648,7 +3730,7 @@ function Show-FirstRunChoiceGUI {
 
 function Show-FirstRunMessageGUI {
     param([string]$Message, [string]$Title, [string]$Icon = 'Information')
-    [void][System.Windows.Forms.MessageBox]::Show($Message, $Title, 'OK', $Icon)
+    [void](Show-GuiMessage -Message ($Message) -Title ($Title) -Buttons 'OK' -Icon $Icon)
 }
 
 function Select-FirstRunBackupGUI {
@@ -3673,9 +3755,7 @@ function Remove-FirstRunShareGUI {
     if (Test-ShareConnection -DriveLetter $share.DriveLetter) {
         $message += "`n`nThe existing drive mapping will remain connected."
     }
-    $answer = [System.Windows.Forms.MessageBox]::Show(
-        $message, 'Remove share', [System.Windows.Forms.MessageBoxButtons]::YesNo,
-        [System.Windows.Forms.MessageBoxIcon]::Warning)
+    $answer = (Show-GuiMessage -Message ($message) -Title ('Remove share') -Buttons 'YesNo' -Icon 'Warning')
     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
     if (Remove-ShareConfiguration -ShareId $ShareId) { return $true }
     Show-FirstRunMessageGUI -Message 'The share could not be removed. Check folder permissions and disk space.' -Title 'Share Manager - Setup Error' -Icon Error
@@ -3780,7 +3860,595 @@ function Get-UncPathValidation {
 
 #endregion
 
-#region Credential GUI Form
+#region Interface Host (PowerShell 7 and Fluent)
+
+function Get-FluentRequirement {
+    <# .SYNOPSIS
+        Minimum versions for the Fluent interface: WPF ThemeMode ships with .NET 9 (PowerShell 7.5).
+    #>
+    return [PSCustomObject]@{
+        PowerShell = [version]'7.5.0'
+        WindowsBuild = 17763
+    }
+}
+
+function Get-WindowsBuildNumber {
+    try {
+        $value = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber -ErrorAction Stop).CurrentBuildNumber
+        $build = 0
+        if ([int]::TryParse([string]$value, [ref]$build) -and $build -gt 0) { return $build }
+    } catch {
+        Write-ActionLog -Message "Windows build lookup failed: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
+    }
+    return [Environment]::OSVersion.Version.Build
+}
+
+function Get-PowerShellHostPath {
+    <# .SYNOPSIS
+        Returns the executable of the running PowerShell edition.
+    #>
+    param([string]$Edition = $PSVersionTable.PSEdition)
+    $exe = if ($Edition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+    return (Join-Path $PSHOME $exe)
+}
+
+function ConvertTo-PowerShellReleaseVersion {
+    <# .SYNOPSIS
+        Parses a stable pwsh ProductVersion such as '7.5.2 SHA: ...'. Previews return $null.
+    #>
+    param([string]$ProductVersion)
+    if ($ProductVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\s|$)') { return $null }
+    return [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3])
+}
+
+function Get-PowerShell7RegisteredLocations {
+    <# .SYNOPSIS
+        Install folders that PowerShell 7 MSI installs recorded in the 64-bit and 32-bit registry views.
+    #>
+    $locations = New-Object System.Collections.Generic.List[string]
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $base = $null
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            $versions = $base.OpenSubKey('SOFTWARE\Microsoft\PowerShellCore\InstalledVersions')
+            if (-not $versions) { continue }
+            foreach ($name in $versions.GetSubKeyNames()) {
+                $key = $versions.OpenSubKey($name)
+                if (-not $key) { continue }
+                $location = [string]$key.GetValue('InstallLocation')
+                if (-not $location) { $location = [string]$key.GetValue('InstallDir') }
+                if ($location -and -not $locations.Contains($location)) { $locations.Add($location) }
+                $key.Close()
+            }
+            $versions.Close()
+        } catch {
+            Write-ActionLog -Message "Could not read PowerShell 7 install locations: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
+        } finally {
+            if ($base) { $base.Close() }
+        }
+    }
+    return $locations.ToArray()
+}
+
+function Get-WingetExitDescription {
+    <# .SYNOPSIS
+        Explains common winget and installer exit codes. Pure function.
+    #>
+    param($ExitCode)
+    if ($null -eq $ExitCode -or "$ExitCode" -eq '') { return 'winget did not report a result.' }
+    $code = [int64]$ExitCode
+    # 0xFFFFFFFF is -1 in PowerShell; mask with the unsigned value as a 64-bit number instead.
+    $hex = '0x{0:X8}' -f ([uint32]($code -band [int64]4294967295))
+    $text = switch ($hex) {
+        '0x00000000' { 'winget reported success' }
+        '0x8A15002B' { 'no newer version was available' }
+        '0x8A150061' { 'PowerShell 7 is already installed' }
+        '0x8A150109' { 'Windows must restart to finish the installation' }
+        '0x8A150011' { 'the installer failed' }
+        '0x00000642' { 'the installation was cancelled' }
+        '0x000004C7' { 'the installation was cancelled' }
+        default { 'winget reported an error' }
+    }
+    return "$text (code $hex)."
+}
+
+function Wait-PowerShell7Installation {
+    <# .SYNOPSIS
+        Looks for a usable PowerShell 7 until it appears or the timeout ends; the GUI keeps responding.
+        Installers can still be finishing when winget returns.
+    #>
+    param([int]$TimeoutSeconds = 20)
+    $requirement = Get-FluentRequirement
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $installation = Get-PowerShell7Installation
+        if ($installation -and $installation.Version -ge $requirement.PowerShell) { return $installation }
+        $until = (Get-Date).AddMilliseconds(1000)
+        while ((Get-Date) -lt $until) {
+            if ('System.Windows.Forms.Application' -as [type]) { [System.Windows.Forms.Application]::DoEvents() }
+            Start-Sleep -Milliseconds 50
+        }
+    } while ((Get-Date) -lt $deadline)
+    return (Get-PowerShell7Installation)
+}
+
+function Get-PowerShell7Installation {
+    <# .SYNOPSIS
+        Finds the newest stable PowerShell 7 without starting it. Returns Path and Version, or $null.
+    #>
+    $paths = New-Object System.Collections.Generic.List[string]
+    if ($PSVersionTable.PSEdition -eq 'Core') { $paths.Add((Join-Path $PSHOME 'pwsh.exe')) }
+    foreach ($root in @($env:ProgramFiles, $env:ProgramW6432)) {
+        if ($root) { $paths.Add((Join-Path $root 'PowerShell\7\pwsh.exe')) }
+    }
+    foreach ($command in @(Get-Command -Name 'pwsh.exe' -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        if ($command.Source) { $paths.Add($command.Source) }
+    }
+    # The MSI records its folder here. This also finds custom folders, and the 64-bit view works from
+    # 32-bit PowerShell. PATH changes from a fresh install do not reach running processes.
+    foreach ($location in @(Get-PowerShell7RegisteredLocations)) { $paths.Add((Join-Path $location 'pwsh.exe')) }
+
+    $best = $null
+    foreach ($path in @($paths | Select-Object -Unique)) {
+        try {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $item = Get-Item -LiteralPath $path -ErrorAction Stop
+            # Store app execution aliases are zero-byte reparse points without version data.
+            if ($item.Length -le 0) { continue }
+            $itemVersion = ConvertTo-PowerShellReleaseVersion -ProductVersion ([string]$item.VersionInfo.ProductVersion)
+            if (-not $itemVersion -or $itemVersion.Major -lt 7) { continue }
+            if (-not $best -or $itemVersion -gt $best.Version) {
+                $best = [PSCustomObject]@{ Path = $item.FullName; Version = $itemVersion }
+            }
+        } catch {
+            Write-ActionLog -Message "Skipped PowerShell candidate: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
+        }
+    }
+    return $best
+}
+
+function Get-GuiHostPlan {
+    <# .SYNOPSIS
+        Decides how the GUI should run. Pure function; callers gather the facts.
+    .OUTPUTS
+        Fluent       - run the Fluent (WPF) interface in this process
+        Relaunch     - start the GUI in the installed PowerShell 7
+        OfferInstall - suggest installing PowerShell 7
+        OfferUpgrade - suggest updating an older PowerShell 7
+        Standard     - run the WinForms interface in this process
+    #>
+    param(
+        [string]$Theme,
+        [string]$Edition,
+        [version]$HostVersion,
+        [int]$WindowsBuild,
+        $PowerShell7,
+        [string]$PromptState = 'Ask',
+        [switch]$NoHostSwitch,
+        # Modern without the Windows 11 style: the standard interface, no PowerShell 7 needed.
+        [bool]$FluentStyle = $true
+    )
+    $requirement = Get-FluentRequirement
+    if ($Theme -ne 'Modern' -or -not $FluentStyle) { return 'Standard' }
+    if ($WindowsBuild -lt $requirement.WindowsBuild) { return 'Standard' }
+    if ($Edition -eq 'Core' -and $HostVersion -ge $requirement.PowerShell) { return 'Fluent' }
+    if ($PowerShell7 -and [version]$PowerShell7.Version -ge $requirement.PowerShell) {
+        if ($NoHostSwitch) { return 'Standard' }
+        return 'Relaunch'
+    }
+    if ($PromptState -eq 'Declined') { return 'Standard' }
+    if ($PowerShell7) { return 'OfferUpgrade' }
+    return 'OfferInstall'
+}
+
+function Test-FluentGuiRuntime {
+    <# .SYNOPSIS
+        Confirms WPF with ThemeMode (Fluent) can load in this process.
+    #>
+    try {
+        if ($PSVersionTable.PSEdition -ne 'Core') { return $false }
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+        return ($null -ne [System.Windows.Window].GetProperty('ThemeMode'))
+    } catch {
+        Write-ActionLog -Message "Fluent interface unavailable: $_" -Level WARN -Category 'Host'
+        return $false
+    }
+}
+
+function Initialize-FluentGuiRuntime {
+    <# .SYNOPSIS
+        Prepares WPF and lets WinForms dialogs follow the Windows light/dark setting.
+    #>
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    try {
+        [System.Windows.Forms.Application]::SetColorMode([System.Windows.Forms.SystemColorMode]::System)
+    } catch {
+        Write-ActionLog -Message "WinForms color mode unavailable: $_" -Level DEBUG -Category 'Host'
+    }
+    try {
+        if (-not [System.Windows.Application]::Current) {
+            $app = New-Object System.Windows.Application
+            $app.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
+        }
+        [System.Windows.Application]::Current.ThemeMode = [System.Windows.ThemeMode]::System
+    } catch {
+        Write-ActionLog -Message "Application-wide Fluent theme unavailable: $_" -Level DEBUG -Category 'Host'
+    }
+    $script:GuiFlavor = 'Fluent'
+}
+
+function Get-ShareManagerLaunchArguments {
+    param(
+        [ValidateSet('GUI', 'CLI')][string]$Mode = 'GUI',
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [switch]$NoHostSwitch,
+        [switch]$PostUpdate
+    )
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass')
+    if ($Mode -eq 'GUI' -and -not $PostUpdate) { $arguments += '-STA' }
+    $arguments += @('-File', ('"{0}"' -f $ScriptPath))
+    if ($PostUpdate) { $arguments += '-PostUpdate' }
+    else { $arguments += @('-StartupMode', $Mode) }
+    if ($NoHostSwitch) { $arguments += '-NoHostSwitch' }
+    return ($arguments -join ' ')
+}
+
+function Get-PreferredGuiHostPath {
+    <# .SYNOPSIS
+        PowerShell 7.5+ for the Modern theme when available; otherwise the running edition.
+    #>
+    $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
+    $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
+    if ($theme -eq 'Modern' -and $fluentStyle -and (Get-WindowsBuildNumber) -ge (Get-FluentRequirement).WindowsBuild) {
+        $pwsh = Get-PowerShell7Installation
+        if ($pwsh -and $pwsh.Version -ge (Get-FluentRequirement).PowerShell) { return $pwsh.Path }
+    }
+    return (Get-PowerShellHostPath)
+}
+
+function Start-ShareManagerProcess {
+    <# .SYNOPSIS
+        Starts Share Manager in a new process. The GUI starts hidden-console in the preferred host;
+        the CLI opens a new console window.
+    #>
+    param(
+        [ValidateSet('GUI', 'CLI')][string]$Mode = 'GUI',
+        [string]$HostPath,
+        [switch]$NoHostSwitch
+    )
+    $scriptPath = $script:ApplicationPath
+    if (-not $HostPath) {
+        $HostPath = if ($Mode -eq 'GUI') { Get-PreferredGuiHostPath } else { Get-PowerShellHostPath }
+    }
+    $argumentLine = Get-ShareManagerLaunchArguments -Mode $Mode -ScriptPath $scriptPath -NoHostSwitch:$NoHostSwitch
+    Write-ActionLog -Message "Starting Share Manager ($Mode) with $HostPath" -Level INFO -Category 'Startup'
+    if ($Mode -eq 'CLI') {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c start `"Share Manager CLI`" `"$HostPath`" $argumentLine") -WindowStyle Hidden
+    } else {
+        Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden
+    }
+}
+
+function Set-PreferenceValue {
+    param([Parameter(Mandatory = $true)][string]$Name, $Value)
+    $config = Get-CachedConfig -Force
+    if (-not $config.PSObject.Properties['Preferences'] -or -not $config.Preferences) {
+        $config | Add-Member -MemberType NoteProperty -Name Preferences -Value ([PSCustomObject]@{}) -Force
+    }
+    if ($config.Preferences.PSObject.Properties[$Name]) { $config.Preferences.$Name = $Value }
+    else { $config.Preferences | Add-Member -MemberType NoteProperty -Name $Name -Value $Value }
+    return (Save-AllShares -Config $config)
+}
+
+function Enable-GuiFormScaling {
+    <# .SYNOPSIS
+        Windows Forms layouts use pixel positions designed at 96 DPI. PowerShell 7 is DPI aware, so at
+        125% or 150% text grows while positions would not; this scales positions and sizes to match.
+        Windows PowerShell 5.1 is not DPI aware: there the current DPI reads 96 and nothing changes.
+    #>
+    param([Parameter(Mandatory = $true)][System.Windows.Forms.Form]$Form)
+    $Form.SuspendLayout()
+    $Form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+    $Form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+    $Form.ResumeLayout($true)
+}
+
+function Show-GuiMessage {
+    <# .SYNOPSIS
+        Shows a message in the active GUI style. Returns OK, Yes, No or Cancel.
+    .PARAMETER YesText
+        Verb for the primary button in the Fluent interface, such as 'Delete'.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [string]$Title = 'Share Manager',
+        [ValidateSet('OK', 'OKCancel', 'YesNo', 'YesNoCancel')][string]$Buttons = 'OK',
+        [ValidateSet('None', 'Information', 'Warning', 'Error', 'Question')][string]$Icon = 'Information',
+        [ValidateSet('First', 'Second')][string]$DefaultButton = 'First',
+        [string]$YesText,
+        [string]$NoText
+    )
+    if ($script:GuiFlavor -eq 'Fluent') {
+        try { return (Show-FluentMessage @PSBoundParameters) }
+        catch { Write-ActionLog -Message "Fluent message failed; using MessageBox: $_" -Level DEBUG -Category 'GUI' }
+    }
+    $default = if ($DefaultButton -eq 'Second') { 'Button2' } else { 'Button1' }
+    # Windows message boxes cannot relabel buttons, so explain custom choices in the text.
+    if ($Buttons -ne 'OK' -and ($YesText -or $NoText)) {
+        $legend = @()
+        if ($YesText) { $legend += "$(if ($Buttons -eq 'OKCancel') { 'OK' } else { 'Yes' }) = $YesText" }
+        if ($NoText -and $Buttons -ne 'OKCancel') { $legend += "No = $NoText" }
+        $Message = "$Message`n`n" + ($legend -join '   |   ')
+    }
+    return [string][System.Windows.Forms.MessageBox]::Show($Message, $Title, $Buttons, $Icon, $default)
+}
+
+function Invoke-GuiBackgroundTask {
+    <# .SYNOPSIS
+        Runs a script block in a separate runspace behind a small progress window and returns its output.
+        Only the named functions enter the worker. Errors propagate to the caller.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Title,
+        [Parameter(Mandatory = $true)][string]$Message,
+        [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock,
+        [object[]]$ArgumentList = @(),
+        [string[]]$FunctionName = @()
+    )
+    $definitions = foreach ($name in $FunctionName) {
+        "function $name {`n$((Get-Command $name -CommandType Function).Definition)`n}"
+    }
+    $worker = [PowerShell]::Create()
+    if ($script:GuiFlavor -eq 'Fluent') {
+        try {
+            if ($definitions) { $null = $worker.AddScript($definitions -join "`n") }
+            $null = $worker.AddScript($ScriptBlock.ToString())
+            foreach ($argument in $ArgumentList) { $null = $worker.AddArgument($argument) }
+            $pending = $worker.BeginInvoke()
+            Show-FluentProgress -Title $Title -Message $Message -AsyncResult $pending
+            $result = $worker.EndInvoke($pending)
+            if ($worker.HadErrors) { throw $worker.Streams.Error[0] }
+            return $result
+        }
+        finally { $worker.Dispose() }
+    }
+    $dialog = New-Object System.Windows.Forms.Form
+    $timer = New-Object System.Windows.Forms.Timer
+    try {
+        $dialog.Text = $Title
+        $dialog.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+        $dialog.ClientSize = New-Object System.Drawing.Size(460, 95)
+        $dialog.FormBorderStyle = 'FixedDialog'
+        $dialog.StartPosition = 'CenterScreen'
+        $dialog.ControlBox = $false
+        $dialog.ShowInTaskbar = $false
+        $label = New-Object System.Windows.Forms.Label
+        $label.Dock = 'Top'
+        $label.Height = 60
+        $label.TextAlign = 'MiddleCenter'
+        $label.Text = $Message
+        $progress = New-Object System.Windows.Forms.ProgressBar
+        $progress.Dock = 'Bottom'
+        $progress.Style = 'Marquee'
+        $dialog.Controls.AddRange(@($label, $progress))
+        if ($definitions) { $null = $worker.AddScript($definitions -join "`n") }
+        $null = $worker.AddScript($ScriptBlock.ToString())
+        foreach ($argument in $ArgumentList) { $null = $worker.AddArgument($argument) }
+        $pending = $worker.BeginInvoke()
+        $timer.Interval = 100
+        $timer.Add_Tick({ if ($pending.IsCompleted) { $timer.Stop(); $dialog.Close() } })
+        $timer.Start()
+        Enable-GuiFormScaling -Form $dialog
+        $null = $dialog.ShowDialog()
+        $result = $worker.EndInvoke($pending)
+        if ($worker.HadErrors) { throw $worker.Streams.Error[0] }
+        return $result
+    }
+    finally {
+        $timer.Stop()
+        $timer.Dispose()
+        $dialog.Dispose()
+        $worker.Dispose()
+    }
+}
+
+function Show-PowerShell7Offer {
+    <# .SYNOPSIS
+        Asks once whether to install (or update) PowerShell 7 for the Fluent interface. Returns Install or Decline.
+    #>
+    param([ValidateSet('Install', 'Upgrade')][string]$Kind = 'Install', [version]$InstalledVersion)
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Share Manager'
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $form.ClientSize = New-Object System.Drawing.Size(460, 250)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.StartPosition = 'CenterScreen'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+
+    $heading = New-Object System.Windows.Forms.Label
+    $heading.Text = 'Try the new Windows 11 look'
+    $heading.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 14)
+    $heading.SetBounds(24, 20, 412, 32)
+    $body = New-Object System.Windows.Forms.Label
+    $body.Text = if ($Kind -eq 'Upgrade') {
+        "Share Manager has a modern interface with Windows 11 styling and automatic dark mode. It needs PowerShell $((Get-FluentRequirement).PowerShell.ToString(2)) or later; this PC has PowerShell $InstalledVersion.`n`nUpdating doesn't change your shares or saved credentials. Windows may ask for administrator approval."
+    } else {
+        "Share Manager has a modern interface with Windows 11 styling and automatic dark mode. It runs on PowerShell 7, Microsoft's free, current PowerShell. It installs next to Windows PowerShell and doesn't change your shares or saved credentials.`n`nWindows may ask for administrator approval."
+    }
+    $body.SetBounds(24, 60, 412, 110)
+    $note = New-Object System.Windows.Forms.Label
+    $note.Text = 'You can install it later from Preferences.'
+    $note.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $note.SetBounds(24, 178, 412, 20)
+
+    $install = New-Object System.Windows.Forms.Button
+    $install.Text = if ($Kind -eq 'Upgrade') { 'Update PowerShell 7' } else { 'Install PowerShell 7' }
+    $install.SetBounds(176, 206, 150, 30)
+    $install.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $later = New-Object System.Windows.Forms.Button
+    $later.Text = 'No thanks'
+    $later.SetBounds(336, 206, 100, 30)
+    $later.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.AddRange(@($heading, $body, $note, $install, $later))
+    $form.AcceptButton = $install
+    $form.CancelButton = $later
+    Enable-GuiFormScaling -Form $form
+    $answer = $form.ShowDialog()
+    $form.Dispose()
+    if ($answer -eq [System.Windows.Forms.DialogResult]::OK) { return 'Install' }
+    return 'Decline'
+}
+
+function Install-PowerShell7 {
+    <# .SYNOPSIS
+        Installs or updates PowerShell 7 with winget. Returns Success, the installation found afterwards, and a message.
+    #>
+    param([switch]$Upgrade)
+    $requirement = Get-FluentRequirement
+    $winget = Get-Command -Name 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $winget) {
+        return [PSCustomObject]@{ Success = $false; Installation = $null; Reason = 'NoWinget'; Message = 'winget (App Installer) is not available on this PC.' }
+    }
+    $verb = if ($Upgrade) { 'upgrade' } else { 'install' }
+    $arguments = "$verb --id Microsoft.PowerShell --exact --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity"
+    Write-ActionLog -Message "PowerShell 7 $verb started" -Category 'Host'
+    $exitCode = $null
+    try {
+        $exitCode = Invoke-GuiBackgroundTask -Title 'Share Manager' `
+            -Message "Installing PowerShell 7 with winget...`nWindows may ask for permission." `
+            -ScriptBlock {
+                param($path, $argumentLine)
+                $process = Start-Process -FilePath $path -ArgumentList $argumentLine -Wait -PassThru -WindowStyle Hidden
+                $process.ExitCode
+            } -ArgumentList @($winget.Source, $arguments)
+    } catch {
+        Write-ActionLog -Message "PowerShell 7 $verb failed to start: $_" -Level WARN -Category 'Host'
+    }
+    # Judge by what is installed, not by the exit code: winget can return an error while the
+    # installer succeeded (or already had), and the new files can appear a moment later.
+    $installation = Wait-PowerShell7Installation -TimeoutSeconds $(if ($null -eq $exitCode) { 3 } else { 20 })
+    $success = [bool]($installation -and $installation.Version -ge $requirement.PowerShell)
+    $level = if ($success) { 'INFO' } else { 'WARN' }
+    $outcome = Get-WingetExitDescription -ExitCode $exitCode
+    Write-ActionLog -Message "PowerShell 7 $verb finished (exit code: $exitCode, found: $($installation.Version), registered: $((Get-PowerShell7RegisteredLocations) -join '; '))" -Level $level -Category 'Host'
+    $message = if ($success) { "PowerShell $($installation.Version) is installed." }
+        elseif ($installation) { "PowerShell $($installation.Version) is installed, but the Windows 11 look needs $($requirement.PowerShell) or later: $outcome" }
+        else { "PowerShell 7 could not be found after installing: $outcome" }
+    return [PSCustomObject]@{ Success = $success; Installation = $installation; Reason = $(if ($success) { 'Installed' } else { 'Failed' }); Message = $message }
+}
+
+function Invoke-PowerShell7Setup {
+    <# .SYNOPSIS
+        Installs or updates PowerShell 7 after consent and explains the outcome. Returns $true when it is ready.
+    #>
+    param([switch]$Upgrade)
+    $result = Install-PowerShell7 -Upgrade:$Upgrade
+    if ($result.Success) { return $true }
+    $helpUrl = 'https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows'
+    $answer = Show-GuiMessage -Message "$($result.Message)`n`nOpen the Microsoft download page to install it manually?" `
+        -Title 'PowerShell 7' -Buttons YesNo -Icon Warning
+    if ($answer -eq 'Yes') { Start-Process $helpUrl }
+    return $false
+}
+
+function Resolve-GuiHost {
+    <# .SYNOPSIS
+        Chooses the GUI host and acts on it. Returns Fluent, Standard or Relaunched.
+    .PARAMETER AllowOffer
+        Ask once to install or update PowerShell 7 when it would enable the Fluent interface.
+    .PARAMETER Theme
+        Theme to plan for; defaults to the saved preference.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme)
+    if (-not $Theme) { $Theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic' }
+    $pwsh = Get-PowerShell7Installation
+    $plan = Get-GuiHostPlan -Theme $Theme -Edition $PSVersionTable.PSEdition -HostVersion $PSVersionTable.PSVersion `
+        -WindowsBuild (Get-WindowsBuildNumber) -PowerShell7 $pwsh `
+        -PromptState (Get-PreferenceValue -Name 'PowerShell7Prompt' -Default 'Ask') -NoHostSwitch:$NoHostSwitch `
+        -FluentStyle (Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean)
+    Write-ActionLog -Message "GUI host plan: $plan" -Level DEBUG -Category 'Host'
+
+    switch ($plan) {
+        'Fluent' {
+            if (Test-FluentGuiRuntime) { return 'Fluent' }
+            return 'Standard'
+        }
+        'Relaunch' {
+            Write-Host "Opening Share Manager in PowerShell $($pwsh.Version)..." -ForegroundColor Cyan
+            Start-ShareManagerProcess -Mode GUI -HostPath $pwsh.Path -NoHostSwitch
+            return 'Relaunched'
+        }
+        { $_ -in @('OfferInstall', 'OfferUpgrade') } {
+            if (-not $AllowOffer) { return 'Standard' }
+            Set-GuiVisualStyle -Theme 'Modern'
+            $kind = if ($plan -eq 'OfferUpgrade') { 'Upgrade' } else { 'Install' }
+            if ((Show-PowerShell7Offer -Kind $kind -InstalledVersion $(if ($pwsh) { $pwsh.Version })) -ne 'Install') {
+                [void](Set-PreferenceValue -Name 'PowerShell7Prompt' -Value 'Declined')
+                Write-ActionLog -Message 'PowerShell 7 offer declined' -Category 'Host'
+                return 'Standard'
+            }
+            if (-not (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade'))) { return 'Standard' }
+            $ready = Get-PowerShell7Installation
+            [void](Show-GuiMessage -Message 'PowerShell 7 is ready. Share Manager will reopen with the modern interface.' -Title 'Share Manager')
+            Start-ShareManagerProcess -Mode GUI -HostPath $ready.Path -NoHostSwitch
+            return 'Relaunched'
+        }
+        default { return 'Standard' }
+    }
+}
+
+function Start-GuiMode {
+    <# .SYNOPSIS
+        Runs setup if needed, then the Fluent interface (PowerShell 7.5+, Modern theme) or the WinForms interface.
+    #>
+    param([bool]$NeedsSetup, [switch]$NoHostSwitch)
+    $script:UseGUI = $true
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
+    $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
+    $hostChoice = Resolve-GuiHost -NoHostSwitch:$NoHostSwitch -Theme $planTheme
+    if ($hostChoice -eq 'Relaunched') { return }
+    if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
+    # Load the background runner while setup or the main window is prepared.
+    Start-GuiRunner
+
+    if ($NeedsSetup) {
+        if (-not (Initialize-Config-GUI)) {
+            Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
+            return
+        }
+    }
+    if ($hostChoice -ne 'Fluent') {
+        $hostChoice = Resolve-GuiHost -NoHostSwitch:$NoHostSwitch -AllowOffer
+        if ($hostChoice -eq 'Relaunched') { return }
+        if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
+    }
+
+    # Ensure automap scripts exist and match this version when persistent mapping is enabled.
+    if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
+        Install-LogonScript -Silent
+    }
+
+    $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
+    if ($hostChoice -eq 'Fluent' -and $theme -eq 'Modern') {
+        if (Show-FluentGUI) { return }
+        Write-ActionLog -Message "Using the standard interface because the Fluent interface could not load" -Level WARN -Category 'GUI'
+    }
+    # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
+    $script:GuiFlavor = 'WinForms'
+    Show-GUI
+}
+
+#endregion
+
+#region Credential Form
 
 function Confirm-ShareCredential {
     param([string]$Username, [switch]$Gui, [switch]$KeepExisting, [switch]$ReplaceExisting, [string]$ShareId, [switch]$ReturnToReview)
@@ -3795,16 +4463,14 @@ function Confirm-ShareCredential {
         if ($linked.Count -eq 0) {
             # The explicit change-password action is sufficient for an unshared credential.
         } elseif ($Gui) {
-            if ([System.Windows.Forms.MessageBox]::Show($question, 'Replace Shared Password', 'YesNo', 'Warning') -ne 'Yes') { return $false }
+            if ((Show-GuiMessage -Message ($question) -Title ('Replace Shared Password') -Buttons 'YesNo' -Icon 'Warning') -ne 'Yes') { return $false }
         } else {
             Write-Host "  $usage" -ForegroundColor Yellow
             if ((Read-CliPrompt "  Replace the saved password for $Username for all linked shares? (Y/N) [N]") -ne 'Y') { return $false }
         }
     } elseif ($existing) {
         if ($Gui) {
-            $answer = [System.Windows.Forms.MessageBox]::Show(
-                "Reuse the saved credential for $Username ?`n`n$usage`n`nYes: reuse. No: replace the password for all linked shares. Cancel: return without saving the share.",
-                'Share Credential', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Question)
+            $answer = (Show-GuiMessage -Message ("A password is already saved for $Username. Use it for this share, or replace it for every share that uses $Username?`n`n$usage") -Title ('Saved password found') -Buttons 'YesNoCancel' -Icon 'Question' -YesText 'Use saved password' -NoText 'Replace password')
             if ($answer -eq 'Yes') { return $true }
             if ($answer -ne 'No') { return $false }
         } else {
@@ -3815,7 +4481,7 @@ function Confirm-ShareCredential {
         }
     } elseif ($linked.Count) {
         if ($Gui) {
-            if ([System.Windows.Forms.MessageBox]::Show("Saving a password for $Username also affects these shares:`n$usage`n`nContinue?", 'Shared Credential', 'YesNo', 'Warning') -ne 'Yes') { return $false }
+            if ((Show-GuiMessage -Message ("Saving a password for $Username also affects these shares:`n$usage`n`nContinue?") -Title ('Shared Credential') -Buttons 'YesNo' -Icon 'Warning') -ne 'Yes') { return $false }
         } else {
             Write-Host "  $usage" -ForegroundColor Yellow
             if ((Read-CliPrompt '  Save a password for all these shares? (Y/N) [N]') -ne 'Y') { return $false }
@@ -3825,7 +4491,7 @@ function Confirm-ShareCredential {
         $credential = Show-CredentialForm -Username $Username -Message "Credential for $Username"
         if (-not $credential) { return $false }
         if ($credential.UserName -ne $Username) {
-            [void][System.Windows.Forms.MessageBox]::Show('Change the username in the share dialog first, then save again.', 'Username Changed')
+            [void](Show-GuiMessage -Message ('Change the username in the share dialog first, then save again.') -Title ('Username Changed') -Icon None)
             return $false
         }
     } else {
@@ -3861,112 +4527,110 @@ function Show-CredentialForm {
         [string]$Message = "Enter credentials",
         [switch]$ShowUsernameDropdown
     )
+    if ($script:GuiFlavor -eq 'Fluent') {
+        return (Show-FluentCredentialPrompt -Username $Username -Message $Message -ShowUsernameDropdown:$ShowUsernameDropdown)
+    }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     $form = New-Object System.Windows.Forms.Form
     $form.Text = $Message
-    $form.Width = 350
-    $form.Height = 220
     $form.StartPosition = "CenterParent"
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.SuspendLayout()
+    $layout = New-GuiDialogLayout -Form $form -MinimumWidth 320
+
+    # Labels and fields in two columns; the fields take the remaining width.
+    $fields = New-Object System.Windows.Forms.TableLayoutPanel
+    $fields.ColumnCount = 2
+    $fields.AutoSize = $true
+    $fields.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $fields.Dock = [System.Windows.Forms.DockStyle]::Fill
+    [void]$fields.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$fields.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 
     $lblUser = New-Object System.Windows.Forms.Label
     $lblUser.Text = "Username:"
-    $lblUser.Left = 20
-    $lblUser.Top = 20
-    $lblUser.Width = 80
-    $form.Controls.Add($lblUser)
+    $lblUser.AutoSize = $true
+    $lblUser.Anchor = [System.Windows.Forms.AnchorStyles]::Left
 
     # Use ComboBox for smart username suggestions
     $txtUser = New-Object System.Windows.Forms.ComboBox
-    $txtUser.Left = 110
-    $txtUser.Top = 18
-    $txtUser.Width = 200
+    $txtUser.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $txtUser.MinimumSize = New-Object System.Drawing.Size(220, 0)
     $txtUser.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
     $txtUser.AutoCompleteMode = [System.Windows.Forms.AutoCompleteMode]::SuggestAppend
     $txtUser.AutoCompleteSource = [System.Windows.Forms.AutoCompleteSource]::ListItems
-    
     if ($ShowUsernameDropdown) {
-        $recentUsers = Get-RecentUsernames
-        foreach ($user in $recentUsers) {
-            [void]$txtUser.Items.Add($user)
-        }
+        foreach ($user in @(Get-RecentUsernames)) { [void]$txtUser.Items.Add($user) }
     }
-    
-    if ($Username) {
-        $txtUser.Text = $Username
-    }
-    $form.Controls.Add($txtUser)
+    if ($Username) { $txtUser.Text = $Username }
 
     $lblPass = New-Object System.Windows.Forms.Label
     $lblPass.Text = "Password:"
-    $lblPass.Left = 20
-    $lblPass.Top = 60
-    $lblPass.Width = 80
-    $form.Controls.Add($lblPass)
+    $lblPass.AutoSize = $true
+    $lblPass.Anchor = [System.Windows.Forms.AnchorStyles]::Left
 
     $txtPass = New-Object System.Windows.Forms.TextBox
-    $txtPass.Left = 110
-    $txtPass.Top = 58
-    $txtPass.Width = 200
+    $txtPass.Dock = [System.Windows.Forms.DockStyle]::Fill
     $txtPass.UseSystemPasswordChar = $true
-    $form.Controls.Add($txtPass)
 
-    $btnOK = New-Object System.Windows.Forms.Button
-    $btnOK.Text = "OK"
-    $btnOK.Left = 60
-    $btnOK.Top = 110
-    $btnOK.Width = 80
+    $fields.Controls.Add($lblUser, 0, 0)
+    $fields.Controls.Add($txtUser, 1, 0)
+    $fields.Controls.Add($lblPass, 0, 1)
+    $fields.Controls.Add($txtPass, 1, 1)
+    $layout.Controls.Add($fields)
+
+    $buttons = New-GuiFlowPanel -Direction RightToLeft
+    $buttons.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $buttons.Margin = New-Object System.Windows.Forms.Padding(0, 12, 0, 0)
+    $btnCancel = New-GuiDialogButton -Text 'Cancel'
+    $btnCancel.Add_Click({ $form.Tag = $null; $form.Close() })
+    $btnOK = New-GuiDialogButton -Text 'OK'
     $okHandler = {
         if ([string]::IsNullOrWhiteSpace($txtUser.Text) -or [string]::IsNullOrWhiteSpace($txtPass.Text)) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Username and password cannot be blank.",
-                $form.Text,
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Username and password cannot be blank.") -Title ($form.Text) -Buttons 'OK' -Icon 'Warning')
             return
         }
         $form.Tag = @($txtUser.Text, $txtPass.Text)
         $form.Close()
     }
     $btnOK.Add_Click($okHandler)
-    $form.Controls.Add($btnOK)
+    $buttons.Controls.Add($btnCancel)
+    $buttons.Controls.Add($btnOK)
+    $layout.Controls.Add($buttons)
+    $form.CancelButton = $btnCancel
 
     # Add Ctrl+A and Enter key support
     Add-CtrlASupport -TextBox $txtUser -NextControl $txtPass
     Add-CtrlASupport -TextBox $txtPass -NextControl $btnOK
-
-    # Pressing Enter in password box triggers OK (legacy handler, now handled by Add-CtrlASupport)
+    # Enter in the password box saves.
     $txtPass.Add_KeyDown({
         if ($_.KeyCode -eq 'Enter') {
             $btnOK.PerformClick()
         }
     })
+    # Start in the password box when the username is known.
+    if ($Username) { $form.Add_Shown({ $txtPass.Focus() }) }
 
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = "Cancel"
-    $btnCancel.Left = 180
-    $btnCancel.Top = 110
-    $btnCancel.Width = 80
-    $btnCancel.Add_Click({ $form.Tag = $null; $form.Close() })
-    $form.Controls.Add($btnCancel)
-
+    $form.ResumeLayout($true)
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
-    if ($null -ne $form.Tag) {
-        $user = $form.Tag[0]
-        $pass = $form.Tag[1]
-        $secure = ConvertTo-SecureString $pass -AsPlainText -Force
-        return New-Object System.Management.Automation.PSCredential($user, $secure)
-    } else {
-        return $null
+    $tag = $form.Tag
+    $form.Dispose()
+    if ($null -ne $tag) {
+        $secure = ConvertTo-SecureString $tag[1] -AsPlainText -Force
+        return New-Object System.Management.Automation.PSCredential($tag[0], $secure)
     }
+    return $null
 }
 
 #endregion
 
 #region CLI Interface
+
 function Resolve-CliPrefix {
     param([string]$InputText, [hashtable]$Commands)
     if ([string]::IsNullOrWhiteSpace($InputText)) { return $null }
@@ -4594,9 +5258,7 @@ function Start-CliMode {
             "G" {
                 Write-Host "  Switching to GUI mode..." -ForegroundColor Cyan
                 Write-ActionLog -Message "Switching from CLI to GUI mode" -Level INFO -Category 'Startup'
-                Start-Process -FilePath "powershell.exe" `
-                    -ArgumentList "-ExecutionPolicy Bypass -STA -File `"$PSCommandPath`" -StartupMode GUI" `
-                    -WindowStyle Normal
+                Start-ShareManagerProcess -Mode GUI
                 exit
             }
             "Q" { 
@@ -4616,7 +5278,7 @@ function Start-CliMode {
         }
         
         # Only pause for actions that need it (skip for actions with their own pause)
-        if ($choice -and $choice -notin @("Q", "G", "H", "3", "B", "P", "D", "C", "N") + $autoContinue) {
+        if ($choice -and $choice -notin @("Q", "G", "H", "3", "B", "P", "K", "D", "C", "N") + $autoContinue) {
             Write-Host ""
             Write-Host "  Press any key..." -ForegroundColor DarkGray
             $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
@@ -5320,37 +5982,6 @@ function Edit-ShareCli {
     }
 }
 
-function Show-AllSharesCli {
-    Clear-Host
-    Write-Host ""
-    Write-Host "  ======[ ALL SHARES ]======" -ForegroundColor Cyan
-    
-    $shares = @(Get-ShareConfiguration)
-    
-    if ($shares.Count -eq 0) {
-        Write-Host "  No shares configured. Use option 1 to add." -ForegroundColor Yellow
-        return
-    }
-    
-    Write-Host ""
-    foreach ($share in $shares) {
-        $connected = Test-ShareConnection -DriveLetter $share.DriveLetter
-        $icon = if ($connected) { "[*]" } else { "[ ]" }
-        $statusColor = if (-not $share.Enabled) { 'DarkGray' } elseif ($connected) { 'Green' } else { 'Yellow' }
-        
-        Write-Host "  $icon " -ForegroundColor $statusColor -NoNewline
-        Write-Host "$($share.Name) " -ForegroundColor $(if ($connected) { "White" } else { "Gray" }) -NoNewline
-        Write-Host "[$($share.DriveLetter):]" -ForegroundColor DarkGray
-        Write-Host "      $($share.SharePath)" -ForegroundColor DarkGray
-        if (-not [string]::IsNullOrWhiteSpace($share.Description)) {
-            Write-Host "      $($share.Description)" -ForegroundColor DarkGray
-        }
-        if (-not $share.Enabled) {
-            Write-Host "      [DISABLED]" -ForegroundColor DarkGray
-        }
-    }
-}
-
 function Read-ValidatedInput {
     <#
     .SYNOPSIS
@@ -5737,155 +6368,6 @@ function Remove-ShareCli {
         }
     } else {
         Write-Host "  Cancelled" -ForegroundColor Gray
-    }
-}
-
-function Connect-ShareCli {
-    Clear-Host
-    Write-Host ""
-    Write-Host "  ======[ CONNECT SHARE ]======" -ForegroundColor Cyan
-    Write-Host ""
-    
-    $shares = @(Get-ShareConfiguration | Where-Object { $_.Enabled })
-    if ($shares.Count -eq 0) {
-        Write-Host "  No enabled shares configured." -ForegroundColor Yellow
-        return
-    }
-    
-    # Show only disconnected shares
-    $disconnected = @($shares | Where-Object { -not (Test-ShareConnection -DriveLetter $_.DriveLetter) })
-    if ($disconnected.Count -eq 0) {
-        Write-Host "  [OK] All enabled shares are already connected!" -ForegroundColor Green
-        return
-    }
-    
-    Write-Host "  Disconnected Shares:" -ForegroundColor Gray
-    Write-Host ""
-    for ($i = 0; $i -lt $disconnected.Count; $i++) {
-        Write-Host "  $($i + 1). " -NoNewline -ForegroundColor White
-        Write-Host "$($disconnected[$i].Name)" -NoNewline
-        Write-Host " [$($disconnected[$i].DriveLetter):]" -ForegroundColor DarkGray
-    }
-    
-    Write-Host ""
-    Write-Host "  Enter number to connect (or 0 to cancel): " -NoNewline -ForegroundColor White
-    $choice = Read-CliPrompt
-    $num = 0
-    if ([int]::TryParse($choice, [ref]$num) -and $num -gt 0 -and $num -le $disconnected.Count) {
-        $share = $disconnected[$num - 1]
-        
-        Write-Host ""
-        Write-Host "  Connecting to '$($share.Name)'..." -ForegroundColor Cyan
-        
-        $cred = Get-CredentialForShare -Username $share.Username
-        $maxRetries = 3
-        $attempt = 0
-        $connected = $false
-        
-        while ($attempt -lt $maxRetries -and -not $connected) {
-            $attempt++
-            
-            if (-not $cred) {
-                Write-Host "  [!] No saved credentials found" -ForegroundColor Yellow
-                $password = Read-Password "  Enter password: "
-                if ($password.Length -gt 0) {
-                    $cred = New-Object System.Management.Automation.PSCredential($share.Username, $password)
-                } else {
-                    Write-Host "  [X] Connection cancelled" -ForegroundColor Red
-                    return
-                }
-            }
-            
-            $result = Connect-NetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred -ReturnStatus -Silent
-            
-            if ($result.Success) {
-                $connected = $true
-                Write-Host "  [OK] Connected successfully!" -ForegroundColor Green
-                
-                # Offer to save credentials if they weren't saved
-                if ($attempt -gt 1 -or -not (Get-CredentialForShare -Username $share.Username)) {
-                    Write-Host "  Save these credentials? (Y/N) [Y]: " -NoNewline
-                    $save = Read-CliPrompt
-                    if ($save -eq "" -or $save -match '^[Yy]$') {
-                        Save-Credential -Credential $cred
-                    }
-                }
-                
-                # Update last connected
-                $config = Get-CachedConfig
-                $shareObj = $config.Shares | Where-Object { $_.Id -eq $share.Id }
-                if ($shareObj) {
-                    $shareObj.LastConnected = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-                    Save-AllShares -Config $config | Out-Null
-                }
-            } else {
-                # Check if it's an authentication error
-                if ($result.ErrorType -eq "Authentication") {
-                    if ($attempt -lt $maxRetries) {
-                        Write-Host "  [X] Authentication failed!" -ForegroundColor Red
-                        Write-Host "  Retry with different credentials? (Y/N) [Y]: " -NoNewline -ForegroundColor Yellow
-                        $retry = Read-CliPrompt
-                        if ($retry -eq "" -or $retry -match '^[Yy]$') {
-                            $cred = $null  # Force re-prompt
-                            continue
-                        } else {
-                            Write-Host "  [X] Connection cancelled" -ForegroundColor Red
-                            break
-                        }
-                    } else {
-                        Write-Host "  [X] Authentication failed after $maxRetries attempts" -ForegroundColor Red
-                    }
-                } else {
-                    # Non-auth error, don't retry
-                    Write-Host "  [X] Connection failed: $($result.ErrorMessage)" -ForegroundColor Red
-                    break
-                }
-            }
-        }
-    }
-}
-
-function Disconnect-ShareCli {
-    Clear-Host
-    Write-Host ""
-    Write-Host "  ======[ DISCONNECT SHARE ]======" -ForegroundColor Cyan
-    Write-Host ""
-    
-    $shares = @(Get-ShareConfiguration | Where-Object { $_.DriveLetter })
-    
-    if ($shares.Count -eq 0) {
-        Write-Host "  No shares with drive letters are configured." -ForegroundColor Yellow
-        return
-    }
-    
-    Write-Host "  Configured Shares:" -ForegroundColor Gray
-    Write-Host ""
-    for ($i = 0; $i -lt $shares.Count; $i++) {
-        $isConnected = Test-ShareConnection -DriveLetter $shares[$i].DriveLetter
-        $statusText = if ($isConnected) { "connected" } else { "not detected" }
-        $statusColor = if ($isConnected) { "Green" } else { "DarkGray" }
-        Write-Host "  $($i + 1). " -NoNewline -ForegroundColor White
-        Write-Host "$($shares[$i].Name)" -NoNewline
-        Write-Host " [$($shares[$i].DriveLetter):] " -NoNewline -ForegroundColor DarkGray
-        Write-Host "($statusText)" -ForegroundColor $statusColor
-    }
-    
-    Write-Host ""
-    Write-Host "  Enter number to disconnect (or 0 to cancel): " -NoNewline -ForegroundColor White
-    $choice = Read-CliPrompt
-    $num = 0
-    if ([int]::TryParse($choice, [ref]$num) -and $num -gt 0 -and $num -le $shares.Count) {
-        $share = $shares[$num - 1]
-        Write-Host ""
-        Write-Host "  Disconnecting '$($share.Name)'..." -ForegroundColor Yellow
-        $result = Disconnect-NetworkShare -DriveLetter $share.DriveLetter -ReturnStatus
-        if ($result.Success) {
-            Write-Host "  [OK] Disconnected" -ForegroundColor Green
-        } elseif ($result.ErrorType -eq "NotMapped") {
-            Write-Host "  [ ] Not mapped" -ForegroundColor DarkGray
-        } else {
-            Write-Host "  [X] Failed: $($result.ErrorMessage)" -ForegroundColor Red
-        }
     }
 }
 
@@ -6469,288 +6951,239 @@ function Show-CLI-Menu {
     Write-Host ' Quit' -ForegroundColor Gray
 }
 
-function Set-CliSettings {
-    $cfg = Import-ShareConfig
-    if (-not $cfg) { return }
-
-    $oldDrive = $cfg.DriveLetter
-    $prefs    = $cfg.Preferences
-
-    Write-Host "Current Share Path : $($cfg.SharePath)"
-    Write-Host "Current DriveLetter: $($cfg.DriveLetter)"
-    Write-Host "Current Username   : $($cfg.Username)"
-    Write-Host ""
-
-    do {
-        $newSharePath = Read-CliPrompt "New share (UNC), or Enter to keep"
-        if ($newSharePath -eq "") { break }
-        if ($newSharePath -match '^\\\\[^\\]+\\') {
-            $cfg.SharePath = $newSharePath
-            break
-        }
-        else {
-            Write-Host "Invalid UNC; or leave blank." -ForegroundColor Yellow
-        }
-    } while ($true)
-
-    do {
-        $newDriveLetter = Read-CliPrompt "New drive letter (A-Z), or Enter"
-        if ($newDriveLetter -eq "") { break }
-        if ($newDriveLetter -match '^[A-Za-z]$') {
-            $cfg.DriveLetter = $newDriveLetter.ToUpper()
-            break
-        }
-        else {
-            Write-Host "Enter single letter A-Z, or blank." -ForegroundColor Yellow
-        }
-    } while ($true)
-
-    $newUsername = Read-CliPrompt "New username, or Enter"
-    if ($newUsername -ne "") {
-        $cfg.Username = $newUsername
+function Read-CliMenuKey {
+    <# .SYNOPSIS
+        Reads one menu choice. In a console a single key press is enough (Esc returns 'B'); with
+        redirected input a line is read instead. Returns the choice in upper case.
+    #>
+    param([string]$Prompt = 'Choice (Esc goes back)')
+    if (Test-CliInteractiveInput) {
+        Write-Host "  ${Prompt}: " -NoNewline -ForegroundColor Cyan
+        $key = Read-CliKey
+        if ($key.VirtualKeyCode -eq 27) { Write-Host ''; return 'B' }
+        if ($key.VirtualKeyCode -eq 13) { Write-Host ''; return '' }
+        $text = [string]$key.Character
+        Write-Host $text
+        return $text.Trim().ToUpperInvariant()
     }
+    try { $line = Read-CliPrompt "  $Prompt" } catch [System.OperationCanceledException] { return 'B' }
+    if ($null -eq $line) { return 'B' }
+    return $line.Trim().ToUpperInvariant()
+}
 
-    Save-Config -SharePath       $cfg.SharePath `
-                -DriveLetter     $cfg.DriveLetter `
-                -Username        $cfg.Username `
-                -UnmapOldMapping $prefs.UnmapOldMapping `
-                -PreferredMode   $prefs.PreferredMode
+function Wait-CliKeyPress {
+    param([string]$Message = 'Press any key to continue...')
+    Write-Host ''
+    Write-Host "  $Message" -ForegroundColor DarkGray
+    if (Test-CliInteractiveInput) { $null = Read-CliKey }
+}
 
-    if ($prefs.UnmapOldMapping -and $oldDrive -ne $cfg.DriveLetter -and (Test-Path "$oldDrive`:")) {
-        Disconnect-NetworkShare -DriveLetter $oldDrive
-        Write-Host "Old drive $oldDrive unmapped due to letter change." -ForegroundColor Yellow
-        Write-ActionLog "Unmapped old drive $oldDrive"
+function Write-CliToggleOption {
+    param([string]$Key, [string]$Label, [bool]$Value, [string]$Note = '')
+    Write-Host "  $Key" -NoNewline -ForegroundColor Yellow
+    Write-Host (" {0,-28}" -f $Label) -NoNewline -ForegroundColor Gray
+    if ($Value) { Write-Host 'On ' -NoNewline -ForegroundColor Green }
+    else { Write-Host 'Off' -NoNewline -ForegroundColor DarkGray }
+    if ($Note) { Write-Host "  $Note" -ForegroundColor DarkGray } else { Write-Host '' }
+}
+
+function Write-CliValueOption {
+    param([string]$Key, [string]$Label, [string]$Value, [string]$Note = '')
+    Write-Host "  $Key" -NoNewline -ForegroundColor Yellow
+    Write-Host (" {0,-28}" -f $Label) -NoNewline -ForegroundColor Gray
+    Write-Host $Value -NoNewline -ForegroundColor White
+    if ($Note) { Write-Host "  $Note" -ForegroundColor DarkGray } else { Write-Host '' }
+}
+
+function Read-CliNumber {
+    <# .SYNOPSIS
+        Asks for a whole number in a range. Enter keeps the current value; Esc cancels ($null).
+    #>
+    param([string]$Prompt, [int]$Minimum, [int]$Maximum, [int]$Current)
+    while ($true) {
+        try { $text = Read-CliPrompt "  $Prompt ($Minimum-$Maximum, Enter keeps $Current)" }
+        catch [System.OperationCanceledException] { return $null }
+        if ([string]::IsNullOrWhiteSpace($text)) { return $Current }
+        $parsed = 0
+        if ([int]::TryParse($text.Trim(), [ref]$parsed) -and $parsed -ge $Minimum -and $parsed -le $Maximum) { return $parsed }
+        Write-Host "  Enter a number between $Minimum and $Maximum." -ForegroundColor Yellow
     }
 }
 
-function Set-CliPreferences {
-    $config = Get-CachedConfig
-    if (-not $config) { return }
-    
-    # Ensure preferences exist with all defaults
-    if (-not $config.Preferences) {
-        $config.Preferences = [PSCustomObject]@{
-            UnmapOldMapping = $false
-            PreferredMode = "Prompt"
-            PersistentMapping = $false
-            SyncShareNameToDriveLabel = $true
-            UncProbeTimeoutSeconds = 3
-            NetUseTimeoutSeconds = 15
-        }
+function Set-CliPersistentMapping {
+    param([bool]$Enabled)
+    $previous = Get-PreferenceValue -Name 'PersistentMapping' -Default $false -AsBoolean
+    [void](Set-PreferenceValue -Name 'PersistentMapping' -Value $Enabled)
+    if ($Enabled -and -not $previous) {
+        Install-LogonScript
+        return 'Shares will reconnect at the next logon.'
     }
-    # Backfill SyncShareNameToDriveLabel if missing (for configs created before 2.1.1)
-    if (-not $config.Preferences.PSObject.Properties['SyncShareNameToDriveLabel']) {
-        $config.Preferences | Add-Member -MemberType NoteProperty -Name SyncShareNameToDriveLabel -Value $true -Force
+    if (-not $Enabled -and $previous) {
+        Remove-LogonScript
+        return 'Shares will no longer reconnect at logon.'
     }
-    if (-not $config.Preferences.PSObject.Properties['UncProbeTimeoutSeconds']) {
-        $config.Preferences | Add-Member -MemberType NoteProperty -Name UncProbeTimeoutSeconds -Value 3 -Force
-    }
-    if (-not $config.Preferences.PSObject.Properties['NetUseTimeoutSeconds']) {
-        $config.Preferences | Add-Member -MemberType NoteProperty -Name NetUseTimeoutSeconds -Value 15 -Force
-    }
-    
-    $prefs = $config.Preferences
+    return ''
+}
 
+function Set-CliPreferences {
+    $message = ''
     while ($true) {
+        $persistent = Get-PreferenceValue -Name 'PersistentMapping' -Default $false -AsBoolean
+        $keepConnected = Get-PreferenceValue -Name 'KeepConnected' -Default $false -AsBoolean
+        $unmapOld = Get-PreferenceValue -Name 'UnmapOldMapping' -Default $false -AsBoolean
+        $syncLabel = Get-PreferenceValue -Name 'SyncShareNameToDriveLabel' -Default $true -AsBoolean
+        $uncTimeout = Get-PreferenceValue -Name 'UncProbeTimeoutSeconds' -Default 3 -AsInteger
+        $netUseTimeout = Get-PreferenceValue -Name 'NetUseTimeoutSeconds' -Default 15 -AsInteger
+        $mode = [string](Get-PreferenceValue -Name 'PreferredMode' -Default 'Prompt')
+        if (-not $mode) { $mode = 'Prompt' }
+        $shortcutView = Get-DesktopShortcutView -Status (Get-DesktopShortcutStatus)
+
         Clear-Host
-        Write-Host "=== Preferences v$version ===" -ForegroundColor Cyan
-        Write-Host ""
-        Write-CliMenuOption -Key '1.' -Label 'Auto-unmap on drive change: ' -Value $prefs.UnmapOldMapping
-        Write-CliMenuOption -Key '2.' -Label 'Preferred startup mode    : ' -Value $prefs.PreferredMode
-        Write-CliMenuOption -Key '3.' -Label 'Persistent mapping        : ' -Value $prefs.PersistentMapping
-        $syncLabelValue = if ($prefs.PSObject.Properties['SyncShareNameToDriveLabel']) { $prefs.SyncShareNameToDriveLabel } else { $true }
-        Write-CliMenuOption -Key '4.' -Label 'Sync share name to label  : ' -Value $syncLabelValue
-        $uncTimeoutValue = if ($prefs.PSObject.Properties['UncProbeTimeoutSeconds']) { $prefs.UncProbeTimeoutSeconds } else { 3 }
-        $netUseTimeoutValue = if ($prefs.PSObject.Properties['NetUseTimeoutSeconds']) { $prefs.NetUseTimeoutSeconds } else { 15 }
-        Write-CliMenuOption -Key '5.' -Label 'UNC probe timeout (sec)   : ' -Value $uncTimeoutValue
-        Write-CliMenuOption -Key '6.' -Label 'Net use timeout (sec)     : ' -Value $netUseTimeoutValue
-        Write-CliMenuOption -Key '7.' -Label 'Back'
-        Write-Host ""
-        $choice = Read-CliPrompt "Select (1-7)"
+        Write-Host ''
+        Write-Host '  PREFERENCES' -ForegroundColor Cyan
+        Write-Host '  -----------' -ForegroundColor DarkGray
+        Write-Host '  CONNECTIONS' -ForegroundColor Cyan
+        Write-CliToggleOption -Key '1' -Label 'Reconnect at logon' -Value $persistent
+        Write-CliToggleOption -Key '2' -Label 'Keep drives connected' -Value $keepConnected -Note '(while the GUI is open)'
+        Write-CliToggleOption -Key '3' -Label 'Unmap old letter on change' -Value $unmapOld
+        Write-CliToggleOption -Key '4' -Label 'Use share name as label' -Value $syncLabel
+        Write-Host ''
+        Write-Host '  TIMEOUTS' -ForegroundColor Cyan
+        Write-CliValueOption -Key '5' -Label 'Share check' -Value "$uncTimeout s"
+        Write-CliValueOption -Key '6' -Label 'Connect' -Value "$netUseTimeout s"
+        Write-Host ''
+        Write-Host '  STARTUP' -ForegroundColor Cyan
+        Write-CliValueOption -Key '7' -Label 'Start in' -Value $mode -Note '(CLI, GUI or Prompt)'
+        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutView.ButtonText
+        Write-Host "      $($shortcutView.Text)" -ForegroundColor DarkGray
+        Write-Host ''
+        Write-CliMenuOption -Key 'B' -Label 'Back'
+        Write-Host ''
+        if ($message) {
+            Write-Host "  $message" -ForegroundColor $(if ($message -match 'could not|failed') { 'Red' } else { 'Green' })
+            Write-Host ''
+            $message = ''
+        }
+
+        $choice = Read-CliMenuKey -Prompt 'Press a number to change (Esc goes back)'
         switch ($choice) {
-            "1" {
-                do {
-                    $yn = Read-CliPrompt "Auto-unmap on letter change? (Y/N) [Y]"
-                    if ($yn -eq "" -or $yn -match '^[YyNn]$') { break }
-                    Write-Host "Enter Y or N." -ForegroundColor Yellow
-                } while ($true)
-                $config.Preferences.UnmapOldMapping = ($yn -eq "" -or $yn -match '^[Yy]$')
-                Save-AllShares -Config $config | Out-Null
-                Write-Host "Updated." -ForegroundColor Green
-                $prefs = $config.Preferences
+            '1' { $message = Set-CliPersistentMapping -Enabled (-not $persistent); if (-not $message) { $message = 'Saved.' } }
+            '2' {
+                [void](Set-PreferenceValue -Name 'KeepConnected' -Value (-not $keepConnected))
+                $message = if ($keepConnected) { 'Dropped drives are no longer reconnected.' } else { 'The GUI reconnects dropped drives every few minutes.' }
             }
-            "2" {
-                Write-Host "Mode: 1) CLI  2) GUI  3) Prompt"
-                do {
-                    $m = Read-CliPrompt "Enter 1, 2, or 3"
-                    if ($m -match '^[123]$') { break }
-                    Write-Host "Enter 1-3." -ForegroundColor Yellow
-                } while ($true)
-                switch ($m) {
-                    "1" { $config.Preferences.PreferredMode = "CLI" }
-                    "2" { $config.Preferences.PreferredMode = "GUI" }
-                    "3" { $config.Preferences.PreferredMode = "Prompt" }
-                }
-                Save-AllShares -Config $config | Out-Null
-                Write-Host "Updated." -ForegroundColor Green
-                $prefs = $config.Preferences
+            '3' { [void](Set-PreferenceValue -Name 'UnmapOldMapping' -Value (-not $unmapOld)); $message = 'Saved.' }
+            '4' { [void](Set-PreferenceValue -Name 'SyncShareNameToDriveLabel' -Value (-not $syncLabel)); $message = 'Saved.' }
+            '5' {
+                $value = Read-CliNumber -Prompt 'Seconds to wait for a share to answer' -Minimum 1 -Maximum 30 -Current $uncTimeout
+                if ($null -ne $value -and $value -ne $uncTimeout) { [void](Set-PreferenceValue -Name 'UncProbeTimeoutSeconds' -Value $value); $message = 'Saved.' }
             }
-            "3" {
-                do {
-                    $yn = Read-CliPrompt "Enable persistent mapping (reconnect at logon)? (Y/N) [N]"
-                    if ($yn -eq "" -or $yn -match '^[YyNn]$') { break }
-                    Write-Host "Enter Y or N." -ForegroundColor Yellow
-                } while ($true)
-                $oldPersistent = $config.Preferences.PersistentMapping
-                $config.Preferences.PersistentMapping = ($yn -match '^[Yy]$')
-                Save-AllShares -Config $config | Out-Null
-                
-                # Immediately update logon script based on new preference
-                if ($config.Preferences.PersistentMapping -and -not $oldPersistent) {
-                    # Enabling persistent mapping - install logon script
-                    Install-LogonScript
-                    Write-Host "Shares will reconnect at next logon." -ForegroundColor Green
-                    Write-Host ""
-                    Write-Host "Press any key to continue..." -ForegroundColor DarkGray
-                    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-                } elseif (-not $config.Preferences.PersistentMapping -and $oldPersistent) {
-                    # Disabling persistent mapping - remove logon script
-                    Remove-LogonScript
-                    Write-Host "Shares will not reconnect at logon." -ForegroundColor Yellow
-                    Write-Host ""
-                    Write-Host "Press any key to continue..." -ForegroundColor DarkGray
-                    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-                }
-                
-                Write-Host "Updated." -ForegroundColor Green
-                $prefs = $config.Preferences
+            '6' {
+                $value = Read-CliNumber -Prompt 'Seconds to wait for a connection' -Minimum 5 -Maximum 120 -Current $netUseTimeout
+                if ($null -ne $value -and $value -ne $netUseTimeout) { [void](Set-PreferenceValue -Name 'NetUseTimeoutSeconds' -Value $value); $message = 'Saved.' }
             }
-            "4" {
-                do {
-                    $yn = Read-CliPrompt "Sync share name to Explorer drive label? (Y/N) [Y]"
-                    if ($yn -eq "" -or $yn -match '^[YyNn]$') { break }
-                    Write-Host "Enter Y or N." -ForegroundColor Yellow
-                } while ($true)
-                $config.Preferences.SyncShareNameToDriveLabel = ($yn -eq "" -or $yn -match '^[Yy]$')
-                Save-AllShares -Config $config | Out-Null
-                Write-Host "Updated." -ForegroundColor Green
-                $prefs = $config.Preferences
+            '7' {
+                $modes = @('CLI', 'GUI', 'Prompt')
+                $next = $modes[([array]::IndexOf($modes, $mode) + 1) % $modes.Count]
+                [void](Set-PreferenceValue -Name 'PreferredMode' -Value $next)
+                $message = "Share Manager now starts in: $next"
             }
-            "5" {
-                do {
-                    $value = Read-CliPrompt "UNC probe timeout seconds (1-30) [3]"
-                    if ($value -eq "") { $value = 3; break }
-                    $parsed = 0
-                    if ([int]::TryParse($value, [ref]$parsed) -and $parsed -ge 1 -and $parsed -le 30) { $value = $parsed; break }
-                    Write-Host "Enter a number between 1 and 30." -ForegroundColor Yellow
-                } while ($true)
-                $config.Preferences.UncProbeTimeoutSeconds = [int]$value
-                Save-AllShares -Config $config | Out-Null
-                Write-Host "Updated." -ForegroundColor Green
-                $prefs = $config.Preferences
-            }
-            "6" {
-                do {
-                    $value = Read-CliPrompt "Net use timeout seconds (5-120) [15]"
-                    if ($value -eq "") { $value = 15; break }
-                    $parsed = 0
-                    if ([int]::TryParse($value, [ref]$parsed) -and $parsed -ge 5 -and $parsed -le 120) { $value = $parsed; break }
-                    Write-Host "Enter a number between 5 and 120." -ForegroundColor Yellow
-                } while ($true)
-                $config.Preferences.NetUseTimeoutSeconds = [int]$value
-                Save-AllShares -Config $config | Out-Null
-                Write-Host "Updated." -ForegroundColor Green
-                $prefs = $config.Preferences
-            }
-            "7" { return }
-            default { return }
+            '8' { $message = Invoke-DesktopShortcutAction -Action $shortcutView.Action }
+            'B' { return }
+            'Q' { return }
+            '' { }
+            default { $message = '' }
         }
     }
 }
 
 function Update-CliCredentialsMenu {
-    Write-Host "=== Credentials Menu v$version ===" -ForegroundColor Cyan
-    Write-CliMenuOption -Key '1.' -Label 'Add/Update Credentials'
-    Write-CliMenuOption -Key '2.' -Label 'List Credentials'
-    Write-CliMenuOption -Key '3.' -Label 'Remove Credential'
-    Write-CliMenuOption -Key '4.' -Label 'Export Credentials (Backup)'
-    Write-CliMenuOption -Key '5.' -Label 'Import Credentials (Restore)'
-    Write-CliMenuOption -Key '6.' -Label 'Back'
-    Write-Host ""
-    $sub = Read-CliPrompt "Select (1-6)"
-    switch ($sub) {
-        "1" {
-            # Prompt for username
-            $username = Read-CliPrompt "Username"
-            if ([string]::IsNullOrWhiteSpace($username)) {
-                Write-Host "Username cannot be blank." -ForegroundColor Yellow
-                return
-            }
-            $password = Read-Password "Enter password for ${username}: "
-            if ($password.Length -gt 0) {
-                $cred = New-Object System.Management.Automation.PSCredential($username, $password)
-                Save-Credential -Credential $cred
-            }
-            else {
-                Write-Host "  Password prompt cancelled." -ForegroundColor Yellow
-            }
-        }
-        "2" {
-            # List all credentials
-            $creds = Get-AllCredentials
-            if ($creds.Count -eq 0) {
-                Write-Host "No credentials stored." -ForegroundColor Yellow
-            } else {
-                Write-Host "`nStored credentials:" -ForegroundColor Cyan
-                foreach ($c in $creds) {
-                    Write-Host "  - $($c.Username)" -ForegroundColor White
-                }
-                Write-Host ""
-            }
-        }
-        "3" {
-            # Remove credential
-            $creds = Get-AllCredentials
-            if ($creds.Count -eq 0) {
-                Write-Host "No credentials to remove." -ForegroundColor Yellow
-                return
-            }
-            Write-Host "`nAvailable credentials:" -ForegroundColor Cyan
-            $i = 1
+    $message = ''
+    $messageColor = 'Green'
+    while ($true) {
+        $creds = @(Get-AllCredentials | Sort-Object Username)
+        $allShares = @(Get-ShareConfiguration)
+        Clear-Host
+        Write-Host ''
+        Write-Host '  CREDENTIALS' -ForegroundColor Cyan
+        Write-Host '  -----------' -ForegroundColor DarkGray
+        if ($creds.Count -eq 0) {
+            Write-Host '  No saved credentials yet.' -ForegroundColor DarkGray
+        } else {
+            $index = 1
             foreach ($c in $creds) {
-                Write-Host "  $i. $($c.Username)" -ForegroundColor White
-                $i++
-            }
-            Write-Host ""
-            $choice = Read-CliPrompt "Select credential to remove (1-$($creds.Count))"
-            if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $creds.Count) {
-                $username = $creds[[int]$choice - 1].Username
-                Remove-Credential -Username $username
-                Write-Host "  [OK] Removed credential for: $username" -ForegroundColor Green
-            } else {
-                Write-Host "  Invalid selection." -ForegroundColor Yellow
+                $used = @($allShares | Where-Object { $_.Username -eq $c.Username }).Count
+                Write-Host ("  {0,2}" -f $index) -NoNewline -ForegroundColor DarkGray
+                Write-Host (" {0,-30}" -f $c.Username) -NoNewline -ForegroundColor White
+                $usage = if ($used -eq 1) { 'used by 1 share' } elseif ($used -gt 1) { "used by $used shares" } else { 'not used' }
+                Write-Host $usage -ForegroundColor DarkGray
+                $index++
             }
         }
-        "4" {
-            # Export credentials
-            Export-Credentials
+        Write-Host ''
+        Write-CliMenuOption -Key 'A' -Label 'Add or change'
+        if ($creds.Count -gt 0) { Write-CliMenuOption -Key 'R' -Label 'Remove' }
+        Write-CliMenuOption -Key 'E' -Label 'Export backup'
+        Write-CliMenuOption -Key 'I' -Label 'Import backup'
+        Write-CliMenuOption -Key 'B' -Label 'Back'
+        Write-Host ''
+        if ($message) {
+            Write-Host "  $message" -ForegroundColor $messageColor
+            Write-Host ''
+            $message = ''
+            $messageColor = 'Green'
         }
-        "5" {
-            # Import credentials
-            Write-Host "`nImport Mode:" -ForegroundColor Cyan
-            Write-CliMenuOption -Key '1)' -Label 'Replace all credentials'
-            Write-CliMenuOption -Key '2)' -Label 'Merge with existing credentials'
-            $mode = Read-CliPrompt "Choose (1-2) [2]"
-            $merge = ($mode -ne '1')
-            
-            $path = Read-CliPrompt "Enter path to backup file"
-            if (-not [string]::IsNullOrWhiteSpace($path)) {
-                Import-Credentials -ImportPath $path -Merge:$merge
-            } else {
-                Write-Host "  Import cancelled." -ForegroundColor Yellow
+
+        $choice = Read-CliMenuKey
+        try {
+            switch ($choice) {
+                'A' {
+                    $username = Read-CliPrompt '  Username (Esc cancels)'
+                    if ([string]::IsNullOrWhiteSpace($username)) { $message = 'Nothing saved: the username was empty.'; $messageColor = 'Yellow'; break }
+                    $username = $username.Trim()
+                    $password = Read-Password "  Password for ${username}: "
+                    if ($password.Length -eq 0) { $message = 'Nothing saved: the password was empty.'; $messageColor = 'Yellow'; break }
+                    Save-Credential -Credential (New-Object System.Management.Automation.PSCredential($username, $password))
+                    $message = "Saved the password for $username."
+                }
+                'R' {
+                    if ($creds.Count -eq 0) { break }
+                    $pick = Read-CliPrompt "  Number to remove (1-$($creds.Count), Esc cancels)"
+                    $number = 0
+                    if (-not [int]::TryParse(([string]$pick).Trim(), [ref]$number) -or $number -lt 1 -or $number -gt $creds.Count) {
+                        $message = 'Nothing removed.'; $messageColor = 'Yellow'; break
+                    }
+                    $username = $creds[$number - 1].Username
+                    $confirm = Read-CliPrompt "  Remove the password for ${username}? (Y/N)"
+                    if ($confirm -notmatch '^\s*[Yy]') { $message = 'Nothing removed.'; $messageColor = 'Yellow'; break }
+                    Remove-Credential -Username $username
+                    $message = "Removed the password for $username."
+                }
+                'E' {
+                    Write-Host ''
+                    Export-Credentials
+                    Wait-CliKeyPress
+                }
+                'I' {
+                    Write-Host ''
+                    Write-CliMenuOption -Key 'M' -Label 'Merge with the saved credentials (default)'
+                    Write-CliMenuOption -Key 'R' -Label 'Replace all saved credentials'
+                    $mode = Read-CliMenuKey -Prompt 'Import mode (Enter merges, Esc cancels)'
+                    if ($mode -eq 'B') { break }
+                    $path = Read-CliPrompt '  Path to the backup file (Esc cancels)'
+                    $path = ([string]$path).Trim().Trim('"')
+                    if (-not $path) { $message = 'Nothing imported.'; $messageColor = 'Yellow'; break }
+                    Import-Credentials -ImportPath $path -Merge:($mode -ne 'R')
+                    Wait-CliKeyPress
+                }
+                'B' { return }
+                'Q' { return }
+                default { }
             }
+        } catch [System.OperationCanceledException] {
+            $message = 'Cancelled.'
+            $messageColor = 'Yellow'
         }
-        default { return }
     }
 }
 
@@ -6762,7 +7195,7 @@ function Install-LogonScript {
     $ps1Path = Join-Path $baseFolder 'Share_Manager_AutoMap.ps1'
     $cmdPath = Join-Path $startupFolder 'Share_Manager_AutoMap.cmd'
     $logonScript = @'
-# Auto-generated by Share Manager v2.6.0 (multi-share, DPAPI-protected)
+# Auto-generated by Share Manager v__SM_VERSION__ (multi-share, DPAPI-protected)
 # Per-share retries and access verification
 param()
 $baseFolder = Join-Path $env:APPDATA "Share_Manager"
@@ -6814,7 +7247,7 @@ function Write-Log {
         correlationId = $null
         sessionId     = $sessionId
         pid           = $PID
-        ver           = '2.6.0'
+        ver           = '__SM_VERSION__'
         data          = $Data
     }
     ($evt | ConvertTo-Json -Compress) | Out-File -FilePath $eventsPath -Encoding UTF8 -Append
@@ -6826,7 +7259,7 @@ function Convert-SecureStringToPlainText {
     $bstrPtr = [IntPtr]::Zero
     try {
         $bstrPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureString)
-        return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstrPtr)
+        return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstrPtr)
     }
     finally {
         if ($bstrPtr -ne [IntPtr]::Zero) {
@@ -7107,7 +7540,7 @@ $psVersion = $PSVersionTable.PSVersion.ToString()
 $psEditionInfo = $PSVersionTable.PSEdition
 
 Write-Log -Message "========================================" -Category 'AutoMap'
-Write-Log -Message "AutoMap start (v2.6.0)" -Category 'AutoMap' -Data @{ psVersion = $psVersion; psEdition = $psEditionInfo }
+Write-Log -Message "AutoMap start (v__SM_VERSION__)" -Category 'AutoMap' -Data @{ psVersion = $psVersion; psEdition = $psEditionInfo }
 Write-Log -Message "Environment: PowerShell $psVersion ($psEditionInfo)" -Level DEBUG -Category 'AutoMap'
 try {
     $executionContextInfo = Get-AutoMapExecutionContext
@@ -7407,6 +7840,8 @@ if ($failCount -gt 0) { exit 1 }
     $autoMapMutex.Dispose()
 }
 '@
+    # The template is literal; only the version is filled in.
+    $logonScript = $logonScript.Replace('__SM_VERSION__', $version)
     $cmdScript = @"
 @echo off
 setlocal DisableDelayedExpansion
@@ -7484,12 +7919,7 @@ exit /b %EXIT_CODE%
     if (-not $Silent) {
         if ($ps1Updated -or $cmdUpdated) {
             if ($UseGUI) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Persistent mapping enabled. Logon script installed to $cmdPath.",
-                    "Share Manager v$version",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ("Persistent mapping enabled. Logon script installed to $cmdPath.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
             } else {
                 Write-Host "Persistent mapping enabled. Logon script installed to $cmdPath." -ForegroundColor Green
             }
@@ -7517,12 +7947,7 @@ function Remove-LogonScript {
     if (Test-Path $logPath) { Remove-Item $logPath -Force }
     if ($removed -and -not $Silent) {
         if ($UseGUI) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Persistent mapping removed. Logon script removed from $startupFolder.",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("Persistent mapping removed. Logon script removed from $startupFolder.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Information')
         } else {
             Write-Host "Persistent mapping removed. Logon script removed from $startupFolder." -ForegroundColor Yellow
         }
@@ -7532,13 +7957,81 @@ function Remove-LogonScript {
 
 #endregion
 
-#region GUI Mode
+#region WinForms Dialogs
+
+function New-GuiFlowPanel {
+    <# .SYNOPSIS
+        An auto-sizing FlowLayoutPanel for WinForms dialogs: controls flow instead of sitting at
+        fixed pixel positions, so longer text or larger fonts move the rest along.
+    #>
+    param([ValidateSet('TopDown', 'LeftToRight', 'RightToLeft')][string]$Direction = 'TopDown')
+    $panel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $panel.FlowDirection = [System.Windows.Forms.FlowDirection]::$Direction
+    $panel.WrapContents = $false
+    $panel.AutoSize = $true
+    $panel.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $panel.Margin = New-Object System.Windows.Forms.Padding(0)
+    $panel.Padding = New-Object System.Windows.Forms.Padding(0)
+    return $panel
+}
+
+function New-GuiGroupBox {
+    <# .SYNOPSIS
+        An auto-sizing GroupBox that holds one layout panel and stretches to the dialog width.
+    #>
+    param([string]$Text, [System.Windows.Forms.Control]$Content)
+    $group = New-Object System.Windows.Forms.GroupBox
+    $group.Text = $Text
+    $group.AutoSize = $true
+    $group.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $group.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $group.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 8)
+    $group.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $Content.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $group.Controls.Add($Content)
+    return $group
+}
+
+function New-GuiDialogLayout {
+    <# .SYNOPSIS
+        Sets a form up to size itself around a one-column TableLayoutPanel, and returns the panel.
+        Add rows with $layout.Controls.Add(...); they stack in order and share the widest width.
+    #>
+    param([System.Windows.Forms.Form]$Form, [int]$MinimumWidth = 380)
+    $Form.AutoSize = $true
+    $Form.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $Form.Padding = New-Object System.Windows.Forms.Padding(12)
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.ColumnCount = 1
+    [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $layout.AutoSize = $true
+    $layout.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $layout.MinimumSize = New-Object System.Drawing.Size($MinimumWidth, 0)
+    $layout.Margin = New-Object System.Windows.Forms.Padding(0)
+    $layout.Location = New-Object System.Drawing.Point(12, 12)
+    $Form.Controls.Add($layout)
+    return $layout
+}
+
+function New-GuiDialogButton {
+    param([string]$Text, [int]$MinimumWidth = 90)
+    $button = New-Object System.Windows.Forms.Button
+    $button.Text = $Text
+    $button.AutoSize = $true
+    $button.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $button.MinimumSize = New-Object System.Drawing.Size($MinimumWidth, 28)
+    $button.Padding = New-Object System.Windows.Forms.Padding(8, 0, 8, 0)
+    return $button
+}
 
 function Show-PreferencesForm {
     param (
         [PSCustomObject]$CurrentPrefs,
         [bool]$IsInitial
     )
+    if ($script:GuiFlavor -eq 'Fluent') {
+        return (Show-FluentPreferencesForm -CurrentPrefs $CurrentPrefs -IsInitial $IsInitial)
+    }
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -7547,7 +8040,9 @@ function Show-PreferencesForm {
         UnmapOldMapping = [bool]$CurrentPrefs.UnmapOldMapping
         PreferredMode   = $CurrentPrefs.PreferredMode
         PersistentMapping = if ($CurrentPrefs.PSObject.Properties["PersistentMapping"]) { [bool]$CurrentPrefs.PersistentMapping } else { $false }
+        KeepConnected = if ($CurrentPrefs.PSObject.Properties["KeepConnected"] -and $null -ne $CurrentPrefs.KeepConnected) { [bool]$CurrentPrefs.KeepConnected } else { $false }
         Theme = if ($CurrentPrefs.PSObject.Properties["Theme"]) { [string]$CurrentPrefs.Theme } else { "Classic" }
+        FluentStyle = if ($CurrentPrefs.PSObject.Properties["FluentStyle"] -and $null -ne $CurrentPrefs.FluentStyle) { [bool]$CurrentPrefs.FluentStyle } else { $true }
         SyncShareNameToDriveLabel = if ($CurrentPrefs.PSObject.Properties["SyncShareNameToDriveLabel"]) { [bool]$CurrentPrefs.SyncShareNameToDriveLabel } else { $true }
         UncProbeTimeoutSeconds = if ($CurrentPrefs.PSObject.Properties["UncProbeTimeoutSeconds"]) { [int]$CurrentPrefs.UncProbeTimeoutSeconds } else { 3 }
         NetUseTimeoutSeconds = if ($CurrentPrefs.PSObject.Properties["NetUseTimeoutSeconds"]) { [int]$CurrentPrefs.NetUseTimeoutSeconds } else { 15 }
@@ -7555,184 +8050,220 @@ function Show-PreferencesForm {
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text            = "Preferences v$version"
-    $form.Width           = 420
-    $form.Height          = 520
     $form.StartPosition   = if ($IsInitial) { 'CenterScreen' } else { 'CenterParent' }
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox     = $false
     $form.MinimizeBox     = $false
     $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.SuspendLayout()
+    $layout = New-GuiDialogLayout -Form $form -MinimumWidth 380
+    $tips = New-Object System.Windows.Forms.ToolTip
 
-    # Checkbox
-    $chk = New-Object System.Windows.Forms.CheckBox
-    $chk.Text     = "Auto-unmap on letter change"
-    $chk.AutoSize = $true
-    $chk.Top      = 20
-    $chk.Left     = 20
-    $chk.Checked  = $prefs.UnmapOldMapping
-    $form.Controls.Add($chk)
-
-    # Persistent mapping checkbox
+    # Connections: same order as the CLI and Fluent preferences.
+    $connections = New-GuiFlowPanel
     $chkPersist = New-Object System.Windows.Forms.CheckBox
-    $chkPersist.Text     = "Map drive persistently (reconnect at logon)"
+    $chkPersist.Text = "Map drive persistently (reconnect at logon)"
     $chkPersist.AutoSize = $true
-    $chkPersist.Top      = 50
-    $chkPersist.Left     = 20
-    $chkPersist.Checked  = $prefs.PersistentMapping
-    $form.Controls.Add($chkPersist)
-
-    # Sync share name to drive label checkbox
+    $chkPersist.Checked = $prefs.PersistentMapping
+    $chkKeep = New-Object System.Windows.Forms.CheckBox
+    $chkKeep.Text = "Reconnect dropped drives while open"
+    $chkKeep.AutoSize = $true
+    $chkKeep.Checked = $prefs.KeepConnected
+    $tips.SetToolTip($chkKeep, 'While Share Manager is open, drives that drop (for example after sleep or a VPN change) are reconnected. Drives you disconnect in Share Manager stay disconnected.')
+    $chk = New-Object System.Windows.Forms.CheckBox
+    $chk.Text = "Auto-unmap on letter change"
+    $chk.AutoSize = $true
+    $chk.Checked = $prefs.UnmapOldMapping
     $chkSync = New-Object System.Windows.Forms.CheckBox
-    $chkSync.Text     = "Sync share name to drive label (Explorer)"
+    $chkSync.Text = "Sync share name to drive label (Explorer)"
     $chkSync.AutoSize = $true
-    $chkSync.Top      = 80
-    $chkSync.Left     = 20
-    $chkSync.Checked  = $prefs.SyncShareNameToDriveLabel
-    $form.Controls.Add($chkSync)
+    $chkSync.Checked = $prefs.SyncShareNameToDriveLabel
+    $connections.Controls.AddRange(@($chkPersist, $chkKeep, $chk, $chkSync))
+    $layout.Controls.Add((New-GuiGroupBox -Text 'Connections' -Content $connections))
 
-    $grpTimeouts = New-Object System.Windows.Forms.GroupBox
-    $grpTimeouts.Text = "Network timeouts"
-    $grpTimeouts.Top = 110
-    $grpTimeouts.Left = 15
-    $grpTimeouts.Width = 380
-    $grpTimeouts.Height = 80
-    $form.Controls.Add($grpTimeouts)
+    # Network timeouts: label and number side by side.
+    $timeouts = New-Object System.Windows.Forms.TableLayoutPanel
+    $timeouts.ColumnCount = 2
+    $timeouts.AutoSize = $true
+    $timeouts.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    [void]$timeouts.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$timeouts.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $newTimeoutRow = {
+        param([string]$Text, [int]$Minimum, [int]$Maximum, [int]$Value)
+        $label = New-Object System.Windows.Forms.Label
+        $label.Text = $Text
+        $label.AutoSize = $true
+        $label.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+        $number = New-Object System.Windows.Forms.NumericUpDown
+        $number.Minimum = $Minimum
+        $number.Maximum = $Maximum
+        $number.Value = [Math]::Min($Maximum, [Math]::Max($Minimum, $Value))
+        $number.Width = 64
+        $timeouts.Controls.Add($label)
+        $timeouts.Controls.Add($number)
+        return $number
+    }
+    $nudUncTimeout = & $newTimeoutRow 'UNC probe timeout (sec)' 1 30 $prefs.UncProbeTimeoutSeconds
+    $nudNetUseTimeout = & $newTimeoutRow 'Net use timeout (sec)' 5 120 $prefs.NetUseTimeoutSeconds
+    $layout.Controls.Add((New-GuiGroupBox -Text 'Network timeouts' -Content $timeouts))
 
-    $lblUncTimeout = New-Object System.Windows.Forms.Label
-    $lblUncTimeout.Text = "UNC probe timeout (sec)"
-    $lblUncTimeout.AutoSize = $true
-    $lblUncTimeout.Top = 25
-    $lblUncTimeout.Left = 15
-    $grpTimeouts.Controls.Add($lblUncTimeout)
-
-    $nudUncTimeout = New-Object System.Windows.Forms.NumericUpDown
-    $nudUncTimeout.Minimum = 1
-    $nudUncTimeout.Maximum = 30
-    $nudUncTimeout.Value = $prefs.UncProbeTimeoutSeconds
-    $nudUncTimeout.Top = 22
-    $nudUncTimeout.Left = 240
-    $nudUncTimeout.Width = 60
-    $grpTimeouts.Controls.Add($nudUncTimeout)
-
-    $lblNetUseTimeout = New-Object System.Windows.Forms.Label
-    $lblNetUseTimeout.Text = "Net use timeout (sec)"
-    $lblNetUseTimeout.AutoSize = $true
-    $lblNetUseTimeout.Top = 50
-    $lblNetUseTimeout.Left = 15
-    $grpTimeouts.Controls.Add($lblNetUseTimeout)
-
-    $nudNetUseTimeout = New-Object System.Windows.Forms.NumericUpDown
-    $nudNetUseTimeout.Minimum = 5
-    $nudNetUseTimeout.Maximum = 120
-    $nudNetUseTimeout.Value = $prefs.NetUseTimeoutSeconds
-    $nudNetUseTimeout.Top = 47
-    $nudNetUseTimeout.Left = 240
-    $nudNetUseTimeout.Width = 60
-    $grpTimeouts.Controls.Add($nudNetUseTimeout)
-
-    # Startup mode group
-    $grpStartup = New-Object System.Windows.Forms.GroupBox
-    $grpStartup.Text = "Startup mode"
-    $grpStartup.Top = 200
-    $grpStartup.Left = 15
-    $grpStartup.Width = 380
-    $grpStartup.Height = 90
-    $form.Controls.Add($grpStartup)
-
-    # Radio buttons inside startup group
-    $rdoCLI    = New-Object System.Windows.Forms.RadioButton
-    $rdoCLI.Text     = "CLI"
+    # Startup mode
+    $startup = New-GuiFlowPanel -Direction LeftToRight
+    $rdoCLI = New-Object System.Windows.Forms.RadioButton
+    $rdoCLI.Text = "CLI"
     $rdoCLI.AutoSize = $true
-    $rdoCLI.Top      = 25
-    $rdoCLI.Left     = 20
-    $rdoGUI    = New-Object System.Windows.Forms.RadioButton
-    $rdoGUI.Text     = "GUI"
+    $rdoGUI = New-Object System.Windows.Forms.RadioButton
+    $rdoGUI.Text = "GUI"
     $rdoGUI.AutoSize = $true
-    $rdoGUI.Top      = 25
-    $rdoGUI.Left     = 90
     $rdoPrompt = New-Object System.Windows.Forms.RadioButton
-    $rdoPrompt.Text     = "Prompt"
+    $rdoPrompt.Text = "Prompt"
     $rdoPrompt.AutoSize = $true
-    $rdoPrompt.Top      = 25
-    $rdoPrompt.Left     = 160
-
     switch ($prefs.PreferredMode) {
         "CLI"    { $rdoCLI.Checked    = $true }
         "GUI"    { $rdoGUI.Checked    = $true }
-        "Prompt" { $rdoPrompt.Checked = $true }
-        default  { $rdoPrompt.Checked = $true }  # Fallback to Prompt if unrecognized
+        default  { $rdoPrompt.Checked = $true }
     }
-    $grpStartup.Controls.Add($rdoCLI)
-    $grpStartup.Controls.Add($rdoGUI)
-    $grpStartup.Controls.Add($rdoPrompt)
+    foreach ($radio in @($rdoCLI, $rdoGUI, $rdoPrompt)) { $radio.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
+    $startup.Controls.AddRange(@($rdoCLI, $rdoGUI, $rdoPrompt))
+    $layout.Controls.Add((New-GuiGroupBox -Text 'Startup mode' -Content $startup))
 
-    # Theme selection group (hidden during initial setup)
+    # Theme (hidden during initial setup)
     if (-not $IsInitial) {
-        $grpTheme = New-Object System.Windows.Forms.GroupBox
-        $grpTheme.Text = "Theme"
-    $grpTheme.Top = 300
-        $grpTheme.Left = 15
-        $grpTheme.Width = 380
-        $grpTheme.Height = 70
-        $form.Controls.Add($grpTheme)
-
+        $theme = New-GuiFlowPanel
+        $themeChoice = New-GuiFlowPanel -Direction LeftToRight
         $rdoClassic = New-Object System.Windows.Forms.RadioButton
         $rdoClassic.Text = "Classic"
         $rdoClassic.AutoSize = $true
-        $rdoClassic.Top = 25
-        $rdoClassic.Left = 20
-
         $rdoModern = New-Object System.Windows.Forms.RadioButton
         $rdoModern.Text = "Modern"
         $rdoModern.AutoSize = $true
-        $rdoModern.Top = 25
-        $rdoModern.Left = 120
-
         if ($prefs.Theme -eq 'Modern') { $rdoModern.Checked = $true } else { $rdoClassic.Checked = $true }
-        $grpTheme.Controls.Add($rdoClassic)
-        $grpTheme.Controls.Add($rdoModern)
+        # Modern without Fluent keeps this standard look and needs no PowerShell 7.
+        $chkFluent = New-Object System.Windows.Forms.CheckBox
+        $chkFluent.Text = "Windows 11 style"
+        $chkFluent.AutoSize = $true
+        $chkFluent.Checked = $prefs.FluentStyle
+        $chkFluent.Enabled = $rdoModern.Checked
+        $tips.SetToolTip($chkFluent, 'Use the Windows 11 (Fluent) design when PowerShell 7.5 or later is available. Clear it to keep Modern in this standard style.')
+        foreach ($item in @($rdoClassic, $rdoModern)) { $item.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
+        $themeChoice.Controls.AddRange(@($rdoClassic, $rdoModern, $chkFluent))
+
+        # Modern uses the Windows 11 (Fluent) interface when PowerShell 7.5+ is available.
+        $requirement = Get-FluentRequirement
+        $pwsh = Get-PowerShell7Installation
+        $lblHost = New-Object System.Windows.Forms.Label
+        $lblHost.AutoSize = $true
+        $lblHost.MaximumSize = New-Object System.Drawing.Size(350, 0)
+        $lblHost.Margin = New-Object System.Windows.Forms.Padding(3, 6, 3, 3)
+        $lblHost.ForeColor = [System.Drawing.SystemColors]::GrayText
+        $btnPwsh = New-GuiDialogButton -Text 'Install PowerShell 7...' -MinimumWidth 180
+        $btnPwsh.Visible = $false
+        if ($script:GuiFlavor -eq 'Fluent') {
+            $lblHost.Text = "Modern: Windows 11 interface on PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)."
+        } elseif ((Get-WindowsBuildNumber) -lt $requirement.WindowsBuild) {
+            $lblHost.Text = 'The Windows 11 interface needs Windows 10 (1809) or later.'
+        } elseif ($pwsh -and $pwsh.Version -ge $requirement.PowerShell) {
+            $lblHost.Text = "Modern opens the Windows 11 interface (PowerShell $($pwsh.Version))."
+        } elseif ($pwsh) {
+            $lblHost.Text = "The Windows 11 interface needs PowerShell 7.5+ (found $($pwsh.Version))."
+            $btnPwsh.Text = 'Update PowerShell 7...'
+            $btnPwsh.Tag = 'Upgrade'
+            $btnPwsh.Visible = $true
+        } else {
+            $lblHost.Text = 'Modern looks best with PowerShell 7 (not installed).'
+            $btnPwsh.Tag = 'Install'
+            $btnPwsh.Visible = $true
+        }
+        $lblHost.Tag = @{ Text = $lblHost.Text; ShowButton = $btnPwsh.Visible }
+        $btnPwsh.Add_Click({
+            if (Invoke-PowerShell7Setup -Upgrade:($btnPwsh.Tag -eq 'Upgrade')) {
+                $script:PowerShell7InstalledThisSession = $true
+                $lblHost.Tag = @{ Text = 'PowerShell 7 is ready. Save, then restart to use it.'; ShowButton = $false }
+                $btnPwsh.Visible = $false
+                $rdoModern.Checked = $true
+                $chkFluent.Checked = $true
+                $lblHost.Text = $lblHost.Tag.Text
+            }
+        })
+        $showFluentChoice = {
+            $on = $chkFluent.Checked -or -not $rdoModern.Checked
+            $lblHost.Text = if ($on) { $lblHost.Tag.Text } else { 'Modern uses this standard Windows style.' }
+            $btnPwsh.Visible = $on -and $lblHost.Tag.ShowButton
+        }
+        $rdoModern.Add_CheckedChanged({ $chkFluent.Enabled = $rdoModern.Checked; & $showFluentChoice })
+        $chkFluent.Add_CheckedChanged({ & $showFluentChoice })
+        & $showFluentChoice
+        $theme.Controls.AddRange(@($themeChoice, $lblHost, $btnPwsh))
+        $layout.Controls.Add((New-GuiGroupBox -Text 'Theme' -Content $theme))
     }
 
-    # Save button
-    $btnSave = New-Object System.Windows.Forms.Button
-    $btnSave.Text   = "Save"
-    $btnSave.Width  = 100
-    $btnSave.Height = 30
-    $btnSave.Top    = 420
-    $btnSave.Left   = 70
+    # Desktop shortcut: acts at once, with a label that explains its current state.
+    $shortcut = New-Object System.Windows.Forms.TableLayoutPanel
+    $shortcut.ColumnCount = 2
+    $shortcut.AutoSize = $true
+    $shortcut.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    [void]$shortcut.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$shortcut.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    $lblShortcut = New-Object System.Windows.Forms.Label
+    $lblShortcut.AutoSize = $true
+    $lblShortcut.MaximumSize = New-Object System.Drawing.Size(240, 0)
+    $lblShortcut.Anchor = [System.Windows.Forms.AnchorStyles]::Left
+    $lblShortcut.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $btnShortcut = New-GuiDialogButton -Text 'Create' -MinimumWidth 100
+    $btnShortcut.Anchor = [System.Windows.Forms.AnchorStyles]::Right
+    $shortcut.Controls.Add($lblShortcut)
+    $shortcut.Controls.Add($btnShortcut)
+    $showShortcutState = {
+        $view = Get-DesktopShortcutView -Status (Get-DesktopShortcutStatus)
+        $lblShortcut.Text = $view.Text
+        $btnShortcut.Text = $view.ButtonText
+        $btnShortcut.Tag = $view.Action
+    }
+    & $showShortcutState
+    $btnShortcut.Add_Click({
+        $message = Invoke-DesktopShortcutAction -Action ([string]$btnShortcut.Tag)
+        & $showShortcutState
+        if ($message -match 'could not') { [void](Show-GuiMessage -Message $message -Title 'Desktop shortcut' -Icon Warning) }
+        else { $lblShortcut.Text = "$message $($lblShortcut.Text)" }
+    })
+    $layout.Controls.Add((New-GuiGroupBox -Text 'Desktop shortcut' -Content $shortcut))
+
+    # Buttons, right-aligned: Save, then Cancel (not offered during initial setup).
+    $buttons = New-GuiFlowPanel -Direction RightToLeft
+    $buttons.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $buttons.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
+    if (-not $IsInitial) {
+        $btnCancel = New-GuiDialogButton -Text 'Cancel'
+        $btnCancel.Add_Click({ $form.Close() })
+        $buttons.Controls.Add($btnCancel)
+        $form.CancelButton = $btnCancel
+    }
+    $btnSave = New-GuiDialogButton -Text 'Save'
     $btnSave.Add_Click({
-        $prefs.UnmapOldMapping   = $chk.Checked
-    $prefs.PersistentMapping = $chkPersist.Checked
-    $prefs.SyncShareNameToDriveLabel = $chkSync.Checked
-    $prefs.UncProbeTimeoutSeconds = [int]$nudUncTimeout.Value
-    $prefs.NetUseTimeoutSeconds = [int]$nudNetUseTimeout.Value
+        $prefs.UnmapOldMapping = $chk.Checked
+        $prefs.PersistentMapping = $chkPersist.Checked
+        $prefs.SyncShareNameToDriveLabel = $chkSync.Checked
+        $prefs.KeepConnected = $chkKeep.Checked
+        $prefs.UncProbeTimeoutSeconds = [int]$nudUncTimeout.Value
+        $prefs.NetUseTimeoutSeconds = [int]$nudNetUseTimeout.Value
         if ($rdoCLI.Checked)    { $prefs.PreferredMode = "CLI" }
         elseif ($rdoGUI.Checked) { $prefs.PreferredMode = "GUI" }
         else                     { $prefs.PreferredMode = "Prompt" }
         if (-not $IsInitial) {
             $prefs.Theme = if ($rdoModern.Checked) { 'Modern' } else { 'Classic' }
+            $prefs.FluentStyle = $chkFluent.Checked
         }
         # else: Theme is already in $prefs from initialization, keep it unchanged
         $form.Tag = $prefs
         $form.Close()
     })
-    $form.Controls.Add($btnSave)
-    
-    # Set the Save button as the default accept button (triggered by Enter)
+    $buttons.Controls.Add($btnSave)
+    $layout.Controls.Add($buttons)
+    # Enter saves.
     $form.AcceptButton = $btnSave
+    $form.ResumeLayout($true)
 
-    # Cancel (if not initial)
-    if (-not $IsInitial) {
-        $btnCancel = New-Object System.Windows.Forms.Button
-        $btnCancel.Text   = "Cancel"
-        $btnCancel.Width  = 100
-        $btnCancel.Height = 30
-    $btnCancel.Top    = 420
-        $btnCancel.Left   = 200
-        $btnCancel.Add_Click({ $form.Close() })
-        $form.Controls.Add($btnCancel)
-    }
-
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
     $result = $form.Tag
     $form.Dispose()
@@ -7769,6 +8300,11 @@ public class ShareManagerConsoleWindow {
 }
 
 function Show-AddShareDialog {
+    if ($script:GuiFlavor -eq 'Fluent') {
+        $result = Show-FluentShareEditor
+        if ($result -and $result.Action -eq 'Added') { Complete-GuiShareAdd -ShareId $result.ShareId }
+        return
+    }
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Add New Share"
     $form.Width = 500
@@ -7964,7 +8500,7 @@ function Show-AddShareDialog {
     Add-CtrlASupport -TextBox $txtDesc -NextControl $btnSave
     $btnSave.Add_Click({
         if ([string]::IsNullOrWhiteSpace($txtName.Text)) {
-            [System.Windows.Forms.MessageBox]::Show("Share name is required.", "Validation Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            [void](Show-GuiMessage -Message ("Share name is required.") -Title ("Validation Error") -Buttons 'OK' -Icon 'Warning')
             return
         }
         
@@ -7972,7 +8508,7 @@ function Show-AddShareDialog {
         if ($null -eq $path) { return }
         $txtPath.Text = $path
         if ($txtDrive.Text -notmatch '^[A-Za-z]$') {
-            [System.Windows.Forms.MessageBox]::Show("Invalid drive letter. Enter a single letter (A-Z).", "Validation Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            [void](Show-GuiMessage -Message ("Invalid drive letter. Enter a single letter (A-Z).") -Title ("Validation Error") -Buttons 'OK' -Icon 'Warning')
             return
         }
         
@@ -7983,13 +8519,13 @@ function Show-AddShareDialog {
             $psDrive = Get-PSDrive -Name $driveLetter -ErrorAction SilentlyContinue
             if ($psDrive) {
                 $driveType = if ($psDrive.Provider.Name -eq 'FileSystem' -and $psDrive.Root -match '^[A-Z]:\\$') { "local drive" } else { "mapped drive" }
-                [System.Windows.Forms.MessageBox]::Show("Drive letter ${driveLetter}: is already in use by a $driveType.", "Validation Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                [void](Show-GuiMessage -Message ("Drive letter ${driveLetter}: is already in use by a $driveType.") -Title ("Validation Error") -Buttons 'OK' -Icon 'Warning')
                 return
             }
         }
         
         if ([string]::IsNullOrWhiteSpace($txtUser.Text)) {
-            [System.Windows.Forms.MessageBox]::Show("Username is required.", "Validation Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            [void](Show-GuiMessage -Message ("Username is required.") -Title ("Validation Error") -Buttons 'OK' -Icon 'Warning')
             return
         }
         
@@ -7998,14 +8534,14 @@ function Show-AddShareDialog {
         # Check conflicts against all shares (enabled or not) to avoid later enablement conflicts
         $conflict = $cfgCheck.Shares | Where-Object { $_.DriveLetter -eq $driveLetter }
         if ($conflict) {
-            [System.Windows.Forms.MessageBox]::Show("Drive letter $driveLetter is already assigned to share '$($conflict.Name)'.", "Validation Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            [void](Show-GuiMessage -Message ("Drive letter $driveLetter is already assigned to share '$($conflict.Name)'.") -Title ("Validation Error") -Buttons 'OK' -Icon 'Warning')
             return
         }
         
         # Check for duplicate UNC path
         $pathConflict = $cfgCheck.Shares | Where-Object { $_.SharePath -eq $path }
         if ($pathConflict) {
-            [System.Windows.Forms.MessageBox]::Show("This network path is already configured as share '$($pathConflict.Name)' (Drive $($pathConflict.DriveLetter):)`n`nYou cannot add the same path twice.", "Duplicate Path", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            [void](Show-GuiMessage -Message ("This network path is already configured as share '$($pathConflict.Name)' (Drive $($pathConflict.DriveLetter):)`n`nYou cannot add the same path twice.") -Title ("Duplicate Path") -Buttons 'OK' -Icon 'Warning')
             return
         }
         
@@ -8039,12 +8575,7 @@ function Show-AddShareDialog {
             
             if (-not $existingCred) {
                 # No credentials found - prompt to save them
-                $promptResult = [System.Windows.Forms.MessageBox]::Show(
-                    "No credentials found for user: $username`n`nWould you like to save credentials now?`n(Required to connect to this share)",
-                    "Credentials Required",
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Question
-                )
+                $promptResult = (Show-GuiMessage -Message ("No credentials found for user: $username`n`nWould you like to save credentials now?`n(Required to connect to this share)") -Title ("Credentials Required") -Buttons 'YesNo' -Icon 'Question')
                 
                 if ($promptResult -eq 'Yes') {
                     $cred = Show-CredentialForm -Username $username -Message "Enter password for $username"
@@ -8060,12 +8591,7 @@ function Show-AddShareDialog {
             
             # Offer to connect if we have credentials and share is enabled
             if ($existingCred -and $chkEnabled.Checked) {
-                $connectResult = [System.Windows.Forms.MessageBox]::Show(
-                    "Share '$shareName' added successfully!`n`nWould you like to connect to it now?",
-                    "Connect Share",
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Question
-                )
+                $connectResult = (Show-GuiMessage -Message ("Share '$shareName' added successfully!`n`nWould you like to connect to it now?") -Title ("Connect Share") -Buttons 'YesNo' -Icon 'Question')
                 
                 if ($connectResult -eq 'Yes') {
                     $maxRetries = 3
@@ -8080,12 +8606,7 @@ function Show-AddShareDialog {
                         
                         if ($result.Success) {
                             $connected = $true
-                            [System.Windows.Forms.MessageBox]::Show(
-                                "Connected successfully!",
-                                "Success",
-                                [System.Windows.Forms.MessageBoxButtons]::OK,
-                                [System.Windows.Forms.MessageBoxIcon]::Information
-                            )
+                            [void](Show-GuiMessage -Message ("Connected successfully!") -Title ("Success") -Buttons 'OK' -Icon 'Information')
                             
                             # Update last connected
                             $config = Get-CachedConfig
@@ -8096,12 +8617,7 @@ function Show-AddShareDialog {
                             }
                         } else {
                             if ($result.ErrorType -eq "Authentication" -and $attempt -lt $maxRetries) {
-                                $retryPrompt = [System.Windows.Forms.MessageBox]::Show(
-                                    "Authentication failed.`n`nWould you like to retry with different credentials?",
-                                    "Connection Failed",
-                                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                                    [System.Windows.Forms.MessageBoxIcon]::Warning
-                                )
+                                $retryPrompt = (Show-GuiMessage -Message ("Authentication failed.`n`nWould you like to retry with different credentials?") -Title ("Connection Failed") -Buttons 'YesNo' -Icon 'Warning')
                                 
                                 if ($retryPrompt -eq 'Yes') {
                                     $currentCred = Show-CredentialForm -Username $username -Message "Enter password for $username (Retry $attempt/$maxRetries)"
@@ -8115,23 +8631,18 @@ function Show-AddShareDialog {
                                     break
                                 }
                             } else {
-                                [System.Windows.Forms.MessageBox]::Show(
-                                    "Connection failed: $($result.ErrorMessage)",
-                                    "Error",
-                                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                                    [System.Windows.Forms.MessageBoxIcon]::Error
-                                )
+                                [void](Show-GuiMessage -Message ("Connection failed: $($result.ErrorMessage)") -Title ("Error") -Buttons 'OK' -Icon 'Error')
                                 break
                             }
                         }
                     }
                 } else {
-                    [System.Windows.Forms.MessageBox]::Show("Share added successfully!", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+                    [void](Show-GuiMessage -Message ("Share added successfully!") -Title ("Success") -Buttons 'OK' -Icon 'Information')
                 }
             } elseif (-not $credentialSaved) {
-                [System.Windows.Forms.MessageBox]::Show("Share added, but no credentials saved.`nAdd credentials later to connect.", "Partial Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                [void](Show-GuiMessage -Message ("Share added, but no credentials saved.`nAdd credentials later to connect.") -Title ("Partial Success") -Buttons 'OK' -Icon 'Warning')
             } else {
-                [System.Windows.Forms.MessageBox]::Show("Share added successfully!", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+                [void](Show-GuiMessage -Message ("Share added successfully!") -Title ("Success") -Buttons 'OK' -Icon 'Information')
             }
             
             $form.DialogResult = 'OK'
@@ -8149,15 +8660,19 @@ function Show-AddShareDialog {
     $btnCancel.Add_Click({ $form.Close() })
     $form.Controls.Add($btnCancel)
     
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
 }
 
 function Show-ManageShareDialog {
     param([string]$ShareId, [switch]$FromSetup)
-    
+    if ($script:GuiFlavor -eq 'Fluent') {
+        [void](Show-FluentShareEditor -ShareId $ShareId -FromSetup:$FromSetup)
+        return
+    }
     $share = Get-ShareConfiguration -ShareId $ShareId
     if (-not $share) {
-        [System.Windows.Forms.MessageBox]::Show("Share not found", "Error")
+        [void](Show-GuiMessage -Message ("Share not found") -Title ("Error") -Icon None)
         return
     }
     
@@ -8247,12 +8762,12 @@ function Show-ManageShareDialog {
     $btnChangePassword.Size = New-Object System.Drawing.Size(170, 27)
     $btnChangePassword.Add_Click({
         if ([string]::IsNullOrWhiteSpace($txtUser.Text)) {
-            [void][System.Windows.Forms.MessageBox]::Show('Enter or select a username first.', 'Credentials')
+            [void](Show-GuiMessage -Message ('Enter or select a username first.') -Title ('Credentials') -Icon None)
             $txtUser.Focus()
             return
         }
         if (Confirm-ShareCredential -Username $txtUser.Text.Trim() -Gui -ReplaceExisting -ShareId $ShareId) {
-            [void][System.Windows.Forms.MessageBox]::Show('Credential saved. Share settings are saved separately with Save Changes.', 'Credentials')
+            [void](Show-GuiMessage -Message ('Credential saved. Share settings are saved separately with Save Changes.') -Title ('Credentials') -Icon None)
         }
     })
     $form.Controls.Add($btnChangePassword)
@@ -8327,25 +8842,25 @@ function Show-ManageShareDialog {
     $btnSave.Add_Click({
         # Validate inputs
         if ([string]::IsNullOrWhiteSpace($txtName.Text)) {
-            [System.Windows.Forms.MessageBox]::Show("Name is required", "Validation Error")
+            [void](Show-GuiMessage -Message ("Name is required") -Title ("Validation Error") -Icon None)
             return
         }
         $path = Resolve-GuiUncPathInput -Path $txtPath.Text
         if ($null -eq $path) { return }
         $txtPath.Text = $path
         if ($txtDrive.Text -notmatch '^[A-Za-z]$') {
-            [System.Windows.Forms.MessageBox]::Show("Invalid drive letter", "Validation Error")
+            [void](Show-GuiMessage -Message ("Invalid drive letter") -Title ("Validation Error") -Icon None)
             return
         }
         if ([string]::IsNullOrWhiteSpace($txtUser.Text)) {
-            [System.Windows.Forms.MessageBox]::Show("Username is required", "Validation Error")
+            [void](Show-GuiMessage -Message ("Username is required") -Title ("Validation Error") -Icon None)
             return
         }
         # Prevent drive-letter conflicts with other enabled shares
         $cfgCheck = Import-AllShares
         $conflict = $cfgCheck.Shares | Where-Object { $_.Id -ne $ShareId -and $_.Enabled -and $_.DriveLetter -eq $txtDrive.Text.ToUpper() }
         if ($conflict) {
-            [System.Windows.Forms.MessageBox]::Show("Drive letter $($txtDrive.Text.ToUpper()) is already assigned to share '$($conflict.Name)'.", "Validation Error")
+            [void](Show-GuiMessage -Message ("Drive letter $($txtDrive.Text.ToUpper()) is already assigned to share '$($conflict.Name)'.") -Title ("Validation Error") -Icon None)
             return
         }
 
@@ -8361,7 +8876,7 @@ function Show-ManageShareDialog {
         }
         
         if ($result) {
-            [System.Windows.Forms.MessageBox]::Show("Share updated successfully!", "Success")
+            [void](Show-GuiMessage -Message ("Share updated successfully!") -Title ("Success") -Icon None)
             $form.DialogResult = 'OK'
             $form.Close()
         }
@@ -8377,15 +8892,10 @@ function Show-ManageShareDialog {
     $btnDelete.ForeColor = [System.Drawing.Color]::Red
     $btnDelete.Visible = -not $FromSetup
     $btnDelete.Add_Click({
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            "Are you sure you want to delete this share?",
-            "Confirm Delete",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Warning
-        )
+        $result = (Show-GuiMessage -Message ("Are you sure you want to delete this share?") -Title ("Confirm Delete") -Buttons 'YesNo' -Icon 'Warning')
         if ($result -eq 'Yes') {
             Remove-ShareConfiguration -ShareId $ShareId
-            [System.Windows.Forms.MessageBox]::Show("Share deleted", "Success")
+            [void](Show-GuiMessage -Message ("Share deleted") -Title ("Success") -Icon None)
             $form.DialogResult = 'OK'
             $form.Close()
         }
@@ -8401,6 +8911,7 @@ function Show-ManageShareDialog {
     $btnClose.Add_Click({ $form.Close() })
     $form.Controls.Add($btnClose)
     
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
 }
 
@@ -8409,6 +8920,10 @@ function Show-CredentialsDialog {
         [ValidateSet("Credentials", "Backup")]
         [string]$StartPage = "Credentials"
     )
+    if ($script:GuiFlavor -eq 'Fluent') {
+        Show-FluentCredentialCenter -StartPage $StartPage
+        return
+    }
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Credential Center"
@@ -8857,26 +9372,20 @@ function Show-CredentialsDialog {
         $usageForm.Controls.Add($btnUsageClose)
         $usageForm.CancelButton = $btnUsageClose
 
+        Enable-GuiFormScaling -Form $usageForm
         [void]$usageForm.ShowDialog($form)
     }
 
     function Invoke-CredentialCapture {
         param([string]$DefaultUsername = "")
 
-        $username = Show-InputBox -Prompt "Enter username:" -Title "Credential Center" -DefaultValue $DefaultUsername
-        if ([string]::IsNullOrWhiteSpace($username)) { return }
-
-        $cred = Get-Credential -Message "Enter password for $username" -UserName $username
-        if (-not $cred) { return }
+        $cred = Show-CredentialForm -Username $DefaultUsername -Message 'Save credentials' -ShowUsernameDropdown
+        if (-not $cred -or [string]::IsNullOrWhiteSpace($cred.UserName)) { return }
+        $username = $cred.UserName
 
         Save-Credential -Credential $cred
         Update-CredentialList
-        [System.Windows.Forms.MessageBox]::Show(
-            "Credential saved for '$username'.",
-            "Credential Center",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        )
+        (Show-GuiMessage -Message ("Credential saved for '$username'.") -Title ("Credential Center") -Buttons 'OK' -Icon 'Information')
     }
 
     function Invoke-CredentialImport {
@@ -8889,12 +9398,7 @@ function Show-CredentialsDialog {
         if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
 
         if (-not $MergeMode) {
-            $replaceResult = [System.Windows.Forms.MessageBox]::Show(
-                "Replace all stored credentials with this file?`n`nThis action cannot be undone.",
-                "Confirm Replace",
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            $replaceResult = (Show-GuiMessage -Message ("Replace all stored credentials with this file?`n`nThis action cannot be undone.") -Title ("Confirm Replace") -Buttons 'YesNo' -Icon 'Warning')
             if ($replaceResult -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         }
 
@@ -8943,23 +9447,13 @@ function Show-CredentialsDialog {
 
     $btnUsage.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Select a credential first.",
-                "No Selection",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Select a credential first.") -Title ("No Selection") -Buttons 'OK' -Icon 'Warning')
             return
         }
 
         $username = [string]$listView.SelectedItems[0].Tag
         if ([string]::IsNullOrWhiteSpace($username)) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Unable to resolve selected username.",
-                "Error",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Unable to resolve selected username.") -Title ("Error") -Buttons 'OK' -Icon 'Error')
             return
         }
 
@@ -8968,23 +9462,13 @@ function Show-CredentialsDialog {
 
     $btnUpdate.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Select a credential first.",
-                "No Selection",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Select a credential first.") -Title ("No Selection") -Buttons 'OK' -Icon 'Warning')
             return
         }
 
         $username = [string]$listView.SelectedItems[0].Tag
         if ([string]::IsNullOrWhiteSpace($username)) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Unable to resolve selected username.",
-                "Error",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Unable to resolve selected username.") -Title ("Error") -Buttons 'OK' -Icon 'Error')
             return
         }
 
@@ -8993,24 +9477,14 @@ function Show-CredentialsDialog {
 
     $btnRemove.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Select a credential first.",
-                "No Selection",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
+            [void](Show-GuiMessage -Message ("Select a credential first.") -Title ("No Selection") -Buttons 'OK' -Icon 'Warning')
             return
         }
 
         $item = $listView.SelectedItems[0]
         $username = [string]$item.Tag
         if ([string]::IsNullOrWhiteSpace($username)) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Unable to resolve selected username.",
-                "Error",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Unable to resolve selected username.") -Title ("Error") -Buttons 'OK' -Icon 'Error')
             return
         }
 
@@ -9024,22 +9498,12 @@ function Show-CredentialsDialog {
             $usageNote = "`n`nThis username is still referenced by $sharesUsing configured share(s)."
         }
 
-        $confirm = [System.Windows.Forms.MessageBox]::Show(
-            "Remove credential for '$username'?$usageNote",
-            "Confirm Remove",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question
-        )
+        $confirm = (Show-GuiMessage -Message ("Remove credential for '$username'?$usageNote") -Title ("Confirm Remove") -Buttons 'YesNo' -Icon 'Question')
 
         if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
             [void](Remove-Credential -Username $username)
             Update-CredentialList
-            [System.Windows.Forms.MessageBox]::Show(
-                "Credential removed for '$username'.",
-                "Credential Center",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("Credential removed for '$username'.") -Title ("Credential Center") -Buttons 'OK' -Icon 'Information')
         }
     })
 
@@ -9051,12 +9515,7 @@ function Show-CredentialsDialog {
         }
 
         if ($entries.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "No credentials are currently stored.",
-                "Credential Center",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("No credentials are currently stored.") -Title ("Credential Center") -Buttons 'OK' -Icon 'Information')
             return
         }
 
@@ -9071,21 +9530,11 @@ function Show-CredentialsDialog {
         )
 
         if ($unusedUsernames.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "No unused credentials found.",
-                "Credential Center",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("No unused credentials found.") -Title ("Credential Center") -Buttons 'OK' -Icon 'Information')
             return
         }
 
-        $confirm = [System.Windows.Forms.MessageBox]::Show(
-            "Remove $($unusedUsernames.Count) unused credential(s)?`n`nOnly credentials not referenced by any configured share will be removed.",
-            "Remove Unused Credentials",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question
-        )
+        $confirm = (Show-GuiMessage -Message ("Remove $($unusedUsernames.Count) unused credential(s)?`n`nOnly credentials not referenced by any configured share will be removed.") -Title ("Remove Unused Credentials") -Buttons 'YesNo' -Icon 'Question')
 
         if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
 
@@ -9096,12 +9545,7 @@ function Show-CredentialsDialog {
         }
 
         Update-CredentialList
-        [System.Windows.Forms.MessageBox]::Show(
-            "Removed $($unusedUsernames.Count) unused credential(s).",
-            "Credential Center",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        )
+        (Show-GuiMessage -Message ("Removed $($unusedUsernames.Count) unused credential(s).") -Title ("Credential Center") -Buttons 'OK' -Icon 'Information')
     })
 
     $btnRefreshCreds.Add_Click({ Update-CredentialList })
@@ -9127,12 +9571,7 @@ function Show-CredentialsDialog {
             Invoke-Item -Path $baseFolder
         }
         catch {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Failed to open folder:`n$_",
-                "Credential Center",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
+            [void](Show-GuiMessage -Message ("Failed to open folder:`n$_") -Title ("Credential Center") -Buttons 'OK' -Icon 'Error')
         }
     })
 
@@ -9143,10 +9582,15 @@ function Show-CredentialsDialog {
     }
 
     Update-CredentialList
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
 }
 
 function Show-BackupDialog {
+    if ($script:GuiFlavor -eq 'Fluent') {
+        [void](Show-FluentBackupDialog)
+        return
+    }
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Backup & Restore"
     $form.Width = 450
@@ -9172,12 +9616,7 @@ function Show-BackupDialog {
         
         if ($dialog.ShowDialog() -eq 'OK') {
             if (Export-ShareConfiguration -ExportPath $dialog.FileName) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "Configuration exported successfully!`n`nLocation: $($dialog.FileName)",
-                    "Export Successful",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ("Configuration exported successfully!`n`nLocation: $($dialog.FileName)") -Title ("Export Successful") -Buttons 'OK' -Icon 'Information')
             }
         }
     })
@@ -9193,12 +9632,7 @@ function Show-BackupDialog {
     $btnReplace.Width = 370
     $btnReplace.Height = 45
     $btnReplace.Add_Click({
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            "WARNING: This will DELETE all current shares and replace with the imported configuration.`n`nContinue?",
-            "Confirm Replace",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Warning
-        )
+        $result = (Show-GuiMessage -Message ("WARNING: This will DELETE all current shares and replace with the imported configuration.`n`nContinue?") -Title ("Confirm Replace") -Buttons 'YesNo' -Icon 'Warning')
         
         if ($result -eq 'Yes') {
             $dialog = New-Object System.Windows.Forms.OpenFileDialog
@@ -9209,12 +9643,7 @@ function Show-BackupDialog {
                 if ($importResult.Success) {
                     Clear-ConfigCache
                     Update-ShareList  # Refresh GUI immediately
-                    [System.Windows.Forms.MessageBox]::Show(
-                        "Configuration replaced successfully!`n`nImported: $($importResult.Added) share(s)",
-                        "Replace Successful",
-                        [System.Windows.Forms.MessageBoxButtons]::OK,
-                        [System.Windows.Forms.MessageBoxIcon]::Information
-                    )
+                    [void](Show-GuiMessage -Message ("Configuration replaced successfully!`n`nImported: $($importResult.Added) share(s)") -Title ("Replace Successful") -Buttons 'OK' -Icon 'Information')
                     $form.DialogResult = 'OK'
                     $form.Close()
                 }
@@ -9245,12 +9674,7 @@ function Show-BackupDialog {
                 if ($importResult.Skipped -gt 0) {
                     $msg += "`nUpdated: $($importResult.Skipped) existing share(s)"
                 }
-                [System.Windows.Forms.MessageBox]::Show(
-                    $msg,
-                    "Merge Successful",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
+                [void](Show-GuiMessage -Message ($msg) -Title ("Merge Successful") -Buttons 'OK' -Icon 'Information')
                 $form.DialogResult = 'OK'
                 $form.Close()
             }
@@ -9269,6 +9693,7 @@ function Show-BackupDialog {
     $btnClose.Add_Click({ $form.Close() })
     $form.Controls.Add($btnClose)
     
+    Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
 }
 
@@ -9287,6 +9712,7 @@ function Show-PreferencesDialog {
     }
     
     $oldTheme = Get-PreferenceValue -Name "Theme" -Default "Classic"
+    $oldFluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
     $oldPersistent = Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean
     $newPrefs = Show-PreferencesForm -CurrentPrefs $config.Preferences -IsInitial $false
     if ($newPrefs) {
@@ -9305,54 +9731,2626 @@ function Show-PreferencesDialog {
         if ($newPersistent -and -not $oldPersistent) {
             # Enabling persistent mapping - install logon script
             Install-LogonScript -Silent
-            [System.Windows.Forms.MessageBox]::Show(
-                "Persistent mapping enabled.`n`nLogon script has been installed. Shares will automatically reconnect at next logon.",
-                "Persistent Mapping",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("Persistent mapping enabled.`n`nLogon script has been installed. Shares will automatically reconnect at next logon.") -Title ("Persistent Mapping") -Buttons 'OK' -Icon 'Information')
         } elseif (-not $newPersistent -and $oldPersistent) {
             # Disabling persistent mapping - remove logon script
             Remove-LogonScript -Silent
-            [System.Windows.Forms.MessageBox]::Show(
-                "Persistent mapping disabled.`n`nLogon script has been removed. Shares will not reconnect automatically at logon.",
-                "Persistent Mapping",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
+            [void](Show-GuiMessage -Message ("Persistent mapping disabled.`n`nLogon script has been removed. Shares will not reconnect automatically at logon.") -Title ("Persistent Mapping") -Buttons 'OK' -Icon 'Information')
         }
         
-        if ($newPrefs.PSObject.Properties['Theme'] -and $newPrefs.Theme -ne $oldTheme) {
-            $restart = [System.Windows.Forms.MessageBox]::Show(
-                "Preferences saved. Theme changes apply on next launch. Restart now?",
-                "Restart required",
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Question
-            )
+        $themeChanged = ($newPrefs.PSObject.Properties['Theme'] -and $newPrefs.Theme -ne $oldTheme) -or
+            ($newPrefs.PSObject.Properties['FluentStyle'] -and [bool]$newPrefs.FluentStyle -ne $oldFluentStyle)
+        $hostReady = $script:PowerShell7InstalledThisSession -and $newPrefs.Theme -eq 'Modern' -and $script:GuiFlavor -ne 'Fluent'
+        if ($themeChanged -or $hostReady) {
+            $restart = (Show-GuiMessage -Message ("Preferences saved. Theme changes apply on next launch. Restart now?") -Title ("Restart required") -Buttons 'YesNo' -Icon 'Question')
             if ($restart -eq 'Yes') {
                 try {
-                    $scriptPath = $PSCommandPath
-                    # Close all forms immediately to provide clean transition
-                    $forms = @()
-                    foreach ($f in [System.Windows.Forms.Application]::OpenForms) { $forms += $f }
-                    foreach ($f in $forms) { try { $f.Close() } catch { Write-ActionLog -Message "Failed to close form during restart: $_" -Level 'DEBUG' -Category 'Lifecycle' -OncePerSeconds 5 } }
-                    # Start new process and immediately exit current one
-                    Start-Process -FilePath "powershell.exe" `
-                        -ArgumentList "-ExecutionPolicy Bypass -File `"$scriptPath`" -StartupMode GUI" `
-                        -WindowStyle Normal
-                    # Exit immediately for clean transition
-                    [System.Environment]::Exit(0)
+                    Restart-ShareManagerGui
                 } catch {
-                    [System.Windows.Forms.MessageBox]::Show("Please relaunch Share Manager to apply theme.", "Info")
+                    [void](Show-GuiMessage -Message ("Please relaunch Share Manager to apply theme.") -Title ("Info") -Icon None)
                 }
             } else {
-                [System.Windows.Forms.MessageBox]::Show("Preferences saved. Theme will apply on next launch.", "Info")
+                [void](Show-GuiMessage -Message ("Preferences saved. Theme will apply on next launch.") -Title ("Info") -Icon None)
             }
         } else {
-            [System.Windows.Forms.MessageBox]::Show("Preferences saved.", "Success")
+            [void](Show-GuiMessage -Message ("Preferences saved.") -Title ("Success") -Icon None)
         }
     }
 }
+
+#endregion
+
+#region Shared GUI Actions (used by the WinForms and Fluent interfaces)
+
+# Each action reports progress through -OnStatus { param([string]$Message, [int]$DurationMs) }.
+# A duration of 0 keeps the message until the next one.
+#
+# Network work (net use, connection checks) runs on a background runner: a runspace with this
+# script loaded as a library. The GUI thread keeps processing input and painting while it waits,
+# and prompts stay on the GUI thread. Without a runner (tests, CLI) the same work runs inline.
+
+function Start-GuiRunner {
+    <# .SYNOPSIS
+        Starts loading the background runner. Returns at once; the first Invoke-GuiRunner waits for it.
+    #>
+    if ($script:GuiRunnerMode -eq 'Inline' -or $script:GuiRunner) { return }
+    if (-not $script:ApplicationPath -or -not (Test-Path -LiteralPath $script:ApplicationPath)) { return }
+    try {
+        $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
+        $runspace = [runspacefactory]::CreateRunspace($sessionState)
+        $runspace.Open()
+        $loader = [PowerShell]::Create()
+        $loader.Runspace = $runspace
+        [void]$loader.AddScript('param($Path) $ShareManagerLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
+        $script:GuiRunner = @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false }
+    } catch {
+        Write-ActionLog -Message "Background runner unavailable; GUI work runs inline: $_" -Level WARN -Category 'GUI'
+        $script:GuiRunner = $null
+    }
+}
+
+function Stop-GuiRunner {
+    $runner = $script:GuiRunner
+    $script:GuiRunner = $null
+    if (-not $runner) { return }
+    try {
+        if ($runner.Loader) { $runner.Loader.Dispose() }
+        $runner.Runspace.Dispose()
+    } catch {
+        Write-ActionLog -Message "Background runner cleanup failed: $_" -Level DEBUG -Category 'GUI'
+    }
+}
+
+function Wait-GuiAsyncResult {
+    <# .SYNOPSIS
+        Waits for background work while the GUI keeps handling input and painting.
+    #>
+    param([Parameter(Mandatory = $true)][System.IAsyncResult]$AsyncResult)
+    if ($AsyncResult.IsCompleted) { return }
+    if ($script:GuiFlavor -eq 'Fluent') {
+        $frame = New-Object System.Windows.Threading.DispatcherFrame
+        $poll = New-Object System.Windows.Threading.DispatcherTimer
+        $poll.Interval = [TimeSpan]::FromMilliseconds(30)
+        $poll.Add_Tick({ if ($AsyncResult.IsCompleted) { $poll.Stop(); $frame.Continue = $false } }.GetNewClosure())
+        $poll.Start()
+        try { [System.Windows.Threading.Dispatcher]::PushFrame($frame) } finally { $poll.Stop() }
+    } else {
+        while (-not $AsyncResult.AsyncWaitHandle.WaitOne(25)) { [System.Windows.Forms.Application]::DoEvents() }
+    }
+}
+
+function Test-GuiBusy {
+    return ([int]$script:GuiRunnerDepth -gt 0 -or [bool]$script:GuiBulkOperationInProgress)
+}
+
+function Update-GuiBusyState {
+    if ($script:GuiBusyChanged) {
+        try { & $script:GuiBusyChanged (Test-GuiBusy) } catch { Write-ActionLog -Message "Busy indicator failed: $_" -Level DEBUG -Category 'GUI' }
+    }
+}
+
+function Invoke-GuiRunner {
+    <# .SYNOPSIS
+        Runs a script block on the background runner and returns its output. The script block only
+        sees what it is given in -ArgumentList. Terminating errors propagate to the caller.
+    #>
+    param([Parameter(Mandatory = $true)][scriptblock]$ScriptBlock, [object[]]$ArgumentList = @())
+    $runner = $script:GuiRunner
+    if (-not $runner -or $script:GuiRunnerMode -eq 'Inline') { return (& $ScriptBlock @ArgumentList) }
+
+    $script:GuiRunnerDepth = [int]$script:GuiRunnerDepth + 1
+    Update-GuiBusyState
+    $worker = $null
+    $claimed = $false
+    try {
+        if (-not $runner.Ready) {
+            Wait-GuiAsyncResult -AsyncResult $runner.Pending
+            # Another request that waited on the load may have finished it meanwhile.
+            if (-not $script:GuiRunner) { return (& $ScriptBlock @ArgumentList) }
+            if (-not $runner.Ready) { try {
+                [void]$runner.Loader.EndInvoke($runner.Pending)
+                if ($runner.Loader.HadErrors -and $runner.Loader.Streams.Error.Count) { throw $runner.Loader.Streams.Error[0] }
+                $runner.Ready = $true
+                $runner.Loader.Dispose()
+                $runner.Loader = $null
+                Write-ActionLog -Message 'Background runner ready' -Level DEBUG -Category 'GUI'
+            } catch {
+                Write-ActionLog -Message "Background runner failed to load; GUI work runs inline: $_" -Level WARN -Category 'GUI'
+                Stop-GuiRunner
+                return (& $ScriptBlock @ArgumentList)
+            } }
+        }
+        # One pipeline at a time: a request made while another runs waits its turn.
+        # (RunspaceAvailability is not reliable for this, so the runner tracks its own use.)
+        while ($runner.InUse) { Wait-GuiAsyncResult -AsyncResult ([System.Threading.Tasks.Task]::Delay(30)) }
+        $runner.InUse = $true
+        $claimed = $true
+        $worker = [PowerShell]::Create()
+        $worker.Runspace = $runner.Runspace
+        # The worker reports a terminating error through a variable; EndInvoke does not rethrow it.
+        [void]$worker.AddScript({
+            param([string]$Code, [object[]]$Arguments)
+            $global:ShareManagerRunnerError = $null
+            Clear-ConfigCache
+            try { & ([scriptblock]::Create($Code)) @Arguments }
+            catch { $global:ShareManagerRunnerError = $_ }
+        }.ToString()).AddArgument($ScriptBlock.ToString()).AddArgument([object[]]$ArgumentList)
+        $pending = $worker.BeginInvoke()
+        Wait-GuiAsyncResult -AsyncResult $pending
+        try { $output = $worker.EndInvoke($pending) }
+        catch {
+            $inner = $_.Exception
+            while ($inner.InnerException -and $inner -is [System.Management.Automation.MethodInvocationException]) { $inner = $inner.InnerException }
+            throw $inner
+        }
+        foreach ($record in $worker.Streams.Error) { Write-ActionLog -Message "Background task: $record" -Level DEBUG -Category 'GUI' }
+        $failure = $runner.Runspace.SessionStateProxy.GetVariable('ShareManagerRunnerError')
+        if ($failure) { throw $failure.Exception }
+        Clear-ConfigCache
+        foreach ($item in $output) { $item }
+    }
+    finally {
+        if ($worker) { $worker.Dispose() }
+        if ($claimed) { $runner.InUse = $false }
+        $script:GuiRunnerDepth = [Math]::Max(0, [int]$script:GuiRunnerDepth - 1)
+        Update-GuiBusyState
+    }
+}
+
+function Test-GuiShareConnection {
+    param([string]$DriveLetter)
+    return [bool](Invoke-GuiRunner -ScriptBlock { param($Drive) Test-ShareConnection -DriveLetter $Drive } -ArgumentList @($DriveLetter))
+}
+
+function Get-GuiConnectionStates {
+    <# .SYNOPSIS
+        Checks several drive letters in one background call. Returns a hashtable of letter to bool.
+    #>
+    param([string[]]$DriveLetters)
+    $letters = @($DriveLetters | Where-Object { $_ } | Select-Object -Unique)
+    if ($letters.Count -eq 0) { return @{} }
+    $states = Invoke-GuiRunner -ArgumentList @(, [string[]]$letters) -ScriptBlock {
+        param([string[]]$Letters)
+        $found = @{}
+        foreach ($letter in $Letters) { $found[$letter] = [bool](Test-ShareConnection -DriveLetter $letter) }
+        $found
+    }
+    $result = @{}
+    foreach ($letter in $letters) { $result[$letter] = [bool]($states -and $states[$letter]) }
+    return $result
+}
+
+function Connect-GuiNetworkShare {
+    param([string]$SharePath, [string]$DriveLetter, [System.Management.Automation.PSCredential]$Credential)
+    return (Invoke-GuiRunner -ArgumentList @($SharePath, $DriveLetter, $Credential) -ScriptBlock {
+        param($Path, $Drive, [System.Management.Automation.PSCredential]$Cred)
+        Connect-NetworkShare -SharePath $Path -DriveLetter $Drive -Credential $Cred -ReturnStatus -Silent
+    })
+}
+
+function Disconnect-GuiNetworkShare {
+    param([string]$DriveLetter)
+    return (Invoke-GuiRunner -ArgumentList @($DriveLetter) -ScriptBlock {
+        param($Drive)
+        Disconnect-NetworkShare -DriveLetter $Drive -Silent -ReturnStatus
+    })
+}
+
+function Invoke-GuiPump {
+    <# .SYNOPSIS
+        Lets the active GUI repaint during long synchronous work.
+    #>
+    try {
+        if ($script:GuiFlavor -eq 'Fluent') {
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+        } else {
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    } catch {
+        Write-ActionLog -Message "GUI repaint failed: $_" -Level DEBUG -Category 'GUI' -OncePerSeconds 10
+    }
+}
+
+function Get-GuiNetUseTimeout {
+    $timeout = Get-PreferenceValue -Name "NetUseTimeoutSeconds" -Default 15 -AsInteger
+    return [Math]::Min(120, [Math]::Max(5, $timeout))
+}
+
+function Get-GuiShareTarget {
+    <# .SYNOPSIS
+        Resolves a share for an action. Returns Share, Name and Enabled, or $null after reporting why.
+    #>
+    param([string]$ShareId, [scriptblock]$OnStatus)
+    $share = if ($ShareId) { Get-ShareConfiguration -ShareId $ShareId } else { $null }
+    if (-not $share) {
+        & $OnStatus "Unable to resolve selected share." 3000
+        return $null
+    }
+    return [PSCustomObject]@{
+        Share = $share
+        Name = if ($share.Name) { $share.Name } else { "(unnamed share)" }
+        Enabled = if ($share.PSObject.Properties['Enabled']) { [bool]$share.Enabled } else { $true }
+    }
+}
+
+function Get-GuiShareCredential {
+    <# .SYNOPSIS
+        Returns saved credentials for a share, or asks for them. Returns $null when none are provided.
+    #>
+    param($Share, [string]$Prompt)
+    $cred = Get-CredentialForShare -Username $Share.Username
+    if ($cred) { return $cred }
+    $answer = Show-GuiMessage -Message $Prompt -Title "Share Manager v$version" -Buttons YesNo -Icon Question -YesText 'Enter credentials' -NoText 'Cancel'
+    if ($answer -ne 'Yes') { return $null }
+    return (Show-CredentialForm -Username $Share.Username)
+}
+
+function Invoke-GuiConnectShare {
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    $share = $target.Share
+    $shareName = $target.Name
+    if (-not $target.Enabled) {
+        & $OnStatus "Share is disabled: $shareName" 3200
+        return
+    }
+
+    & $OnStatus "Checking connection state for: $shareName" 0
+    Invoke-GuiPump
+    if (Test-GuiShareConnection -DriveLetter $share.DriveLetter) {
+        & $OnStatus "Already connected: $shareName" 2600
+        return
+    }
+
+    & $OnStatus "Looking up credentials for: $shareName" 0
+    Invoke-GuiPump
+    $cred = Get-GuiShareCredential -Share $share `
+        -Prompt "No saved credentials found for $($share.Username).`n`nWould you like to enter credentials now?"
+    if (-not $cred) {
+        & $OnStatus "No credentials entered for: $shareName" 3000
+        return
+    }
+
+    $netUseTimeout = Get-GuiNetUseTimeout
+    & $OnStatus "Mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." 0
+    Invoke-GuiPump
+    $result = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred
+    if (-not $result.Success) {
+        [void](Show-GuiMessage -Message "Connection failed: $($result.ErrorMessage)" -Title "Connection Error" -Icon Error)
+        & $OnStatus "Connection failed: $shareName" 4200
+    } else {
+        & $OnStatus "Connected: $shareName" 3000
+    }
+}
+
+function Get-GuiReconnectCandidates {
+    <# .SYNOPSIS
+        Enabled shares that were connected at the previous check and are disconnected now. Pure function.
+    #>
+    param([hashtable]$Previous, [hashtable]$Current, [object[]]$Shares = @())
+    if (-not $Previous -or -not $Current) { return @() }
+    return @($Shares | Where-Object {
+        $letter = [string]$_.DriveLetter
+        $_.Enabled -and $Previous[$letter] -eq $true -and $Current.ContainsKey($letter) -and $Current[$letter] -eq $false
+    })
+}
+
+function Invoke-GuiReconnectDropped {
+    <# .SYNOPSIS
+        Quietly reconnects dropped shares on the background runner: no dialogs, only status text and
+        the log. Updates Current for shares that come back. Returns Reconnected and Pending (drive
+        letters to try again at the next check).
+    #>
+    param([hashtable]$Previous, [hashtable]$Current, [scriptblock]$OnStatus = { param($Message, $DurationMs) $null = $Message, $DurationMs })
+    $candidates = @(Get-GuiReconnectCandidates -Previous $Previous -Current $Current -Shares @(Get-ShareConfiguration))
+    $reconnected = New-Object System.Collections.Generic.List[string]
+    $pending = New-Object System.Collections.Generic.List[string]
+    foreach ($share in $candidates) {
+        $letter = [string]$share.DriveLetter
+        $cred = $null
+        try { $cred = Get-CredentialForShare -Username $share.Username } catch { $cred = $null }
+        if (-not $cred) {
+            Write-ActionLog -Message "Reconnect dropped drives: no saved password for $($share.Username), skipping $($share.Name)" -Level WARN -Category 'Connection' -OncePerSeconds 3600
+            continue
+        }
+        & $OnStatus "Reconnecting $($share.Name) ($letter`:)..." 0
+        $result = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $letter -Credential $cred
+        if ($result -and $result.Success) {
+            $Current[$letter] = $true
+            $reconnected.Add([string]$share.Name)
+            Write-ActionLog -Message "Reconnect dropped drives: reconnected $($share.Name) ($letter`:)" -Category 'Connection'
+        } else {
+            $pending.Add($letter)
+            Write-ActionLog -Message "Reconnect dropped drives: $($share.Name) is still unavailable - $($result.ErrorMessage)" -Level WARN -Category 'Connection' -OncePerSeconds 900
+        }
+    }
+    if ($reconnected.Count -gt 0) { & $OnStatus ("Reconnected: " + ($reconnected -join ', ')) 5000 }
+    elseif ($pending.Count -gt 0) { & $OnStatus "A dropped drive is still unavailable. Share Manager will try again." 5000 }
+    return [PSCustomObject]@{ Reconnected = $reconnected.Count; Pending = $pending.ToArray() }
+}
+
+function Invoke-GuiKeepConnectedCheck {
+    <# .SYNOPSIS
+        One "Reconnect dropped drives" pass. Refresh re-checks connections and returns the new states.
+        Drives that could not be reconnected stay wanted for the next pass.
+    #>
+    param([hashtable]$Previous, [Parameter(Mandatory = $true)][scriptblock]$Refresh, [scriptblock]$OnStatus)
+    $baseline = if ($Previous) { $Previous.Clone() } else { @{} }
+    foreach ($letter in @($script:GuiKeepConnectedPending)) { if ($letter) { $baseline[$letter] = $true } }
+    $current = & $Refresh
+    if ($current -isnot [hashtable]) { return [PSCustomObject]@{ Reconnected = 0; Pending = @() } }
+    $parameters = @{ Previous = $baseline; Current = $current }
+    if ($OnStatus) { $parameters.OnStatus = $OnStatus }
+    $result = Invoke-GuiReconnectDropped @parameters
+    $script:GuiKeepConnectedPending = @($result.Pending)
+    return $result
+}
+
+function Invoke-GuiDisconnectShare {
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    $share = $target.Share
+    $shareName = $target.Name
+    if (-not $target.Enabled) {
+        & $OnStatus "Share is disabled: $shareName" 3200
+        return
+    }
+
+    & $OnStatus "Disconnecting $shareName from $($share.DriveLetter):..." 0
+    Invoke-GuiPump
+    $disconnectResult = Disconnect-GuiNetworkShare -DriveLetter $share.DriveLetter
+    if ($disconnectResult.Success) {
+        & $OnStatus "Disconnected: $shareName" 2800
+    } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
+        & $OnStatus "Not connected: $shareName" 2600
+    } else {
+        $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
+        & $OnStatus "Disconnect failed: $shareName" 4200
+        [void](Show-GuiMessage -Message "Disconnect failed: $errorText" -Title "Disconnect Error" -Icon Error)
+    }
+}
+
+function Invoke-GuiToggleShareConnection {
+    <# .SYNOPSIS
+        Connects a disconnected share or disconnects a connected one (double-click behavior).
+    #>
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    if (-not $target.Enabled) {
+        & $OnStatus "Share is disabled: $($target.Name)" 3200
+        return
+    }
+    if (Test-GuiShareConnection -DriveLetter $target.Share.DriveLetter) {
+        Invoke-GuiDisconnectShare -ShareId $ShareId -OnStatus $OnStatus
+    } else {
+        Invoke-GuiConnectShare -ShareId $ShareId -OnStatus $OnStatus
+    }
+}
+
+function Format-GuiBulkSummary {
+    param([string]$DoneLabel, [string[]]$Done, [string]$SkippedLabel, [string[]]$Skipped, [string[]]$Failed)
+    $summary = "${DoneLabel}: $(@($Done).Count)"
+    if (@($Done).Count -gt 0) { $summary += "`n  " + ($Done -join ', ') }
+    if (@($Skipped).Count -gt 0) { $summary += "`n`nSkipped: $(@($Skipped).Count) ($SkippedLabel)`n  " + ($Skipped -join ', ') }
+    if (@($Failed).Count -gt 0) { $summary += "`n`nFailed: $(@($Failed).Count)`n  " + ($Failed -join ', ') }
+    return $summary
+}
+
+function Invoke-GuiConnectAllShares {
+    <# .SYNOPSIS
+        Connects every enabled share. -OnBusy { param([bool]$InProgress, [string]$Message) } locks the UI.
+    #>
+    param([Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @(Get-ShareConfiguration | Where-Object { $_.Enabled })
+    $connectedShares = @()
+    $failedShares = @()
+    $skippedShares = @()
+    $shareCount = $shares.Count
+    Write-ActionLog -Message "Connect All: Starting bulk connection ($shareCount enabled shares)" -Category 'Connection'
+    $netUseTimeout = Get-GuiNetUseTimeout
+
+    & $OnBusy $true "Connect All: preparing $shareCount share(s)..."
+    try {
+        $index = 0
+        foreach ($share in $shares) {
+            $index++
+            $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
+            & $OnStatus "Connect All ($index/$shareCount): checking $shareName..." 0
+            Invoke-GuiPump
+
+            if (Test-GuiShareConnection -DriveLetter $share.DriveLetter) {
+                Write-ActionLog -Message "Connect All: Skipping $shareName (already connected)" -Level DEBUG -Category 'Connection'
+                $skippedShares += $shareName
+                & $OnStatus "Connect All ($index/$shareCount): already connected: $shareName" 0
+                Invoke-GuiPump
+                continue
+            }
+            if (-not (Get-CredentialForShare -Username $share.Username)) {
+                & $OnStatus "Connect All ($index/$shareCount): credentials needed for $shareName" 0
+                Invoke-GuiPump
+            }
+            $cred = Get-GuiShareCredential -Share $share `
+                -Prompt "No saved credentials found for $($share.Username) (Share: $shareName).`n`nWould you like to enter credentials now?"
+            if (-not $cred) {
+                Write-ActionLog -Message "Connect All: No credentials for $shareName" -Level WARN -Category 'Connection'
+                Write-ActionLog -Message "Connect All: No credentials for $shareName (Username: $($share.Username))" -Level DEBUG -Category 'Connection'
+                $failedShares += $shareName
+                continue
+            }
+            try {
+                & $OnStatus "Connect All ($index/$shareCount): mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." 0
+                Invoke-GuiPump
+                $connectResult = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred
+                if ($connectResult.Success -or (Test-GuiShareConnection -DriveLetter $share.DriveLetter)) {
+                    $connectedShares += $shareName
+                    $config = Get-CachedConfig -Force
+                    $shareObj = $config.Shares | Where-Object { $_.Id -eq $share.Id }
+                    if ($shareObj) {
+                        $shareObj.LastConnected = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                        Save-AllShares -Config $config | Out-Null
+                    }
+                    & $OnStatus "Connect All ($index/$shareCount): connected $shareName" 0
+                    Invoke-GuiPump
+                    Write-ActionLog -Message "Connect All: Connected $shareName" -Category 'Connection'
+                } else {
+                    $failedShares += $shareName
+                    $errorText = if ($connectResult.ErrorMessage) { $connectResult.ErrorMessage } else { "connection did not verify" }
+                    & $OnStatus "Connect All ($index/$shareCount): failed $shareName - $errorText" 0
+                    Invoke-GuiPump
+                    Write-ActionLog -Message "Connect All: Connection failed for $shareName - $errorText" -Level WARN -Category 'Connection'
+                }
+            } catch {
+                $failedShares += $shareName
+                & $OnStatus "Connect All ($index/$shareCount): error on $shareName" 0
+                Invoke-GuiPump
+                Write-ActionLog -Message "Connect All: Exception for $shareName - $_" -Level ERROR -Category 'Connection'
+            }
+        }
+    }
+    finally {
+        & $OnBusy $false $null
+    }
+
+    $success = $connectedShares.Count; $failed = $failedShares.Count; $skipped = $skippedShares.Count
+    Write-ActionLog -Message "Connect All: Complete (success: $success, failed: $failed, skipped: $skipped)" -Category 'Connection'
+    & $OnStatus "Connect All: $success connected, $failed failed, $skipped skipped" 5000
+    if ($success + $failed + $skipped -gt 0) {
+        $summary = Format-GuiBulkSummary -DoneLabel 'Connected' -Done $connectedShares -SkippedLabel 'already connected' -Skipped $skippedShares -Failed $failedShares
+        $icon = if ($failed -gt 0) { 'Warning' } else { 'Information' }
+        [void](Show-GuiMessage -Message $summary -Title "Connect All" -Icon $icon)
+    }
+}
+
+function Invoke-GuiDisconnectAllShares {
+    param([Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $answer = Show-GuiMessage -Message "Disconnect all connected shares?" -Title "Confirm" -Buttons YesNo -Icon Question -YesText 'Disconnect all' -NoText 'Cancel'
+    if ($answer -ne 'Yes') { return }
+
+    $shares = @(Get-ShareConfiguration)
+    $disconnectedShares = @()
+    $skippedShares = @()
+    $failedShares = @()
+    $shareCount = $shares.Count
+    Write-ActionLog -Message "Disconnect All: Starting bulk disconnection ($shareCount total shares)" -Category 'Connection'
+
+    & $OnBusy $true "Disconnect All: preparing $shareCount share(s)..."
+    try {
+        $index = 0
+        foreach ($share in $shares) {
+            $index++
+            $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
+            & $OnStatus "Disconnect All ($index/$shareCount): disconnecting $shareName..." 0
+            Invoke-GuiPump
+            $disconnectResult = Disconnect-GuiNetworkShare -DriveLetter $share.DriveLetter
+            if ($disconnectResult.Success) {
+                $disconnectedShares += $shareName
+                & $OnStatus "Disconnect All ($index/$shareCount): disconnected $shareName" 0
+                Invoke-GuiPump
+                Write-ActionLog -Message "Disconnect All: Disconnected $shareName" -Category 'Connection'
+            } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
+                $skippedShares += $shareName
+                & $OnStatus "Disconnect All ($index/$shareCount): not mapped: $shareName" 0
+                Invoke-GuiPump
+            } else {
+                $failedShares += $shareName
+                $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
+                & $OnStatus "Disconnect All ($index/$shareCount): failed $shareName - $errorText" 0
+                Invoke-GuiPump
+                Write-ActionLog -Message "Disconnect All: Failed $shareName - $errorText" -Level WARN -Category 'Connection'
+            }
+        }
+    }
+    finally {
+        & $OnBusy $false $null
+    }
+
+    $disconnected = $disconnectedShares.Count; $skipped = $skippedShares.Count; $failed = $failedShares.Count
+    Write-ActionLog -Message "Disconnect All: Complete (disconnected: $disconnected, skipped: $skipped, failed: $failed)" -Category 'Connection'
+    & $OnStatus "Disconnect All: $disconnected disconnected, $skipped not mapped, $failed failed" 5000
+    if ($disconnected + $skipped + $failed -gt 0) {
+        $summary = Format-GuiBulkSummary -DoneLabel 'Disconnected' -Done $disconnectedShares -SkippedLabel 'not connected' -Skipped $skippedShares -Failed $failedShares
+        $icon = if ($failed -gt 0) { 'Warning' } else { 'Information' }
+        [void](Show-GuiMessage -Message $summary -Title "Disconnect All" -Icon $icon)
+    }
+}
+
+function Invoke-GuiToggleShareEnabled {
+    param([Parameter(Mandatory = $true)][string]$ShareId)
+    $config = Get-CachedConfig -Force
+    $shareObj = $config.Shares | Where-Object { $_.Id -eq $ShareId }
+    if (-not $shareObj) { return }
+    $shareObj.Enabled = -not $shareObj.Enabled
+    Save-AllShares -Config $config | Out-Null
+}
+
+function Invoke-GuiToggleShareFavorite {
+    param([Parameter(Mandatory = $true)][string]$ShareId)
+    $config = Get-CachedConfig -Force
+    $shareObj = $config.Shares | Where-Object { $_.Id -eq $ShareId }
+    if (-not $shareObj) { return }
+    $currentFav = if ($shareObj.PSObject.Properties['IsFavorite']) { [bool]$shareObj.IsFavorite } else { $false }
+    Set-ShareFavorite -ShareId $ShareId -IsFavorite (-not $currentFav)
+}
+
+function Invoke-GuiRemoveShares {
+    <# .SYNOPSIS
+        Confirms and removes shares. Returns $true when shares were removed.
+    #>
+    param([string[]]$ShareIds)
+    $ids = @($ShareIds | Where-Object { $_ })
+    if ($ids.Count -eq 0) { return $false }
+    $confirmMsg = if ($ids.Count -eq 1) {
+        $share = Get-ShareConfiguration -ShareId $ids[0]
+        "Delete share '$($share.Name)'?"
+    } else {
+        "Delete $($ids.Count) selected shares?"
+    }
+    $answer = Show-GuiMessage -Message $confirmMsg -Title "Confirm Delete" -Buttons YesNo -Icon Warning -YesText 'Delete' -NoText 'Cancel'
+    if ($answer -ne 'Yes') { return $false }
+    foreach ($shareId in $ids) { Remove-ShareConfiguration -ShareId $shareId }
+    return $true
+}
+
+function Invoke-GuiCredentialImport {
+    param([bool]$MergeMode)
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Title = "Select Credentials Backup File"
+    $ofd.Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*"
+    $ofd.InitialDirectory = $baseFolder
+    if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    if (-not $MergeMode) {
+        $answer = Show-GuiMessage -Message "Replace all stored credentials with this file?`n`nThis action cannot be undone." `
+            -Title "Confirm Replace" -Buttons YesNo -Icon Warning -YesText 'Replace' -NoText 'Cancel'
+        if ($answer -ne 'Yes') { return }
+    }
+    Import-Credentials -ImportPath $ofd.FileName -Merge:$MergeMode
+}
+
+function Show-GuiAbout {
+    $hostText = "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+    $styleText = if ($script:GuiFlavor -eq 'Fluent') { 'Modern (Windows 11 style)' } else { Get-PreferenceValue -Name 'Theme' -Default 'Classic' }
+    [void](Show-GuiMessage -Message "Share Manager v$version`nAuthor: $author`n`nRunning on $hostText`nInterface: $styleText" -Title "About Share Manager")
+}
+
+#endregion
+
+#region Fluent Interface (WPF, PowerShell 7.5+)
+
+# Windows 11 styling comes from WPF ThemeMode: Mica, accent color, rounded controls and
+# automatic light/dark mode. XAML uses XML character references so this file stays ASCII.
+
+function ConvertTo-GuiShareRow {
+    <# .SYNOPSIS
+        Builds the display row for one share. Pure function.
+    #>
+    param([Parameter(Mandatory = $true)]$Share, [Nullable[bool]]$IsConnected)
+    $enabled = if ($Share.PSObject.Properties['Enabled']) { [bool]$Share.Enabled } else { $true }
+    $category = if ($Share.PSObject.Properties['Category'] -and -not [string]::IsNullOrWhiteSpace($Share.Category)) { [string]$Share.Category } else { 'General' }
+    $isFavorite = if ($Share.PSObject.Properties['IsFavorite']) { [bool]$Share.IsFavorite } else { $false }
+    $description = if ($Share.PSObject.Properties['Description']) { [string]$Share.Description } else { '' }
+    $lastConnected = if ($Share.PSObject.Properties['LastConnected'] -and $Share.LastConnected) { [string]$Share.LastConnected } else { 'Never' }
+    $connectionCount = if ($Share.PSObject.Properties['ConnectionCount']) { [int]$Share.ConnectionCount } else { 0 }
+    if (-not $enabled) {
+        $state = 'Disabled'
+        $statusText = if ($IsConnected) { 'Disabled, connected' } else { 'Disabled' }
+    } elseif ($null -eq $IsConnected) {
+        $state = 'Checking'; $statusText = 'Checking...'
+    } elseif ($IsConnected) {
+        $state = 'Connected'; $statusText = 'Connected'
+    } else {
+        $state = 'Disconnected'; $statusText = 'Not connected'
+    }
+    $tip = "Last connected: $lastConnected`nConnections: $connectionCount"
+    if ($description) { $tip = "$description`n$tip" }
+    return [PSCustomObject]@{
+        Id = [string]$Share.Id
+        Name = [string]$Share.Name
+        Drive = "$($Share.DriveLetter):"
+        DriveLetter = [string]$Share.DriveLetter
+        Category = $category
+        Path = [string]$Share.SharePath
+        Description = $description
+        State = $state
+        StatusText = $statusText
+        IsConnected = [bool]$IsConnected
+        Enabled = $enabled
+        IsFavorite = $isFavorite
+        RowOpacity = if ($enabled) { 1.0 } else { 0.55 }
+        ToolTip = $tip
+    }
+}
+
+function Select-GuiShareRows {
+    <# .SYNOPSIS
+        Applies the category, favorites and search filters to share rows. Pure function.
+    #>
+    param([object[]]$Rows, [string]$Category, [bool]$FavoritesOnly, [string]$SearchText)
+    $result = @($Rows | Where-Object { $_ })
+    if ($Category) { $result = @($result | Where-Object { $_.Category -eq $Category }) }
+    if ($FavoritesOnly) { $result = @($result | Where-Object { $_.IsFavorite }) }
+    if (-not [string]::IsNullOrWhiteSpace($SearchText)) {
+        $needle = $SearchText.Trim()
+        $result = @($result | Where-Object {
+            $_.Name.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $_.Path.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $_.Drive.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $_.Description.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+    }
+    return $result
+}
+
+function Get-SortedGuiShareRows {
+    <# .SYNOPSIS
+        Sorts share rows by a column. Status orders connected, not connected, disabled. Pure function.
+    #>
+    param([object[]]$Rows, [string]$Column = 'Name', [bool]$Descending)
+    $rank = @{ Connected = 0; Checking = 1; Disconnected = 1; Disabled = 2 }
+    $primary = switch ($Column) {
+        'State' { @{ Expression = { $rank[$_.State] }; Descending = $Descending } }
+        'Drive' { @{ Expression = { $_.DriveLetter }; Descending = $Descending } }
+        'Category' { @{ Expression = { $_.Category }; Descending = $Descending } }
+        'Path' { @{ Expression = { $_.Path }; Descending = $Descending } }
+        default { @{ Expression = { $_.Name }; Descending = $Descending } }
+    }
+    return @($Rows | Where-Object { $_ } | Sort-Object -Property $primary, @{ Expression = { $_.Name }; Descending = $false })
+}
+
+function Get-FluentMessageButtonSpec {
+    <# .SYNOPSIS
+        Lists the buttons of a Fluent message: Result (returned value) and Text (label). Pure function.
+    #>
+    param([string]$Buttons = 'OK', [string]$YesText, [string]$NoText)
+    $yes = [PSCustomObject]@{ Result = 'Yes'; Text = $(if ($YesText) { $YesText } else { 'Yes' }) }
+    $no = [PSCustomObject]@{ Result = 'No'; Text = $(if ($NoText) { $NoText } else { 'No' }) }
+    switch ($Buttons) {
+        'YesNo' { $yes; $no }
+        'YesNoCancel' { $yes; $no; [PSCustomObject]@{ Result = 'Cancel'; Text = 'Cancel' } }
+        'OKCancel' { [PSCustomObject]@{ Result = 'OK'; Text = $(if ($YesText) { $YesText } else { 'OK' }) }; [PSCustomObject]@{ Result = 'Cancel'; Text = 'Cancel' } }
+        default { [PSCustomObject]@{ Result = 'OK'; Text = 'OK' } }
+    }
+}
+
+function Show-FluentMessage {
+    <# .SYNOPSIS
+        Windows 11 style message dialog. Returns OK, Yes, No or Cancel.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [string]$Title = 'Share Manager',
+        [ValidateSet('OK', 'OKCancel', 'YesNo', 'YesNoCancel')][string]$Buttons = 'OK',
+        [ValidateSet('None', 'Information', 'Warning', 'Error', 'Question')][string]$Icon = 'Information',
+        [ValidateSet('First', 'Second')][string]$DefaultButton = 'First',
+        [string]$YesText,
+        [string]$NoText
+    )
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Share Manager" Width="460" SizeToContent="Height" ResizeMode="NoResize"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Grid Margin="24,20,24,24">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <TextBlock x:Name="Glyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="24" Margin="0,4,16,0" VerticalAlignment="Top"/>
+      <StackPanel Grid.Column="1">
+        <TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <ScrollViewer MaxHeight="360" Margin="0,10,0,0" VerticalScrollBarVisibility="Auto">
+          <TextBlock x:Name="Body" TextWrapping="Wrap"/>
+        </ScrollViewer>
+      </StackPanel>
+    </Grid>
+    <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
+            Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <StackPanel x:Name="ButtonPanel" Orientation="Horizontal" HorizontalAlignment="Right"/>
+    </Border>
+  </Grid>
+</Window>
+'@
+    $dialog = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $dialog.FindName('Heading').Text = $Title
+    $dialog.FindName('Body').Text = $Message
+    $glyph = $dialog.FindName('Glyph')
+    $iconMap = @{
+        Information = @([char]0xE946, 'AccentFillColorDefaultBrush')
+        Question = @([char]0xE9CE, 'AccentFillColorDefaultBrush')
+        Warning = @([char]0xE7BA, 'SystemFillColorCautionBrush')
+        Error = @([char]0xEA39, 'SystemFillColorCriticalBrush')
+    }
+    if ($iconMap.ContainsKey($Icon)) {
+        $glyph.Text = [string]$iconMap[$Icon][0]
+        $glyph.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, $iconMap[$Icon][1])
+    } else {
+        $glyph.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+
+    $specs = @(Get-FluentMessageButtonSpec -Buttons $Buttons -YesText $YesText -NoText $NoText)
+    $defaultIndex = if ($DefaultButton -eq 'Second' -and $specs.Count -gt 1) { 1 } else { 0 }
+    $cancelResult = switch ($Buttons) { 'YesNo' { 'No' } 'OK' { 'OK' } default { 'Cancel' } }
+    $dialog.Tag = $cancelResult
+    $panel = $dialog.FindName('ButtonPanel')
+    for ($i = 0; $i -lt $specs.Count; $i++) {
+        $button = New-Object System.Windows.Controls.Button
+        $button.Content = $specs[$i].Text
+        $button.Tag = $specs[$i].Result
+        $button.MinWidth = 96
+        $button.Margin = [System.Windows.Thickness]::new($(if ($i -gt 0) { 8 } else { 0 }), 0, 0, 0)
+        if ($i -eq $defaultIndex) {
+            $button.IsDefault = $true
+            $button.SetResourceReference([System.Windows.FrameworkElement]::StyleProperty, 'AccentButtonStyle')
+        }
+        if ($specs[$i].Result -eq $cancelResult) { $button.IsCancel = $true }
+        $button.Add_Click({ param($eventSender) $dialog.Tag = [string]$eventSender.Tag; $dialog.Close() })
+        [void]$panel.Children.Add($button)
+    }
+
+    [void](Show-FluentWindowDialog -Window $dialog)
+    return [string]$dialog.Tag
+}
+
+function Show-FluentShortcuts {
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Keyboard shortcuts" Width="520" SizeToContent="Height" ResizeMode="NoResize"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
+  <StackPanel Margin="24,20,24,24">
+    <TextBlock Text="Keyboard shortcuts" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,8"/>
+    <StackPanel x:Name="Groups"/>
+    <Button x:Name="CloseButton" Content="Close" HorizontalAlignment="Right" MinWidth="96" Margin="0,16,0,0" IsDefault="True" IsCancel="True"/>
+  </StackPanel>
+</Window>
+'@
+    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $groups = [ordered]@{
+        'Navigation and filters' = @(@('Ctrl+N', 'Add a share'), @('Ctrl+F', 'Search'), @('Esc', 'Clear search'), @('F5 or Ctrl+R', 'Refresh'), @('Ctrl+Shift+F', 'Reset filters'))
+        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
+        'Other' = @(@('Ctrl+Shift+K', 'Credential Center'), @('Ctrl+L', 'Switch to CLI'), @('F1', 'Keyboard shortcuts'))
+    }
+    $groupPanel = $window.FindName('Groups')
+    foreach ($groupName in $groups.Keys) {
+        $header = New-Object System.Windows.Controls.TextBlock
+        $header.Text = $groupName
+        $header.FontWeight = [System.Windows.FontWeights]::SemiBold
+        $header.Margin = [System.Windows.Thickness]::new(0, 12, 0, 6)
+        [void]$groupPanel.Children.Add($header)
+        foreach ($entry in $groups[$groupName]) {
+            $row = New-Object System.Windows.Controls.Grid
+            $row.Margin = [System.Windows.Thickness]::new(0, 2, 0, 2)
+            $col = New-Object System.Windows.Controls.ColumnDefinition
+            $col.Width = [System.Windows.GridLength]::new(190)
+            $row.ColumnDefinitions.Add($col)
+            $row.ColumnDefinitions.Add((New-Object System.Windows.Controls.ColumnDefinition))
+            $keyCap = New-Object System.Windows.Controls.Border
+            $keyCap.CornerRadius = [System.Windows.CornerRadius]::new(4)
+            $keyCap.BorderThickness = [System.Windows.Thickness]::new(1)
+            $keyCap.Padding = [System.Windows.Thickness]::new(8, 2, 8, 2)
+            $keyCap.HorizontalAlignment = [System.Windows.HorizontalAlignment]::Left
+            $keyCap.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'ControlFillColorDefaultBrush')
+            $keyCap.SetResourceReference([System.Windows.Controls.Border]::BorderBrushProperty, 'ControlStrokeColorDefaultBrush')
+            $keyText = New-Object System.Windows.Controls.TextBlock
+            $keyText.Text = $entry[0]
+            $keyText.FontSize = 12
+            $keyCap.Child = $keyText
+            $action = New-Object System.Windows.Controls.TextBlock
+            $action.Text = $entry[1]
+            $action.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+            $action.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextFillColorSecondaryBrush')
+            [System.Windows.Controls.Grid]::SetColumn($action, 1)
+            [void]$row.Children.Add($keyCap)
+            [void]$row.Children.Add($action)
+            [void]$groupPanel.Children.Add($row)
+        }
+    }
+    $window.FindName('CloseButton').Add_Click({ $window.Close() })
+    if ($script:FluentMainWindow) { $window.Owner = $script:FluentMainWindow }
+    [void]$window.ShowDialog()
+}
+
+
+
+function Show-FluentGUI {
+    <# .SYNOPSIS
+        Shows the Fluent main window. Returns $false, before showing anything, if it cannot be built.
+    #>
+    Write-ActionLog -Message "Entering GUI mode (Fluent)" -Level INFO -Category 'Startup'
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Share Manager" Width="980" Height="640" MinWidth="780" MinHeight="480"
+        WindowStartupLocation="CenterScreen" ThemeMode="System" FontSize="14">
+  <Window.Resources>
+    <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <Style x:Key="Icon" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="{StaticResource IconFont}"/>
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="MenuIcon" TargetType="TextBlock" BasedOn="{StaticResource Icon}">
+      <Setter Property="FontSize" Value="16"/>
+    </Style>
+  </Window.Resources>
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <Grid Grid.Row="0" Margin="24,16,24,16">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel VerticalAlignment="Center">
+        <TextBlock Text="Network shares" FontSize="28" FontWeight="SemiBold"/>
+        <TextBlock x:Name="SummaryText" Margin="0,2,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+      </StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+        <ComboBox x:Name="CategoryBox" Width="170" Margin="0,0,8,0" ToolTip="Filter by category"/>
+        <Grid Width="240" Margin="0,0,8,0">
+          <TextBox x:Name="SearchBox" Padding="34,6,10,6" VerticalContentAlignment="Center" ToolTip="Search names, paths, drives and descriptions (Ctrl+F)"/>
+          <TextBlock Style="{StaticResource Icon}" Text="&#xE721;" Margin="12,0,0,0" HorizontalAlignment="Left" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <TextBlock x:Name="SearchPlaceholder" Text="Search shares" Margin="36,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
+        </Grid>
+        <ToggleButton x:Name="FavoritesToggle" ToolTip="Show favorites only">
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Style="{StaticResource Icon}" Text="&#xE734;" Margin="0,0,8,0"/>
+            <TextBlock Text="Favorites"/>
+          </StackPanel>
+        </ToggleButton>
+      </StackPanel>
+    </Grid>
+
+    <Grid Grid.Row="1" Margin="24,0,24,12">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <StackPanel Orientation="Horizontal">
+        <Button x:Name="AddButton" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,0" ToolTip="Add a share (Ctrl+N)">
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE710;" Margin="0,0,8,0"/><TextBlock Text="Add share"/></StackPanel>
+        </Button>
+        <Button x:Name="ConnectAllButton" Margin="0,0,8,0" ToolTip="Connect all enabled shares (Ctrl+Shift+A)">
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8CE;" Margin="0,0,8,0"/><TextBlock Text="Connect all"/></StackPanel>
+        </Button>
+        <Button x:Name="DisconnectAllButton" Margin="0,0,8,0" ToolTip="Disconnect all connected shares (Ctrl+D)">
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8CD;" Margin="0,0,8,0"/><TextBlock Text="Disconnect all"/></StackPanel>
+        </Button>
+        <Button x:Name="RefreshButton" ToolTip="Refresh (F5)">
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE72C;" Margin="0,0,8,0"/><TextBlock Text="Refresh"/></StackPanel>
+        </Button>
+      </StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal">
+        <Button x:Name="CredentialsButton" Margin="0,0,8,0" ToolTip="Credential Center (Ctrl+Shift+K)">
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8D7;" Margin="0,0,8,0"/><TextBlock Text="Credentials"/></StackPanel>
+        </Button>
+        <Button x:Name="MoreButton" ToolTip="More options">
+          <TextBlock Style="{StaticResource Icon}" Text="&#xE712;" Margin="2,3,2,3"/>
+          <Button.ContextMenu>
+            <ContextMenu>
+              <MenuItem x:Name="MoreCredentialCenter" Header="Credential Center" InputGestureText="Ctrl+Shift+K">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8D7;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="MoreCredentialBackups" Header="Credential backups"/>
+              <MenuItem Header="Import or export credentials">
+                <MenuItem x:Name="MoreExportCredentials" Header="Export credentials backup..."/>
+                <MenuItem x:Name="MoreImportMerge" Header="Import and merge..."/>
+                <MenuItem x:Name="MoreImportReplace" Header="Import and replace..."/>
+              </MenuItem>
+              <Separator/>
+              <MenuItem x:Name="MorePreferences" Header="Preferences">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE713;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="MoreBackup" Header="Backup and restore">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE81C;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem Header="Logs">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8A5;"/></MenuItem.Icon>
+                <MenuItem x:Name="MoreLogText" Header="Open text log"/>
+                <MenuItem x:Name="MoreLogEvents" Header="Open structured log"/>
+                <MenuItem x:Name="MoreLogFolder" Header="Open logs folder"/>
+              </MenuItem>
+              <Separator/>
+              <MenuItem x:Name="MoreShortcuts" Header="Keyboard shortcuts" InputGestureText="F1">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE765;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="MoreUpdates" Header="Check for updates">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE896;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="MoreAbout" Header="About Share Manager">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE946;"/></MenuItem.Icon>
+              </MenuItem>
+              <Separator/>
+              <MenuItem x:Name="MoreSwitchCli" Header="Switch to CLI" InputGestureText="Ctrl+L">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE756;"/></MenuItem.Icon>
+              </MenuItem>
+            </ContextMenu>
+          </Button.ContextMenu>
+        </Button>
+      </StackPanel>
+    </Grid>
+
+    <Border Grid.Row="2" Margin="24,0,24,0" CornerRadius="8" BorderThickness="1"
+            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <Grid>
+        <ListView x:Name="ShareList" SelectionMode="Extended" BorderThickness="0" Background="Transparent" Margin="4">
+          <ListView.ContextMenu>
+            <ContextMenu x:Name="ShareMenu">
+              <MenuItem x:Name="CtxConnect" Header="Connect">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8CE;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="CtxDisconnect" Header="Disconnect">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8CD;"/></MenuItem.Icon>
+              </MenuItem>
+              <Separator/>
+              <MenuItem x:Name="CtxEdit" Header="Edit...">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE70F;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="CtxToggleEnabled" Header="Disable">
+                <MenuItem.Icon><TextBlock x:Name="CtxToggleEnabledIcon" Style="{StaticResource MenuIcon}" Text="&#xE769;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="CtxFavorite" Header="Add to favorites">
+                <MenuItem.Icon><TextBlock x:Name="CtxFavoriteIcon" Style="{StaticResource MenuIcon}" Text="&#xE734;"/></MenuItem.Icon>
+              </MenuItem>
+              <Separator/>
+              <MenuItem x:Name="CtxDelete" Header="Delete..." InputGestureText="Del">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE74D;"/></MenuItem.Icon>
+              </MenuItem>
+            </ContextMenu>
+          </ListView.ContextMenu>
+          <ListView.View>
+            <GridView>
+              <GridViewColumn Width="160">
+                <GridViewColumn.Header><GridViewColumnHeader Tag="State" Content="Status"/></GridViewColumn.Header>
+                <GridViewColumn.CellTemplate>
+                  <DataTemplate>
+                    <StackPanel Orientation="Horizontal" Opacity="{Binding RowOpacity}">
+                      <Ellipse Width="8" Height="8" Margin="0,0,10,0" VerticalAlignment="Center" StrokeThickness="1.5">
+                        <Ellipse.Style>
+                          <Style TargetType="Ellipse">
+                            <Setter Property="Fill" Value="{DynamicResource TextFillColorDisabledBrush}"/>
+                            <Style.Triggers>
+                              <DataTrigger Binding="{Binding State}" Value="Connected">
+                                <Setter Property="Fill" Value="{DynamicResource SystemFillColorSuccessBrush}"/>
+                              </DataTrigger>
+                              <DataTrigger Binding="{Binding State}" Value="Disconnected">
+                                <Setter Property="Fill" Value="Transparent"/>
+                                <Setter Property="Stroke" Value="{DynamicResource TextFillColorSecondaryBrush}"/>
+                              </DataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </Ellipse.Style>
+                      </Ellipse>
+                      <TextBlock Text="{Binding StatusText}"/>
+                    </StackPanel>
+                  </DataTemplate>
+                </GridViewColumn.CellTemplate>
+              </GridViewColumn>
+              <GridViewColumn Width="210">
+                <GridViewColumn.Header><GridViewColumnHeader Tag="Name" Content="Name"/></GridViewColumn.Header>
+                <GridViewColumn.CellTemplate>
+                  <DataTemplate>
+                    <StackPanel Orientation="Horizontal" Opacity="{Binding RowOpacity}" ToolTip="{Binding ToolTip}">
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold"/>
+                      <TextBlock FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Text="&#xE735;" FontSize="12" Margin="8,0,0,0"
+                                 VerticalAlignment="Center" Foreground="{DynamicResource SystemFillColorCautionBrush}" ToolTip="Favorite">
+                        <TextBlock.Style>
+                          <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                              <DataTrigger Binding="{Binding IsFavorite}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </TextBlock.Style>
+                      </TextBlock>
+                    </StackPanel>
+                  </DataTemplate>
+                </GridViewColumn.CellTemplate>
+              </GridViewColumn>
+              <GridViewColumn Width="80">
+                <GridViewColumn.Header><GridViewColumnHeader Tag="Drive" Content="Drive"/></GridViewColumn.Header>
+                <GridViewColumn.CellTemplate>
+                  <DataTemplate><TextBlock Text="{Binding Drive}" Opacity="{Binding RowOpacity}"/></DataTemplate>
+                </GridViewColumn.CellTemplate>
+              </GridViewColumn>
+              <GridViewColumn Width="130">
+                <GridViewColumn.Header><GridViewColumnHeader Tag="Category" Content="Category"/></GridViewColumn.Header>
+                <GridViewColumn.CellTemplate>
+                  <DataTemplate><TextBlock Text="{Binding Category}" Opacity="{Binding RowOpacity}"/></DataTemplate>
+                </GridViewColumn.CellTemplate>
+              </GridViewColumn>
+              <GridViewColumn x:Name="PathColumn" Width="300">
+                <GridViewColumn.Header><GridViewColumnHeader Tag="Path" Content="Path"/></GridViewColumn.Header>
+                <GridViewColumn.CellTemplate>
+                  <DataTemplate>
+                    <TextBlock Text="{Binding Path}" Opacity="{Binding RowOpacity}" TextTrimming="CharacterEllipsis"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                  </DataTemplate>
+                </GridViewColumn.CellTemplate>
+              </GridViewColumn>
+            </GridView>
+          </ListView.View>
+        </ListView>
+        <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="380" Visibility="Collapsed">
+          <TextBlock x:Name="EmptyGlyph" Style="{StaticResource Icon}" Text="&#xE8CE;" FontSize="40" HorizontalAlignment="Center"
+                     Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <TextBlock x:Name="EmptyTitle" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,12,0,4"/>
+          <TextBlock x:Name="EmptyBody" TextWrapping="Wrap" TextAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <Button x:Name="EmptyAction" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Margin="0,16,0,0" Padding="16,6"/>
+        </StackPanel>
+        <!-- Drawn over the top edge of the list: showing it never moves other content. -->
+        <ProgressBar x:Name="BusyBar" IsIndeterminate="True" VerticalAlignment="Top" Height="3" MinHeight="0"
+                     Margin="10,1,10,0" IsHitTestVisible="False" Visibility="Collapsed"/>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Row="3" Margin="24,8,24,12">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock x:Name="StatusText" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                 Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+      <TextBlock x:Name="VersionText" Grid.Column="1" FontSize="12" VerticalAlignment="Center"
+                 Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
+    </Grid>
+  </Grid>
+</Window>
+'@
+    try {
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+        $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+        $ui = @{}
+        foreach ($name in @('SummaryText', 'CategoryBox', 'SearchBox', 'SearchPlaceholder', 'FavoritesToggle', 'AddButton',
+                'ConnectAllButton', 'DisconnectAllButton', 'RefreshButton', 'CredentialsButton', 'MoreButton', 'ShareList',
+                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
+                'CtxFavoriteIcon', 'CtxDelete', 'PathColumn', 'EmptyState', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody', 'EmptyAction',
+                'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreExportCredentials',
+                'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreLogText', 'MoreLogEvents',
+                'MoreLogFolder', 'MoreShortcuts', 'MoreUpdates', 'MoreAbout', 'MoreSwitchCli')) {
+            $ui[$name] = $window.FindName($name)
+            if ($null -eq $ui[$name]) { throw "Fluent window element '$name' is missing." }
+        }
+        $window.Title = "Share Manager"
+        $ui.VersionText.Text = "v$version  |  PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
+        $script:FluentMainWindow = $window
+        $script:FluentSort = @{ Column = 'Name'; Descending = $false }
+        $script:FluentListScroll = $null
+        $script:FluentFiltersUpdating = $false
+        $script:FluentStatusSummary = 'Ready'
+
+        # ---- Status and busy state -------------------------------------------------------
+        $statusTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $statusTimer.Add_Tick({
+            $statusTimer.Stop()
+            $ui.StatusText.Text = $script:FluentStatusSummary
+        })
+        function Show-FluentStatus {
+            param([string]$Message, [int]$DurationMs = 3200)
+            if ([string]::IsNullOrWhiteSpace($Message)) { return }
+            $statusTimer.Stop()
+            $ui.StatusText.Text = $Message
+            if ($DurationMs -gt 0) {
+                $statusTimer.Interval = [TimeSpan]::FromMilliseconds([Math]::Max(500, $DurationMs))
+                $statusTimer.Start()
+            }
+        }
+        $guiStatus = { param([string]$Message, [int]$DurationMs) Show-FluentStatus -Message $Message -DurationMs $DurationMs }
+        $script:FluentRows = @()
+        $script:FluentConnectionStates = @{}
+
+        # Network work runs on the background runner. While it runs, the list stays usable
+        # (scroll, search, filter, sort); commands that change shares wait until it finishes.
+        function Update-FluentCommandState {
+            $busy = Test-GuiBusy
+            $enabledRows = @($script:FluentRows | Where-Object { $_.Enabled })
+            $connected = @($script:FluentRows | Where-Object { $_.IsConnected }).Count
+            # Until every state is known, Connect all / Disconnect all would only flicker.
+            $settled = -not $busy -and -not @($script:FluentRows | Where-Object { $_.State -eq 'Checking' }).Count
+            $ui.AddButton.IsEnabled = -not $busy
+            $ui.RefreshButton.IsEnabled = -not $busy
+            $ui.CredentialsButton.IsEnabled = -not $busy
+            $ui.ConnectAllButton.IsEnabled = $settled -and [bool](@($enabledRows | Where-Object { -not $_.IsConnected }).Count)
+            $ui.DisconnectAllButton.IsEnabled = $settled -and ($connected -gt 0)
+            $ui.EmptyAction.IsEnabled = -not $busy
+            $ui.BusyBar.Visibility = if ($busy) { 'Visible' } else { 'Collapsed' }
+            [System.Windows.Input.Mouse]::OverrideCursor = if ($busy) { [System.Windows.Input.Cursors]::AppStarting } else { $null }
+        }
+        $script:GuiBusyChanged = { param([bool]$Busy) $null = $Busy; Update-FluentCommandState }
+        $guiBusy = {
+            param([bool]$InProgress, [string]$Message)
+            $script:GuiBulkOperationInProgress = $InProgress
+            Update-GuiBusyState
+            if ($InProgress -and $Message) { Show-FluentStatus -Message $Message -DurationMs 0 }
+        }
+        function Invoke-FluentCommand {
+            param([Parameter(Mandatory = $true)][scriptblock]$Action)
+            # A command can wait on the runner while the window keeps handling input; don't start a second one.
+            if ((Test-GuiBusy) -or $script:FluentCommandRunning) {
+                Show-FluentStatus -Message 'Please wait until the current operation finishes.' -DurationMs 2500
+                return
+            }
+            $script:FluentCommandRunning = $true
+            try { & $Action } finally { $script:FluentCommandRunning = $false }
+        }
+        $script:FluentCommandRunning = $false
+
+        # ---- Share list ---------------------------------------------------------------------
+        function Get-FluentSelectedIds { return @($ui.ShareList.SelectedItems | ForEach-Object { $_.Id }) }
+        function Get-FluentListScrollViewer {
+            if ($script:FluentListScroll) { return $script:FluentListScroll }
+            $queue = New-Object System.Collections.Generic.Queue[object]
+            $queue.Enqueue($ui.ShareList)
+            while ($queue.Count -gt 0) {
+                $node = $queue.Dequeue()
+                if ($node -is [System.Windows.Controls.ScrollViewer]) { $script:FluentListScroll = $node; return $node }
+                $count = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($node)
+                for ($i = 0; $i -lt $count; $i++) { $queue.Enqueue([System.Windows.Media.VisualTreeHelper]::GetChild($node, $i)) }
+            }
+            return $null
+        }
+        function Get-FluentPrimaryRow { if ($ui.ShareList.SelectedItems.Count -gt 0) { return $ui.ShareList.SelectedItems[0] } return $null }
+
+        function Update-FluentShareList {
+            <# Reloads shares and checks connections in the background. -Cached only reapplies filters. #>
+            param([switch]$Cached)
+            $selectedIds = @(Get-FluentSelectedIds)
+            $allShares = @(Get-ShareConfiguration)
+            if (-not $Cached) {
+                $script:FluentConnectionStates = Get-GuiConnectionStates -DriveLetters @($allShares | ForEach-Object { [string]$_.DriveLetter })
+            }
+
+            # Rebuild the category list only when it changed, so the open filter does not flicker.
+            $wantedCategories = @('All categories') + @(Get-ShareCategories | ForEach-Object { [string]$_ })
+            if ((@($ui.CategoryBox.Items) -join "`n") -cne ($wantedCategories -join "`n")) {
+                $script:FluentFiltersUpdating = $true
+                try {
+                    $currentCategory = [string]$ui.CategoryBox.SelectedItem
+                    $ui.CategoryBox.Items.Clear()
+                    foreach ($category in $wantedCategories) { [void]$ui.CategoryBox.Items.Add($category) }
+                    if ($currentCategory -and $ui.CategoryBox.Items.Contains($currentCategory)) { $ui.CategoryBox.SelectedItem = $currentCategory }
+                    else { $ui.CategoryBox.SelectedIndex = 0 }
+                } finally { $script:FluentFiltersUpdating = $false }
+            }
+
+            $rows = @(foreach ($share in $allShares) {
+                $letter = [string]$share.DriveLetter
+                $known = $script:FluentConnectionStates.ContainsKey($letter)
+                ConvertTo-GuiShareRow -Share $share -IsConnected $(if ($known) { [bool]$script:FluentConnectionStates[$letter] } else { $null })
+            })
+            $script:FluentRows = $rows
+            $category = if ($ui.CategoryBox.SelectedIndex -gt 0) { [string]$ui.CategoryBox.SelectedItem } else { $null }
+            $favoritesOnly = [bool]$ui.FavoritesToggle.IsChecked
+            $searchText = $ui.SearchBox.Text
+            $visible = @(Select-GuiShareRows -Rows $rows -Category $category -FavoritesOnly $favoritesOnly -SearchText $searchText)
+            $visible = @(Get-SortedGuiShareRows -Rows $visible -Column $script:FluentSort.Column -Descending $script:FluentSort.Descending)
+
+            $scroll = Get-FluentListScrollViewer
+            $offset = if ($scroll) { $scroll.VerticalOffset } else { 0 }
+            $ui.ShareList.ItemsSource = $visible
+            foreach ($row in $visible) { if ($selectedIds -contains $row.Id) { [void]$ui.ShareList.SelectedItems.Add($row) } }
+            if ($scroll -and $offset -gt 0) { $ui.ShareList.UpdateLayout(); $scroll.ScrollToVerticalOffset($offset) }
+
+            $connected = @($rows | Where-Object { $_.IsConnected }).Count
+            $checking = @($rows | Where-Object { $_.State -eq 'Checking' }).Count
+            $ui.SummaryText.Text = if ($rows.Count -eq 0) { 'No shares configured' }
+                elseif ($checking -gt 0) { "Checking $($rows.Count) share$(if ($rows.Count -ne 1) { 's' })..." }
+                else { "$connected of $($rows.Count) connected" }
+            $filters = @()
+            if ($category) { $filters += 'category' }
+            if ($favoritesOnly) { $filters += 'favorites' }
+            if (-not [string]::IsNullOrWhiteSpace($searchText)) { $filters += 'search' }
+            $script:FluentStatusSummary = if ($filters.Count -gt 0) { "Showing $($visible.Count) of $($rows.Count)  |  Filtered by " + ($filters -join ', ') } else { 'Ready' }
+            if (-not $statusTimer.IsEnabled) { $ui.StatusText.Text = $script:FluentStatusSummary }
+
+            Update-FluentCommandState
+
+            if ($visible.Count -eq 0) {
+                $ui.EmptyState.Visibility = 'Visible'
+                if ($rows.Count -eq 0) {
+                    $ui.EmptyGlyph.Text = [string][char]0xE8CE
+                    $ui.EmptyTitle.Text = 'No shares yet'
+                    $ui.EmptyBody.Text = 'Add a network share to map it to a drive letter.'
+                    $ui.EmptyAction.Content = 'Add share'
+                    $ui.EmptyAction.Tag = 'Add'
+                } else {
+                    $ui.EmptyGlyph.Text = [string][char]0xE71C
+                    $ui.EmptyTitle.Text = 'No matching shares'
+                    $ui.EmptyBody.Text = 'No shares match the current filters.'
+                    $ui.EmptyAction.Content = 'Reset filters'
+                    $ui.EmptyAction.Tag = 'Reset'
+                }
+            } else {
+                $ui.EmptyState.Visibility = 'Collapsed'
+            }
+        }
+
+        function Reset-FluentFilters {
+            $script:FluentFiltersUpdating = $true
+            try {
+                $ui.CategoryBox.SelectedIndex = 0
+                $ui.FavoritesToggle.IsChecked = $false
+                $ui.SearchBox.Text = ''
+            } finally { $script:FluentFiltersUpdating = $false }
+            Update-FluentShareList -Cached
+            Show-FluentStatus -Message 'Filters reset' -DurationMs 2200
+        }
+
+        function Invoke-FluentRefresh {
+            Invoke-FluentCommand {
+                Clear-ConfigCache
+                Show-FluentStatus -Message 'Checking connections...' -DurationMs 0
+                Update-FluentShareList
+                Show-FluentStatus -Message 'Share list refreshed' -DurationMs 2200
+            }
+        }
+
+        function Invoke-FluentAdd {
+            Invoke-FluentCommand {
+                $result = Show-FluentShareEditor
+                if (-not $result) { return }
+                Update-FluentShareList -Cached
+                if ($result.Action -eq 'Added') { Complete-GuiShareAdd -ShareId $result.ShareId -OnStatus $guiStatus }
+                Update-FluentShareList
+            }
+        }
+        function Invoke-FluentEdit {
+            $row = Get-FluentPrimaryRow
+            if (-not $row) { return }
+            Invoke-FluentCommand {
+                $result = Show-FluentShareEditor -ShareId $row.Id
+                if (-not $result) { return }
+                if ($result.Action -eq 'Deleted') { Show-FluentStatus -Message "Deleted: $($row.Name)" -DurationMs 3000; Update-FluentShareList -Cached }
+                else { Show-FluentStatus -Message 'Changes saved' -DurationMs 2500; Update-FluentShareList }
+            }
+        }
+        function Invoke-FluentToggleConnection {
+            $row = Get-FluentPrimaryRow
+            if (-not $row) { return }
+            Invoke-FluentCommand { Invoke-GuiToggleShareConnection -ShareId $row.Id -OnStatus $guiStatus; Update-FluentShareList }
+        }
+        function Invoke-FluentDelete {
+            Invoke-FluentCommand { if (Invoke-GuiRemoveShares -ShareIds (Get-FluentSelectedIds)) { Update-FluentShareList -Cached } }
+        }
+        function Invoke-FluentSwitchToCli {
+            if (Test-GuiBusy) { Show-FluentStatus -Message 'Please wait until the current operation finishes.' -DurationMs 2500; return }
+            Start-ShareManagerProcess -Mode CLI
+            $window.Close()
+        }
+
+        # ---- Filters and search -----------------------------------------------------------
+        $searchDelay = New-Object System.Windows.Threading.DispatcherTimer
+        $searchDelay.Interval = [TimeSpan]::FromMilliseconds(250)
+        $searchDelay.Add_Tick({ $searchDelay.Stop(); Update-FluentShareList -Cached })
+        $ui.SearchBox.Add_TextChanged({
+            $ui.SearchPlaceholder.Visibility = if ($ui.SearchBox.Text.Length -gt 0) { 'Collapsed' } else { 'Visible' }
+            if ($script:FluentFiltersUpdating) { return }
+            $searchDelay.Stop()
+            $searchDelay.Start()
+        })
+        $ui.CategoryBox.Add_SelectionChanged({ if (-not $script:FluentFiltersUpdating) { Update-FluentShareList -Cached } })
+        $ui.FavoritesToggle.Add_Click({ Update-FluentShareList -Cached })
+
+        # ---- Commands -----------------------------------------------------------------------
+        $ui.AddButton.Add_Click({ Invoke-FluentAdd })
+        $ui.ConnectAllButton.Add_Click({ Invoke-FluentCommand { Invoke-GuiConnectAllShares -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList } })
+        $ui.DisconnectAllButton.Add_Click({ Invoke-FluentCommand { Invoke-GuiDisconnectAllShares -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList } })
+        $ui.RefreshButton.Add_Click({ Invoke-FluentRefresh })
+        $ui.CredentialsButton.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } })
+        $ui.EmptyAction.Add_Click({ if ($ui.EmptyAction.Tag -eq 'Reset') { Reset-FluentFilters } else { Invoke-FluentAdd } })
+        $ui.MoreButton.Add_Click({
+            $menu = $ui.MoreButton.ContextMenu
+            $menu.PlacementTarget = $ui.MoreButton
+            $menu.Placement = [System.Windows.Controls.Primitives.PlacementMode]::Bottom
+            $menu.IsOpen = $true
+        })
+        $ui.MoreCredentialCenter.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } })
+        $ui.MoreCredentialBackups.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Backup } })
+        $ui.MoreExportCredentials.Add_Click({ Invoke-FluentCommand { Export-Credentials } })
+        $ui.MoreImportMerge.Add_Click({ Invoke-FluentCommand { Invoke-GuiCredentialImport -MergeMode $true } })
+        $ui.MoreImportReplace.Add_Click({ Invoke-FluentCommand { Invoke-GuiCredentialImport -MergeMode $false } })
+        $ui.MorePreferences.Add_Click({ Invoke-FluentCommand { Show-PreferencesDialog; Update-FluentShareList -Cached } })
+        $ui.MoreBackup.Add_Click({ Invoke-FluentCommand { Show-BackupDialog; Update-FluentShareList } })
+        $ui.MoreLogText.Add_Click({ Invoke-LogFileOpen -Target text })
+        $ui.MoreLogEvents.Add_Click({ Invoke-LogFileOpen -Target events })
+        $ui.MoreLogFolder.Add_Click({ Invoke-LogFileOpen -Target folder })
+        $ui.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
+        $ui.MoreUpdates.Add_Click({ Invoke-FluentCommand { Update-ShareManager -UseGUI } })
+        $ui.MoreAbout.Add_Click({ Show-GuiAbout })
+        $ui.MoreSwitchCli.Add_Click({ Invoke-FluentSwitchToCli })
+
+        # ---- Share context menu -------------------------------------------------------------
+        $ui.ShareMenu.Add_Opened({
+            $selectedCount = $ui.ShareList.SelectedItems.Count
+            $row = Get-FluentPrimaryRow
+            $single = ($selectedCount -eq 1)
+            $ui.CtxEdit.IsEnabled = $single
+            $ui.CtxToggleEnabled.IsEnabled = $single
+            $ui.CtxFavorite.IsEnabled = $single
+            $ui.CtxDelete.IsEnabled = ($selectedCount -gt 0)
+            $busy = Test-GuiBusy
+            $canConnect = $row -and $row.Enabled -and -not $row.IsConnected
+            $canDisconnect = $row -and $row.Enabled -and $row.IsConnected
+            $ui.CtxConnect.IsEnabled = [bool]$canConnect -and -not $busy
+            $ui.CtxDisconnect.IsEnabled = [bool]$canDisconnect -and -not $busy
+            if ($busy) { foreach ($item in @($ui.CtxEdit, $ui.CtxToggleEnabled, $ui.CtxFavorite, $ui.CtxDelete)) { $item.IsEnabled = $false } }
+            if ($row) {
+                $ui.CtxToggleEnabled.Header = if ($row.Enabled) { 'Disable' } else { 'Enable' }
+                $ui.CtxToggleEnabledIcon.Text = if ($row.Enabled) { [string][char]0xE769 } else { [string][char]0xE768 }
+                $ui.CtxFavorite.Header = if ($row.IsFavorite) { 'Remove from favorites' } else { 'Add to favorites' }
+                $ui.CtxFavoriteIcon.Text = if ($row.IsFavorite) { [string][char]0xE735 } else { [string][char]0xE734 }
+            }
+        })
+        $ui.CtxConnect.Add_Click({
+            $row = Get-FluentPrimaryRow
+            if (-not $row) { return }
+            Invoke-FluentCommand { Invoke-GuiConnectShare -ShareId $row.Id -OnStatus $guiStatus; Update-FluentShareList }
+        })
+        $ui.CtxDisconnect.Add_Click({
+            $row = Get-FluentPrimaryRow
+            if (-not $row) { return }
+            Invoke-FluentCommand { Invoke-GuiDisconnectShare -ShareId $row.Id -OnStatus $guiStatus; Update-FluentShareList }
+        })
+        $ui.CtxEdit.Add_Click({ Invoke-FluentEdit })
+        $ui.CtxToggleEnabled.Add_Click({
+            $row = Get-FluentPrimaryRow
+            if (-not $row) { return }
+            Invoke-FluentCommand { Invoke-GuiToggleShareEnabled -ShareId $row.Id; Update-FluentShareList -Cached }
+        })
+        $ui.CtxFavorite.Add_Click({
+            $row = Get-FluentPrimaryRow
+            if (-not $row) { return }
+            Invoke-FluentCommand { Invoke-GuiToggleShareFavorite -ShareId $row.Id; Update-FluentShareList -Cached }
+        })
+        $ui.CtxDelete.Add_Click({ Invoke-FluentDelete })
+
+        # Double-click a row (not the header or empty space) to connect or disconnect.
+        $ui.ShareList.Add_MouseDoubleClick({
+            param($eventSender, $e)
+            $null = $eventSender
+            $node = $e.OriginalSource -as [System.Windows.DependencyObject]
+            while ($node -and -not ($node -is [System.Windows.Controls.ListViewItem])) {
+                $node = if ($node -is [System.Windows.Media.Visual] -or $node -is [System.Windows.Media.Media3D.Visual3D]) {
+                    [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+                } else { [System.Windows.LogicalTreeHelper]::GetParent($node) }
+            }
+            if ($node) { Invoke-FluentToggleConnection }
+        })
+
+        # Sort by clicking a column header; the active column shows an arrow.
+        $ui.ShareList.AddHandler([System.Windows.Controls.GridViewColumnHeader]::ClickEvent, [System.Windows.RoutedEventHandler]{
+            param($eventSender, $e)
+            $null = $eventSender
+            $header = $e.OriginalSource -as [System.Windows.Controls.GridViewColumnHeader]
+            if (-not $header -or -not $header.Tag) { return }
+            $column = [string]$header.Tag
+            if ($script:FluentSort.Column -eq $column) { $script:FluentSort.Descending = -not $script:FluentSort.Descending }
+            else { $script:FluentSort = @{ Column = $column; Descending = $false } }
+            $sortArrows = [char[]]@([char]0x2191, [char]0x2193)
+            foreach ($gridColumn in $ui.ShareList.View.Columns) {
+                $h = $gridColumn.Header
+                $baseText = ([string]$h.Content).TrimEnd($sortArrows).TrimEnd()
+                $h.Content = if ([string]$h.Tag -eq $column) { $baseText + $(if ($script:FluentSort.Descending) { " $([char]0x2193)" } else { " $([char]0x2191)" }) } else { $baseText }
+            }
+            Update-FluentShareList -Cached
+        })
+
+        # Path column fills the remaining width.
+        $ui.ShareList.Add_SizeChanged({
+            $fixed = 0
+            foreach ($gridColumn in $ui.ShareList.View.Columns) { if ($gridColumn -ne $ui.PathColumn) { $fixed += $gridColumn.ActualWidth } }
+            $ui.PathColumn.Width = [Math]::Max(160, $ui.ShareList.ActualWidth - $fixed - 40)
+        })
+
+        # ---- Keyboard ---------------------------------------------------------------------
+        $window.Add_PreviewKeyDown({
+            param($eventSender, $e)
+            $null = $eventSender
+            $mods = [System.Windows.Input.Keyboard]::Modifiers
+            $ctrl = ($mods -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+            $shift = ($mods -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0
+            $key = if ($e.Key -eq [System.Windows.Input.Key]::System) { $e.SystemKey } else { $e.Key }
+            $inText = [System.Windows.Input.Keyboard]::FocusedElement -is [System.Windows.Controls.Primitives.TextBoxBase]
+            $handled = $true
+            switch ($key) {
+                'N' { if ($ctrl -and -not $shift) { Invoke-FluentAdd } else { $handled = $false } }
+                'F' {
+                    if ($ctrl -and $shift) { Reset-FluentFilters }
+                    elseif ($ctrl) { [void]$ui.SearchBox.Focus(); $ui.SearchBox.SelectAll() }
+                    else { $handled = $false }
+                }
+                'R' { if ($ctrl) { Invoke-FluentRefresh } else { $handled = $false } }
+                'F5' { Invoke-FluentRefresh }
+                'A' {
+                    if ($ctrl -and $shift) { $ui.ConnectAllButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
+                    elseif ($ctrl -and -not $inText) { $ui.ShareList.SelectAll(); [void]$ui.ShareList.Focus() }
+                    else { $handled = $false }
+                }
+                'D' { if ($ctrl) { $ui.DisconnectAllButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))) } else { $handled = $false } }
+                'K' { if ($ctrl -and $shift) { Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } } else { $handled = $false } }
+                'L' { if ($ctrl) { Invoke-FluentSwitchToCli } else { $handled = $false } }
+                'F1' { Show-FluentShortcuts }
+                'Delete' { if (-not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentDelete } else { $handled = $false } }
+                'Return' { if (-not $inText -and $ui.ShareList.IsKeyboardFocusWithin -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentToggleConnection } else { $handled = $false } }
+                'Escape' { if ($inText -and $ui.SearchBox.Text) { $ui.SearchBox.Text = '' } else { $handled = $false } }
+                default { $handled = $false }
+            }
+            if ($handled) { $e.Handled = $true }
+        })
+
+        # ---- Lifecycle --------------------------------------------------------------------
+        $window.Dispatcher.Add_UnhandledException({
+            param($eventSender, $e)
+            $null = $eventSender
+            $e.Handled = $true
+            [System.Windows.Input.Mouse]::OverrideCursor = $null
+            Write-ActionLog -Message "Unhandled GUI error: $($e.Exception.Message)" -Level ERROR -Category 'GUI'
+            [void](Show-GuiMessage -Message "Something went wrong: $($e.Exception.Message)" -Title 'Share Manager' -Icon Error)
+        })
+        $window.Add_Closing({
+            param($eventSender, $e)
+            $null = $eventSender
+            if ((Test-GuiBusy) -or $script:FluentCommandRunning) {
+                $e.Cancel = $true
+                Show-FluentStatus -Message 'Wait for the current operation to finish, then close Share Manager.' -DurationMs 3500
+                return
+            }
+            $script:GuiBusyChanged = $null
+            Write-ActionLog -Message "User closed GUI" -Level INFO -Category 'Startup'
+            $statusTimer.Stop()
+            $searchDelay.Stop()
+            $keepConnectedTimer.Stop()
+        })
+        # Reconnect dropped drives (opt-in): re-check now and then, quietly, while nothing else runs.
+        $script:GuiKeepConnectedPending = @()
+        $keepConnectedTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $keepConnectedTimer.Interval = [TimeSpan]::FromSeconds($script:KEEP_CONNECTED_INTERVAL_SECONDS)
+        $keepConnectedTimer.Add_Tick({
+            if ((Test-GuiBusy) -or $script:FluentCommandRunning) { return }
+            if (-not (Get-PreferenceValue -Name 'KeepConnected' -Default $false -AsBoolean)) { return }
+            Invoke-FluentCommand {
+                $check = Invoke-GuiKeepConnectedCheck -Previous $script:FluentConnectionStates -OnStatus $guiStatus `
+                    -Refresh { $null = Update-FluentShareList; $script:FluentConnectionStates }
+                if ($check.Reconnected -gt 0) { Update-FluentShareList -Cached }
+            }
+        })
+        $keepConnectedTimer.Start()
+        # Open at once with "Checking..." rows, then check connections on the background runner.
+        $window.Add_ContentRendered({
+            $window.Activate() | Out-Null
+            [void]$ui.ShareList.Focus()
+            if ($script:FluentRows.Count -gt 0) {
+                Show-FluentStatus -Message 'Checking connections...' -DurationMs 0
+                Update-FluentShareList
+                $ui.StatusText.Text = $script:FluentStatusSummary
+            }
+            $hint = Get-DesktopShortcutHint
+            if ($hint) { Show-FluentStatus -Message $hint -DurationMs 8000 }
+        })
+
+        Update-FluentShareList -Cached
+    } catch {
+        Write-ActionLog -Message "Fluent interface could not be built: $_" -Level WARN -Category 'GUI'
+        $script:FluentMainWindow = $null
+        $script:GuiBusyChanged = $null
+        return $false
+    }
+
+    Start-GuiRunner
+    Hide-ConsoleWindow
+    try {
+        [void]$window.ShowDialog()
+    } finally {
+        [System.Windows.Input.Mouse]::OverrideCursor = $null
+        $script:FluentMainWindow = $null
+        $script:GuiBusyChanged = $null
+        Stop-GuiRunner
+    }
+    return $true
+}
+
+#endregion
+
+#region Fluent Dialogs
+
+# Windows 11 style versions of the share, credential, preference and backup dialogs. The
+# WinForms dialog functions hand over to these while the Fluent interface is active.
+
+function Get-FluentOwnerWindow {
+    <# .SYNOPSIS
+        Returns the window a new Fluent dialog should belong to: the active one, else the newest visible one.
+    #>
+    try {
+        $app = [System.Windows.Application]::Current
+        if ($app) {
+            $visible = @($app.Windows | Where-Object { $_.IsVisible })
+            $active = @($visible | Where-Object { $_.IsActive })
+            if ($active.Count) { return $active[0] }
+            if ($visible.Count) { return $visible[-1] }
+        }
+    } catch {
+        Write-ActionLog -Message "Could not find a dialog owner: $_" -Level DEBUG -Category 'GUI'
+    }
+    if ($script:FluentMainWindow -and $script:FluentMainWindow.IsVisible) { return $script:FluentMainWindow }
+    return $null
+}
+
+function Show-FluentWindowDialog {
+    param([Parameter(Mandatory = $true)][System.Windows.Window]$Window)
+    $owner = Get-FluentOwnerWindow
+    if ($owner -and $owner -ne $Window) {
+        $Window.Owner = $owner
+        $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterOwner
+    } else {
+        $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
+    }
+    return $Window.ShowDialog()
+}
+
+function New-FluentDialog {
+    <# .SYNOPSIS
+        Builds a dialog: heading, optional subtitle, an error bar, the body and a footer.
+        Body and footer are XAML; elements with x:Name are found with FindName.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Title,
+        [string]$Subtitle,
+        [Parameter(Mandatory = $true)][string]$Body,
+        [Parameter(Mandatory = $true)][string]$Footer,
+        [int]$Width = 520,
+        [int]$MaxHeight = 760
+    )
+    $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="$Width" SizeToContent="Height" MaxHeight="$MaxHeight" ResizeMode="NoResize"
+        ShowInTaskbar="False" ThemeMode="System" FontSize="14">
+  <Window.Resources>
+    <Style x:Key="Icon" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Field" TargetType="StackPanel"><Setter Property="Margin" Value="0,0,0,16"/></Style>
+    <Style x:Key="FieldLabel" TargetType="TextBlock"><Setter Property="Margin" Value="0,0,0,6"/></Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Margin" Value="0,4,0,0"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}"/>
+    </Style>
+    <Style x:Key="Section" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,12,0,8"/>
+    </Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="16,10"/>
+      <Setter Property="Margin" Value="0,0,0,4"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}"/>
+    </Style>
+  </Window.Resources>
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="24,20,24,8">
+        <TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock x:Name="Subtitle" Margin="0,4,0,0" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+        <Border x:Name="ErrorBar" Visibility="Collapsed" CornerRadius="4" Padding="12,8" Margin="0,12,0,0" BorderThickness="1"
+                Background="{DynamicResource SystemFillColorCriticalBackgroundBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Style="{StaticResource Icon}" Text="&#xEA39;" Margin="0,0,10,0" Foreground="{DynamicResource SystemFillColorCriticalBrush}"/>
+            <TextBlock x:Name="ErrorText" TextWrapping="Wrap" MaxWidth="$($Width - 110)"/>
+          </StackPanel>
+        </Border>
+        <StackPanel x:Name="Body" Margin="0,16,0,0">
+$Body
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+    <Border Grid.Row="1" Padding="24,16" BorderThickness="0,1,0,0"
+            Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+$Footer
+    </Border>
+  </Grid>
+</Window>
+"@
+    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $window.Title = $Title
+    $window.FindName('Heading').Text = $Title
+    $subtitleBlock = $window.FindName('Subtitle')
+    if ($Subtitle) { $subtitleBlock.Text = $Subtitle } else { $subtitleBlock.Visibility = 'Collapsed' }
+    return $window
+}
+
+function Set-FluentDialogError {
+    <# .SYNOPSIS
+        Shows (or clears, with no message) the error bar of a New-FluentDialog window.
+    #>
+    param([Parameter(Mandatory = $true)]$Window, [string]$Message, $Focus)
+    $bar = $Window.FindName('ErrorBar')
+    if ([string]::IsNullOrWhiteSpace($Message)) { $bar.Visibility = 'Collapsed'; return }
+    $Window.FindName('ErrorText').Text = $Message
+    $bar.Visibility = 'Visible'
+    $bar.BringIntoView()
+    if ($Focus) { [void]$Focus.Focus() }
+}
+
+function ConvertTo-XmlText {
+    param([string]$Text)
+    return [System.Security.SecurityElement]::Escape([string]$Text)
+}
+
+function Test-GuiShareInput {
+    <# .SYNOPSIS
+        Validates share fields for Add or Edit. Returns Error and Field when invalid, Cancelled when the
+        user declined a path correction (already reported), otherwise the normalized Path.
+    #>
+    param(
+        [ValidateSet('Add', 'Edit')][string]$Mode = 'Add',
+        [string]$ShareId,
+        [string]$Name,
+        [string]$Path,
+        [string]$DriveLetter,
+        [string]$Username
+    )
+    $fail = { param($Message, $Field) [PSCustomObject]@{ Error = $Message; Field = $Field; Cancelled = $false; Path = $null } }
+    if ([string]::IsNullOrWhiteSpace($Name)) { return (& $fail 'Enter a name for the share.' 'Name') }
+    if ([string]::IsNullOrWhiteSpace($Path)) { return (& $fail 'Enter the network path, for example \\server\share.' 'Path') }
+    $resolved = Resolve-GuiUncPathInput -Path $Path
+    if ($null -eq $resolved) { return [PSCustomObject]@{ Error = $null; Field = 'Path'; Cancelled = $true; Path = $null } }
+    if ($DriveLetter -notmatch '^[A-Za-z]$') { return (& $fail 'Choose a drive letter.' 'Drive') }
+    $letter = $DriveLetter.ToUpperInvariant()
+    if ([string]::IsNullOrWhiteSpace($Username)) { return (& $fail 'Enter the username for this share.' 'Username') }
+
+    $shares = @((Import-AllShares).Shares)
+    if ($Mode -eq 'Add') {
+        if (Test-Path "${letter}:") {
+            $psDrive = Get-PSDrive -Name $letter -ErrorAction SilentlyContinue
+            if ($psDrive) {
+                $driveType = if ($psDrive.Provider.Name -eq 'FileSystem' -and $psDrive.Root -match '^[A-Z]:\\$') { 'a local drive' } else { 'a mapped drive' }
+                return (& $fail "Drive ${letter}: is already used by $driveType. Choose another letter." 'Drive')
+            }
+        }
+        $conflict = @($shares | Where-Object { $_.DriveLetter -eq $letter })[0]
+        if ($conflict) { return (& $fail "Drive ${letter}: is already assigned to '$($conflict.Name)'." 'Drive') }
+        $pathConflict = @($shares | Where-Object { $_.SharePath -eq $resolved })[0]
+        if ($pathConflict) { return (& $fail "This path is already set up as '$($pathConflict.Name)' (drive $($pathConflict.DriveLetter):)." 'Path') }
+    } else {
+        $conflict = @($shares | Where-Object { $_.Id -ne $ShareId -and $_.Enabled -and $_.DriveLetter -eq $letter })[0]
+        if ($conflict) { return (& $fail "Drive ${letter}: is already assigned to '$($conflict.Name)'." 'Drive') }
+    }
+    return [PSCustomObject]@{ Error = $null; Field = $null; Cancelled = $false; Path = $resolved }
+}
+
+function Get-GuiDriveLetterChoices {
+    <# .SYNOPSIS
+        Lists drive letters D-Z with what uses them. Returns Letter, Label and InUse.
+    #>
+    param([string]$ShareId)
+    $owners = @{}
+    foreach ($share in @(Get-ShareConfiguration)) {
+        if ($share.Id -ne $ShareId -and $share.DriveLetter) { $owners[[string]$share.DriveLetter] = [string]$share.Name }
+    }
+    $local = @{}
+    try { foreach ($drive in [System.IO.DriveInfo]::GetDrives()) { $local[$drive.Name.Substring(0, 1).ToUpperInvariant()] = $drive.DriveType } } catch { $null = $_ }
+    foreach ($code in 68..90) {
+        $letter = [string][char]$code
+        $note = if ($owners.ContainsKey($letter)) { $owners[$letter] } elseif ($local.ContainsKey($letter) -and $local[$letter] -ne 'Network') { 'in use' } else { $null }
+        [PSCustomObject]@{
+            Letter = $letter
+            Label = if ($note) { "${letter}:   ($note)" } else { "${letter}:" }
+            InUse = [bool]$note
+        }
+    }
+}
+
+function Complete-GuiShareAdd {
+    <# .SYNOPSIS
+        After adding a share: makes sure a credential exists and offers to connect, retrying on
+        authentication errors. Mapping runs on the background runner.
+    #>
+    param([Parameter(Mandatory = $true)][string]$ShareId, [scriptblock]$OnStatus = { param($Message, $DurationMs) $null = $Message, $DurationMs })
+    $share = Get-ShareConfiguration -ShareId $ShareId
+    if (-not $share) { return }
+    $username = [string]$share.Username
+    $cred = $null
+    try { $cred = Get-CredentialForShare -Username $username } catch { Write-ActionLog -Message "Error checking credentials: $_" -Level WARN -Category 'Credentials' }
+    if (-not $cred) {
+        $answer = Show-GuiMessage -Message "No password is saved for $username yet. Save one now? It is needed to connect." -Title 'Credentials needed' `
+            -Buttons YesNo -Icon Question -YesText 'Enter password' -NoText 'Later'
+        if ($answer -eq 'Yes') {
+            $cred = Show-CredentialForm -Username $username -Message "Enter password for $username"
+            if ($cred) { Save-Credential -Credential $cred }
+        }
+    }
+    if (-not $cred) {
+        [void](Show-GuiMessage -Message "Share '$($share.Name)' was added, but no password is saved. Add one before connecting." -Title 'Share added' -Icon Warning)
+        return
+    }
+    if (-not $share.Enabled) { & $OnStatus "Share added: $($share.Name)" 3000; return }
+
+    $answer = Show-GuiMessage -Message "Share '$($share.Name)' was added. Connect it to drive $($share.DriveLetter): now?" -Title 'Share added' `
+        -Buttons YesNo -Icon Question -YesText 'Connect' -NoText 'Not now'
+    if ($answer -ne 'Yes') { & $OnStatus "Share added: $($share.Name)" 3000; return }
+
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        & $OnStatus "Connecting $($share.Name) to $($share.DriveLetter):..." 0
+        $result = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred
+        if ($result.Success) {
+            $config = Get-CachedConfig -Force
+            $shareObj = $config.Shares | Where-Object { $_.Id -eq $ShareId }
+            if ($shareObj) {
+                $shareObj.LastConnected = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                Save-AllShares -Config $config | Out-Null
+            }
+            & $OnStatus "Connected: $($share.Name)" 3000
+            return
+        }
+        if ($result.ErrorType -eq 'Authentication' -and $attempt -lt $maxAttempts) {
+            $retry = Show-GuiMessage -Message "The server did not accept the password for $username. Try a different password?" -Title 'Sign-in failed' `
+                -Buttons YesNo -Icon Warning -YesText 'Enter password' -NoText 'Cancel'
+            if ($retry -ne 'Yes') { break }
+            $cred = Show-CredentialForm -Username $username -Message "Enter password for $username (attempt $($attempt + 1) of $maxAttempts)"
+            if (-not $cred) { break }
+            Save-Credential -Credential $cred
+            continue
+        }
+        [void](Show-GuiMessage -Message "Connection failed: $($result.ErrorMessage)" -Title 'Connection failed' -Icon Error)
+        break
+    }
+    & $OnStatus "Not connected: $($share.Name)" 3000
+}
+
+function Show-FluentCredentialPrompt {
+    <# .SYNOPSIS
+        Asks for a username and password. Returns a PSCredential or $null. The password stays a SecureString.
+    #>
+    param([string]$Username = '', [string]$Message = 'Enter credentials', [switch]$ShowUsernameDropdown, [switch]$LockUsername)
+    $body = @'
+<StackPanel Style="{StaticResource Field}">
+  <TextBlock Text="Username" Style="{StaticResource FieldLabel}"/>
+  <ComboBox x:Name="UserBox" IsEditable="True"/>
+</StackPanel>
+<StackPanel Style="{StaticResource Field}">
+  <TextBlock Text="Password" Style="{StaticResource FieldLabel}"/>
+  <PasswordBox x:Name="PasswordBox"/>
+  <TextBlock Text="Saved encrypted for your Windows account on this PC." Style="{StaticResource Hint}"/>
+</StackPanel>
+'@
+    $footer = @'
+<StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+  <Button x:Name="OkButton" Content="OK" Style="{StaticResource AccentButtonStyle}" IsDefault="True" MinWidth="96"/>
+  <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" MinWidth="96" Margin="8,0,0,0"/>
+</StackPanel>
+'@
+    $window = New-FluentDialog -Title $Message -Body $body -Footer $footer -Width 440
+    $userBox = $window.FindName('UserBox')
+    $passwordBox = $window.FindName('PasswordBox')
+    if ($ShowUsernameDropdown) { foreach ($user in @(Get-RecentUsernames)) { [void]$userBox.Items.Add([string]$user) } }
+    $userBox.Text = $Username
+    if ($LockUsername) { $userBox.IsEnabled = $false }
+    $window.Tag = $null
+    $window.FindName('OkButton').Add_Click({
+        if ([string]::IsNullOrWhiteSpace($userBox.Text)) { Set-FluentDialogError -Window $window -Message 'Enter a username.' -Focus $userBox; return }
+        if ($passwordBox.SecurePassword.Length -eq 0) { Set-FluentDialogError -Window $window -Message 'Enter the password.' -Focus $passwordBox; return }
+        $secure = $passwordBox.SecurePassword.Copy()
+        $secure.MakeReadOnly()
+        $window.Tag = New-Object System.Management.Automation.PSCredential($userBox.Text.Trim(), $secure)
+        $window.Close()
+    })
+    $window.Add_ContentRendered({ if ($Username -and -not $LockUsername) { [void]$passwordBox.Focus() } elseif ($LockUsername) { [void]$passwordBox.Focus() } else { [void]$userBox.Focus() } })
+    [void](Show-FluentWindowDialog -Window $window)
+    return $window.Tag
+}
+
+function Show-FluentShareEditor {
+    <# .SYNOPSIS
+        Add or edit a share. Returns Action (Added, Saved, Deleted) and ShareId, or $null when cancelled.
+    #>
+    param([string]$ShareId, [switch]$FromSetup)
+    $editing = [bool]$ShareId
+    $share = $null
+    if ($editing) {
+        $share = Get-ShareConfiguration -ShareId $ShareId
+        if (-not $share) { [void](Show-GuiMessage -Message 'This share no longer exists.' -Title 'Share not found' -Icon Warning); return $null }
+    }
+    $body = @'
+<StackPanel Style="{StaticResource Field}">
+  <TextBlock Text="Name" Style="{StaticResource FieldLabel}"/>
+  <TextBox x:Name="NameBox"/>
+  <TextBlock Text="A friendly name, such as Office files or Photos." Style="{StaticResource Hint}"/>
+</StackPanel>
+<StackPanel Style="{StaticResource Field}">
+  <TextBlock Text="Network path" Style="{StaticResource FieldLabel}"/>
+  <TextBox x:Name="PathBox"/>
+  <TextBlock Text="For example \\server\share or \\192.168.1.100\backup" Style="{StaticResource Hint}"/>
+</StackPanel>
+<Grid Margin="0,0,0,16">
+  <Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+  <StackPanel>
+    <TextBlock Text="Drive letter" Style="{StaticResource FieldLabel}"/>
+    <ComboBox x:Name="DriveBox" DisplayMemberPath="Label" MaxDropDownHeight="320"/>
+  </StackPanel>
+  <StackPanel Grid.Column="2">
+    <TextBlock Text="Category" Style="{StaticResource FieldLabel}"/>
+    <ComboBox x:Name="CategoryBox" IsEditable="True"/>
+  </StackPanel>
+</Grid>
+<StackPanel Style="{StaticResource Field}">
+  <TextBlock Text="Username" Style="{StaticResource FieldLabel}"/>
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <ComboBox x:Name="UserBox" IsEditable="True"/>
+    <Button x:Name="PasswordButton" Grid.Column="1" Content="Change password..." Margin="8,0,0,0" Visibility="Collapsed"/>
+  </Grid>
+  <TextBlock Text="For example john, DOMAIN\john or john@example.com. Shares with the same username share one saved password." Style="{StaticResource Hint}"/>
+</StackPanel>
+<StackPanel Style="{StaticResource Field}">
+  <TextBlock Text="Description (optional)" Style="{StaticResource FieldLabel}"/>
+  <TextBox x:Name="DescriptionBox"/>
+</StackPanel>
+<CheckBox x:Name="EnabledBox" Content="Enabled"/>
+<TextBlock Text="Disabled shares are skipped by Connect all and at sign-in." Style="{StaticResource Hint}" Margin="28,0,0,12"/>
+'@
+    $footer = @'
+<Grid>
+  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+  <Button x:Name="DeleteButton" HorizontalAlignment="Left" Visibility="Collapsed">
+    <StackPanel Orientation="Horizontal">
+      <TextBlock Style="{StaticResource Icon}" Text="&#xE74D;" Margin="0,0,8,0" Foreground="{DynamicResource SystemFillColorCriticalBrush}"/>
+      <TextBlock Text="Delete share"/>
+    </StackPanel>
+  </Button>
+  <StackPanel Grid.Column="1" Orientation="Horizontal">
+    <Button x:Name="SaveButton" Style="{StaticResource AccentButtonStyle}" IsDefault="True" MinWidth="110"/>
+    <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" MinWidth="96" Margin="8,0,0,0"/>
+  </StackPanel>
+</Grid>
+'@
+    $title = if ($editing) { "Edit $($share.Name)" } else { 'Add a network share' }
+    $subtitle = if ($editing) { $null } else { 'Map a shared folder from a NAS or server to a drive letter.' }
+    $window = New-FluentDialog -Title $title -Subtitle $subtitle -Body $body -Footer $footer -Width 560
+    $f = @{}
+    foreach ($name in 'NameBox', 'PathBox', 'DriveBox', 'CategoryBox', 'UserBox', 'PasswordButton', 'DescriptionBox', 'EnabledBox', 'DeleteButton', 'SaveButton') { $f[$name] = $window.FindName($name) }
+
+    foreach ($category in @(Get-ShareCategories -IncludeSuggestions)) { [void]$f.CategoryBox.Items.Add([string]$category) }
+    foreach ($user in @(Get-RecentUsernames)) { [void]$f.UserBox.Items.Add([string]$user) }
+    $choices = @(Get-GuiDriveLetterChoices -ShareId $ShareId)
+    foreach ($choice in $choices) { [void]$f.DriveBox.Items.Add($choice) }
+    if ($editing) {
+        $f.NameBox.Text = [string]$share.Name
+        $f.PathBox.Text = [string]$share.SharePath
+        $f.UserBox.Text = [string]$share.Username
+        $f.DescriptionBox.Text = [string]$share.Description
+        $f.CategoryBox.Text = if ($share.PSObject.Properties['Category'] -and $share.Category) { [string]$share.Category } else { 'General' }
+        $f.EnabledBox.IsChecked = [bool]$share.Enabled
+        $current = @($choices | Where-Object { $_.Letter -eq [string]$share.DriveLetter })[0]
+        if (-not $current -and $share.DriveLetter) {
+            $current = [PSCustomObject]@{ Letter = [string]$share.DriveLetter; Label = "$($share.DriveLetter):"; InUse = $false }
+            [void]$f.DriveBox.Items.Insert(0, $current)
+        }
+        $f.DriveBox.SelectedItem = $current
+        $f.SaveButton.Content = 'Save'
+        $f.PasswordButton.Visibility = 'Visible'
+        if (-not $FromSetup) { $f.DeleteButton.Visibility = 'Visible' }
+    } else {
+        $f.CategoryBox.Text = 'General'
+        $f.EnabledBox.IsChecked = $true
+        $f.DriveBox.SelectedItem = @($choices | Where-Object { -not $_.InUse } | Select-Object -Last 1)[0]
+        $f.SaveButton.Content = 'Add share'
+    }
+    $window.Tag = $null
+
+    $f.PasswordButton.Add_Click({
+        if ([string]::IsNullOrWhiteSpace($f.UserBox.Text)) { Set-FluentDialogError -Window $window -Message 'Enter or choose a username first.' -Focus $f.UserBox; return }
+        if (Confirm-ShareCredential -Username $f.UserBox.Text.Trim() -Gui -ReplaceExisting -ShareId $ShareId) {
+            Set-FluentDialogError -Window $window -Message $null
+            [void](Show-GuiMessage -Message 'Password saved. Other changes are saved when you choose Save.' -Title 'Password saved')
+        }
+    })
+    $f.DeleteButton.Add_Click({
+        $answer = Show-GuiMessage -Message "Delete '$($share.Name)'? The drive is not disconnected." -Title 'Delete share' -Buttons YesNo -Icon Warning -YesText 'Delete' -NoText 'Cancel' -DefaultButton Second
+        if ($answer -ne 'Yes') { return }
+        Remove-ShareConfiguration -ShareId $ShareId
+        $window.Tag = [PSCustomObject]@{ Action = 'Deleted'; ShareId = $ShareId }
+        $window.Close()
+    })
+    $f.SaveButton.Add_Click({
+        $drive = if ($f.DriveBox.SelectedItem) { [string]$f.DriveBox.SelectedItem.Letter } else { '' }
+        $mode = if ($editing) { 'Edit' } else { 'Add' }
+        $check = Test-GuiShareInput -Mode $mode -ShareId $ShareId -Name $f.NameBox.Text -Path $f.PathBox.Text -DriveLetter $drive -Username $f.UserBox.Text
+        if ($check.Cancelled) { [void]$f.PathBox.Focus(); return }
+        if ($check.Error) {
+            $target = switch ($check.Field) { 'Name' { $f.NameBox } 'Path' { $f.PathBox } 'Drive' { $f.DriveBox } default { $f.UserBox } }
+            Set-FluentDialogError -Window $window -Message $check.Error -Focus $target
+            return
+        }
+        Set-FluentDialogError -Window $window -Message $null
+        $f.PathBox.Text = $check.Path
+        $username = $f.UserBox.Text.Trim()
+        $category = $f.CategoryBox.Text.Trim()
+        $enabled = [bool]$f.EnabledBox.IsChecked
+        if ($editing) {
+            if (-not (Confirm-ShareCredential -Username $username -Gui -KeepExisting -ShareId $ShareId)) { return }
+            $saved = Update-ShareConfiguration -ShareId $ShareId -Name $f.NameBox.Text.Trim() -SharePath $check.Path -DriveLetter $drive.ToUpperInvariant() `
+                -Username $username -Description $f.DescriptionBox.Text -Enabled $enabled
+            if (-not $saved) { return }
+            if ($category) { [void](Set-ShareCategory -ShareId $ShareId -Category $category) }
+            $window.Tag = [PSCustomObject]@{ Action = 'Saved'; ShareId = $ShareId }
+        } else {
+            if (-not (Confirm-ShareCredential -Username $username -Gui)) { return }
+            $added = Add-ShareConfiguration -Name $f.NameBox.Text.Trim() -SharePath $check.Path -DriveLetter $drive.ToUpperInvariant() `
+                -Username $username -Description $f.DescriptionBox.Text -Enabled $enabled
+            if (-not $added) { return }
+            if ($category) { [void](Set-ShareCategory -ShareId $added.Id -Category $category) }
+            $window.Tag = [PSCustomObject]@{ Action = 'Added'; ShareId = [string]$added.Id }
+        }
+        $window.Close()
+    })
+    $window.Add_ContentRendered({ [void]$f.NameBox.Focus(); $f.NameBox.SelectAll() })
+    [void](Show-FluentWindowDialog -Window $window)
+    return $window.Tag
+}
+
+function Show-FluentPreferencesForm {
+    <# .SYNOPSIS
+        Fluent version of Show-PreferencesForm. Returns the preference object, or $null when cancelled.
+    #>
+    param([PSCustomObject]$CurrentPrefs, [bool]$IsInitial)
+    $read = { param($Name, $Default) if ($CurrentPrefs -and $CurrentPrefs.PSObject.Properties[$Name] -and $null -ne $CurrentPrefs.$Name) { $CurrentPrefs.$Name } else { $Default } }
+    $prefs = [PSCustomObject]@{
+        UnmapOldMapping = [bool](& $read 'UnmapOldMapping' $false)
+        PreferredMode = [string](& $read 'PreferredMode' 'Prompt')
+        PersistentMapping = [bool](& $read 'PersistentMapping' $false)
+        KeepConnected = [bool](& $read 'KeepConnected' $false)
+        Theme = [string](& $read 'Theme' 'Classic')
+        FluentStyle = [bool](& $read 'FluentStyle' $true)
+        SyncShareNameToDriveLabel = [bool](& $read 'SyncShareNameToDriveLabel' $true)
+        UncProbeTimeoutSeconds = [int](& $read 'UncProbeTimeoutSeconds' 3)
+        NetUseTimeoutSeconds = [int](& $read 'NetUseTimeoutSeconds' 15)
+    }
+    $card = {
+        param($Title, $Description, $Control)
+        @"
+<Border Style="{StaticResource Card}">
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+      <TextBlock Text="$(ConvertTo-XmlText $Title)"/>
+      <TextBlock Text="$(ConvertTo-XmlText $Description)" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+    </StackPanel>
+    <ContentControl Grid.Column="1" VerticalAlignment="Center">$Control</ContentControl>
+  </Grid>
+</Border>
+"@
+    }
+    $body = '<TextBlock Text="Connections" Style="{StaticResource Section}" Margin="0,0,0,8"/>' +
+        (& $card 'Reconnect at sign-in' 'Map drives persistently so Windows reconnects them when you sign in.' '<CheckBox x:Name="PersistBox" MinWidth="0"/>') +
+        (& $card 'Reconnect dropped drives' 'While Share Manager is open, reconnect drives that drop, for example after sleep or a VPN change. Drives you disconnect here stay disconnected.' '<CheckBox x:Name="KeepBox" MinWidth="0"/>') +
+        (& $card 'Replace an existing mapping' 'If the drive letter is already mapped, disconnect it before connecting.' '<CheckBox x:Name="UnmapBox" MinWidth="0"/>') +
+        (& $card 'Show share names in Explorer' 'Label mapped drives with the share name.' '<CheckBox x:Name="SyncBox" MinWidth="0"/>') +
+        (& $card 'Reachability check' 'Seconds to wait when checking whether a server responds (1-30).' '<TextBox x:Name="ProbeBox" Width="72" TextAlignment="Right"/>') +
+        (& $card 'Connection timeout' 'Seconds to wait for Windows to map a drive (5-120).' '<TextBox x:Name="NetUseBox" Width="72" TextAlignment="Right"/>') +
+        '<TextBlock Text="Startup" Style="{StaticResource Section}"/>' +
+        (& $card 'Start Share Manager in' 'Used when Share Manager starts without a mode.' '<ComboBox x:Name="ModeBox" Width="170"><ComboBoxItem Content="Ask each time" Tag="Prompt"/><ComboBoxItem Content="Window (GUI)" Tag="GUI"/><ComboBoxItem Content="Terminal (CLI)" Tag="CLI"/></ComboBox>')
+    if (-not $IsInitial) {
+        $body += '<TextBlock Text="Appearance" Style="{StaticResource Section}"/>' +
+            (& $card 'Theme' 'Changes apply after a restart.' '<ComboBox x:Name="ThemeBox" Width="170"><ComboBoxItem Content="Modern" Tag="Modern"/><ComboBoxItem Content="Classic" Tag="Classic"/></ComboBox>') +
+            (& $card 'Windows 11 style' 'Modern uses this design when PowerShell 7.5 or later is available. Turn it off to keep Modern in the standard Windows style.' '<CheckBox x:Name="FluentBox" MinWidth="0"/>') +
+            '<TextBlock x:Name="HostText" Style="{StaticResource Hint}" Margin="2,4,0,0"/>' +
+            '<Button x:Name="PwshButton" HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed"/>'
+    }
+    $body += @"
+<TextBlock Text="Shortcut" Style="{StaticResource Section}"/>
+<Border Style="{StaticResource Card}">
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+      <TextBlock Text="Desktop shortcut"/>
+      <TextBlock x:Name="ShortcutText" Style="{StaticResource Hint}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+    </StackPanel>
+    <Button x:Name="ShortcutButton" Grid.Column="1" VerticalAlignment="Center" MinWidth="96"/>
+  </Grid>
+</Border>
+"@
+    $footer = @'
+<StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+  <Button x:Name="SaveButton" Content="Save" Style="{StaticResource AccentButtonStyle}" IsDefault="True" MinWidth="96"/>
+  <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" MinWidth="96" Margin="8,0,0,0"/>
+</StackPanel>
+'@
+    $window = New-FluentDialog -Title 'Preferences' -Body $body -Footer $footer -Width 600 -MaxHeight 860
+    $c = @{}
+    foreach ($name in 'PersistBox', 'UnmapBox', 'SyncBox', 'KeepBox', 'ProbeBox', 'NetUseBox', 'ModeBox', 'ThemeBox', 'FluentBox', 'HostText', 'PwshButton', 'CancelButton', 'ShortcutText', 'ShortcutButton') { $c[$name] = $window.FindName($name) }
+    $showShortcutState = {
+        $view = Get-DesktopShortcutView -Status (Get-DesktopShortcutStatus)
+        $c.ShortcutText.Text = $view.Text
+        $c.ShortcutButton.Content = $view.ButtonText
+        $c.ShortcutButton.Tag = $view.Action
+    }
+    & $showShortcutState
+    $c.ShortcutButton.Add_Click({
+        $message = Invoke-DesktopShortcutAction -Action ([string]$c.ShortcutButton.Tag)
+        & $showShortcutState
+        if ($message -match 'could not') { Set-FluentDialogError -Window $window -Message $message }
+        else { $c.ShortcutText.Text = "$message $($c.ShortcutText.Text)" }
+    })
+    $c.PersistBox.IsChecked = $prefs.PersistentMapping
+    $c.UnmapBox.IsChecked = $prefs.UnmapOldMapping
+    $c.SyncBox.IsChecked = $prefs.SyncShareNameToDriveLabel
+    $c.KeepBox.IsChecked = $prefs.KeepConnected
+    $c.ProbeBox.Text = [string]$prefs.UncProbeTimeoutSeconds
+    $c.NetUseBox.Text = [string]$prefs.NetUseTimeoutSeconds
+    $c.ModeBox.SelectedItem = @($c.ModeBox.Items | Where-Object { $_.Tag -eq $prefs.PreferredMode })[0]
+    if (-not $c.ModeBox.SelectedItem) { $c.ModeBox.SelectedIndex = 0 }
+    if ($IsInitial) { $c.CancelButton.Visibility = 'Collapsed' }
+    if ($c.ThemeBox) {
+        $c.ThemeBox.SelectedIndex = if ($prefs.Theme -eq 'Modern') { 0 } else { 1 }
+        $c.FluentBox.IsChecked = $prefs.FluentStyle
+        $c.FluentBox.IsEnabled = $prefs.Theme -eq 'Modern'
+        $c.ThemeBox.Add_SelectionChanged({ $c.FluentBox.IsEnabled = ([string]$c.ThemeBox.SelectedItem.Tag -eq 'Modern'); & $showFluentChoice })
+        $c.FluentBox.Add_Click({ & $showFluentChoice })
+        $requirement = Get-FluentRequirement
+        $pwsh = $null
+        if ($script:GuiFlavor -eq 'Fluent') {
+            $c.HostText.Text = "Running the Windows 11 interface on PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)."
+        } else {
+            $pwsh = Get-PowerShell7Installation
+            if ($pwsh -and $pwsh.Version -ge $requirement.PowerShell) {
+                $c.HostText.Text = "Modern opens the Windows 11 interface (PowerShell $($pwsh.Version))."
+            } else {
+                $c.HostText.Text = if ($pwsh) { "The Windows 11 interface needs PowerShell 7.5 or later (found $($pwsh.Version))." } else { 'The Windows 11 interface needs PowerShell 7.5 or later.' }
+                $c.PwshButton.Content = if ($pwsh) { 'Update PowerShell 7...' } else { 'Install PowerShell 7...' }
+                $c.PwshButton.Tag = if ($pwsh) { 'Upgrade' } else { 'Install' }
+                $c.PwshButton.Visibility = 'Visible'
+            }
+        }
+        $hostState = @{ Text = $c.HostText.Text; ShowButton = ($c.PwshButton.Visibility -eq 'Visible') }
+        $showFluentChoice = {
+            $on = [bool]$c.FluentBox.IsChecked -or [string]$c.ThemeBox.SelectedItem.Tag -ne 'Modern'
+            $c.HostText.Text = if ($on) { $hostState.Text } else { 'Modern uses the standard Windows style.' }
+            $c.PwshButton.Visibility = if ($on -and $hostState.ShowButton) { 'Visible' } else { 'Collapsed' }
+        }
+        & $showFluentChoice
+        $c.PwshButton.Add_Click({
+            if (Invoke-PowerShell7Setup -Upgrade:($c.PwshButton.Tag -eq 'Upgrade')) {
+                $script:PowerShell7InstalledThisSession = $true
+                $hostState.Text = 'PowerShell 7 is ready. Save, then restart to use it.'
+                $hostState.ShowButton = $false
+                $c.FluentBox.IsChecked = $true
+                $c.ThemeBox.SelectedIndex = 0
+                & $showFluentChoice
+            }
+        })
+    }
+    $window.Tag = $null
+    $window.FindName('SaveButton').Add_Click({
+        $probe = 0; $netUse = 0
+        if (-not [int]::TryParse($c.ProbeBox.Text.Trim(), [ref]$probe) -or $probe -lt 1 -or $probe -gt 30) {
+            Set-FluentDialogError -Window $window -Message 'Reachability check: enter a whole number of seconds from 1 to 30.' -Focus $c.ProbeBox; return
+        }
+        if (-not [int]::TryParse($c.NetUseBox.Text.Trim(), [ref]$netUse) -or $netUse -lt 5 -or $netUse -gt 120) {
+            Set-FluentDialogError -Window $window -Message 'Connection timeout: enter a whole number of seconds from 5 to 120.' -Focus $c.NetUseBox; return
+        }
+        $prefs.PersistentMapping = [bool]$c.PersistBox.IsChecked
+        $prefs.UnmapOldMapping = [bool]$c.UnmapBox.IsChecked
+        $prefs.SyncShareNameToDriveLabel = [bool]$c.SyncBox.IsChecked
+        $prefs.KeepConnected = [bool]$c.KeepBox.IsChecked
+        $prefs.UncProbeTimeoutSeconds = $probe
+        $prefs.NetUseTimeoutSeconds = $netUse
+        $prefs.PreferredMode = [string]$c.ModeBox.SelectedItem.Tag
+        if ($c.ThemeBox) { $prefs.Theme = [string]$c.ThemeBox.SelectedItem.Tag; $prefs.FluentStyle = [bool]$c.FluentBox.IsChecked }
+        $window.Tag = $prefs
+        $window.Close()
+    })
+    [void](Show-FluentWindowDialog -Window $window)
+    return $window.Tag
+}
+
+function New-FluentOptionButtonXaml {
+    <# .SYNOPSIS
+        XAML for a large button with an icon, a title and a description. Glyph is an XML character reference.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Glyph,
+        [Parameter(Mandatory = $true)][string]$Title,
+        [Parameter(Mandatory = $true)][string]$Description,
+        [string]$Margin = '0,0,0,8'
+    )
+    return @"
+<Button x:Name="$Name" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top" Padding="16,12" Margin="$Margin">
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <TextBlock Style="{StaticResource Icon}" Text="$Glyph" FontSize="20" Margin="0,0,16,0" VerticalAlignment="Top"/>
+    <StackPanel Grid.Column="1">
+      <TextBlock Text="$(ConvertTo-XmlText $Title)" FontWeight="SemiBold"/>
+      <TextBlock Text="$(ConvertTo-XmlText $Description)" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+    </StackPanel>
+  </Grid>
+</Button>
+"@
+}
+
+function Show-FluentBackupDialog {
+    <# .SYNOPSIS
+        Export, merge or replace the share configuration. Returns $true when shares changed.
+    #>
+    $option = { param($Name, $Glyph, $Title, $Description) New-FluentOptionButtonXaml -Name $Name -Glyph $Glyph -Title $Title -Description $Description }
+    $body = (& $option 'ExportButton' '&#xEDE1;' 'Export configuration' 'Save all shares and preferences to a file. Passwords are not included.') +
+        (& $option 'MergeButton' '&#xE8B5;' 'Import and merge' 'Add shares from a backup file and update shares that already exist.') +
+        (& $option 'ReplaceButton' '&#xE895;' 'Import and replace' 'Replace all current shares with the ones in a backup file.')
+    $footer = '<Button x:Name="CloseButton" Content="Close" IsCancel="True" IsDefault="True" MinWidth="96" HorizontalAlignment="Right"/>'
+    $window = New-FluentDialog -Title 'Backup and restore' -Subtitle 'Backups contain shares and preferences. Restored shares need their passwords again.' -Body $body -Footer $footer -Width 540
+    $window.Tag = $false
+    $pickFile = {
+        param([switch]$Save)
+        $dialog = if ($Save) { New-Object Microsoft.Win32.SaveFileDialog } else { New-Object Microsoft.Win32.OpenFileDialog }
+        $dialog.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
+        if ($Save) { $dialog.DefaultExt = 'json'; $dialog.FileName = "ShareManager_Backup_$(Get-Date -Format 'yyyyMMdd_HHmmss').json" }
+        if ($dialog.ShowDialog($window)) { return $dialog.FileName }
+        return $null
+    }
+    $import = {
+        param([bool]$Merge)
+        $path = & $pickFile
+        if (-not $path) { return }
+        $result = Import-ShareConfiguration -ImportPath $path -Merge $Merge
+        if (-not $result.Success) { return }
+        Clear-ConfigCache
+        $window.Tag = $true
+        $message = if ($Merge) {
+            $text = "Added $($result.Added) share(s)."
+            if ($result.Skipped -gt 0) { $text += " Updated $($result.Skipped) existing share(s)." }
+            $text
+        } else { "Imported $($result.Added) share(s)." }
+        [void](Show-GuiMessage -Message $message -Title $(if ($Merge) { 'Import complete' } else { 'Configuration replaced' }))
+        $window.Close()
+    }
+    $window.FindName('ExportButton').Add_Click({
+        $path = & $pickFile -Save
+        if ($path -and (Export-ShareConfiguration -ExportPath $path)) {
+            [void](Show-GuiMessage -Message "Configuration saved to:`n$path" -Title 'Export complete')
+        }
+    })
+    $window.FindName('MergeButton').Add_Click({ & $import $true })
+    $window.FindName('ReplaceButton').Add_Click({
+        $answer = Show-GuiMessage -Message 'All current shares will be removed and replaced with the shares in the backup file.' -Title 'Replace all shares?' `
+            -Buttons YesNo -Icon Warning -YesText 'Choose file...' -NoText 'Cancel' -DefaultButton Second
+        if ($answer -eq 'Yes') { & $import $false }
+    })
+    [void](Show-FluentWindowDialog -Window $window)
+    return [bool]$window.Tag
+}
+
+function Show-FluentFirstRunChoice {
+    <# .SYNOPSIS
+        Fluent version of the first-setup window. Returns Action (Add, Restore, Edit, Remove,
+        Preferences, Finish or Cancel) and, for Edit and Remove, ShareId.
+    #>
+    param([PSCustomObject]$Preferences, [string]$PreferredShareId)
+    $shares = @(Get-ShareConfiguration)
+    $mode = if ($Preferences) { [string]$Preferences.PreferredMode } else { 'GUI' }
+    $modeText = switch ($mode) { 'CLI' { 'Opens in the terminal (CLI)' } 'Prompt' { 'Asks for GUI or CLI at start' } default { 'Opens in a window (GUI)' } }
+    $themeText = if ($Preferences -and $Preferences.Theme -eq 'Classic') { 'Classic theme' } else { 'Modern theme' }
+
+    $body = '<UniformGrid Columns="2">' +
+        (New-FluentOptionButtonXaml -Name 'AddButton' -Glyph '&#xE710;' -Title 'Add a share' -Description 'Map a network folder to a drive letter.' -Margin '0,0,4,0') +
+        (New-FluentOptionButtonXaml -Name 'RestoreButton' -Glyph '&#xE777;' -Title 'Restore a backup' -Description 'Import shares from a Share Manager backup.' -Margin '4,0,0,0') +
+        '</UniformGrid>' + @'
+<Grid Margin="0,20,0,8">
+  <TextBlock Text="Your shares" FontWeight="SemiBold"/>
+  <TextBlock x:Name="CountText" HorizontalAlignment="Right" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+</Grid>
+'@
+    if ($shares.Count -gt 0) {
+        $body += @'
+<Border Style="{StaticResource Card}" Padding="4">
+  <ListView x:Name="ShareList" SelectionMode="Single" BorderThickness="0" Background="Transparent" MaxHeight="190">
+    <ListView.View>
+      <GridView>
+        <GridViewColumn Header="Name" Width="170" DisplayMemberBinding="{Binding Name}"/>
+        <GridViewColumn Header="Drive" Width="70" DisplayMemberBinding="{Binding Drive}"/>
+        <GridViewColumn Header="Network path" Width="240" DisplayMemberBinding="{Binding Path}"/>
+      </GridView>
+    </ListView.View>
+  </ListView>
+</Border>
+<StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
+  <Button x:Name="EditButton" MinWidth="96">
+    <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE70F;" Margin="0,0,8,0"/><TextBlock Text="Edit..."/></StackPanel>
+  </Button>
+  <Button x:Name="RemoveButton" MinWidth="96" Margin="8,0,0,0">
+    <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE74D;" Margin="0,0,8,0"/><TextBlock Text="Remove"/></StackPanel>
+  </Button>
+</StackPanel>
+'@
+    } else {
+        $body += @'
+<Border Style="{StaticResource Card}" Padding="16,14">
+  <StackPanel Orientation="Horizontal">
+    <TextBlock Style="{StaticResource Icon}" Text="&#xE8B7;" FontSize="18" Margin="0,0,12,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+    <TextBlock Text="No shares yet. You can finish setup now and add them later." TextWrapping="Wrap" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+  </StackPanel>
+</Border>
+'@
+    }
+    $body += @'
+<TextBlock Text="Preferences" Style="{StaticResource Section}" Margin="0,20,0,8"/>
+<Border Style="{StaticResource Card}">
+  <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+      <TextBlock x:Name="ModeText"/>
+      <TextBlock x:Name="ThemeText" Style="{StaticResource Hint}" Margin="0,2,0,0"/>
+    </StackPanel>
+    <Button x:Name="PrefButton" Grid.Column="1" Content="Change..." MinWidth="96" VerticalAlignment="Center"/>
+  </Grid>
+</Border>
+'@
+    $footer = @'
+<StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+  <Button x:Name="FinishButton" Content="Finish setup" Style="{StaticResource AccentButtonStyle}" MinWidth="120"/>
+  <Button x:Name="CancelButton" Content="Cancel" IsCancel="True" MinWidth="96" Margin="8,0,0,0"/>
+</StackPanel>
+'@
+    $window = New-FluentDialog -Title 'Set up Share Manager' -Subtitle 'Add the network shares you use, or restore them from a backup. You can change everything later.' `
+        -Body $body -Footer $footer -Width 580 -MaxHeight 820
+    # First setup has no main window yet: keep it reachable from the taskbar.
+    $window.ShowInTaskbar = $true
+    $window.Title = "Share Manager v$version - First setup"
+    $c = @{}
+    foreach ($name in 'AddButton', 'RestoreButton', 'CountText', 'ShareList', 'EditButton', 'RemoveButton', 'ModeText', 'ThemeText', 'PrefButton', 'FinishButton') { $c[$name] = $window.FindName($name) }
+    $c.CountText.Text = "$($shares.Count) configured"
+    $c.ModeText.Text = $modeText
+    $c.ThemeText.Text = $themeText
+    # With nothing added yet, Enter adds a share; afterwards it finishes setup.
+    if ($shares.Count -gt 0) { $c.FinishButton.IsDefault = $true } else { $c.AddButton.IsDefault = $true }
+
+    $choose = { param([string]$Action, [string]$ShareId) $window.Tag = [PSCustomObject]@{ Action = $Action; ShareId = $ShareId }; $window.Close() }
+    $c.AddButton.Add_Click({ & $choose 'Add' })
+    $c.RestoreButton.Add_Click({ & $choose 'Restore' })
+    $c.PrefButton.Add_Click({ & $choose 'Preferences' })
+    $c.FinishButton.Add_Click({ & $choose 'Finish' })
+    if ($c.ShareList) {
+        $rows = @($shares | ForEach-Object { [PSCustomObject]@{ Id = [string]$_.Id; Name = [string]$_.Name; Drive = "$($_.DriveLetter):"; Path = [string]$_.SharePath } })
+        $c.ShareList.ItemsSource = $rows
+        $preferred = @($rows | Where-Object { $_.Id -eq $PreferredShareId })[0]
+        $c.ShareList.SelectedItem = if ($preferred) { $preferred } else { $rows[-1] }
+        $updateButtons = { $has = $null -ne $c.ShareList.SelectedItem; $c.EditButton.IsEnabled = $has; $c.RemoveButton.IsEnabled = $has }
+        & $updateButtons
+        $c.ShareList.Add_SelectionChanged({ & $updateButtons })
+        $c.ShareList.Add_MouseDoubleClick({ if ($c.ShareList.SelectedItem) { & $choose 'Edit' $c.ShareList.SelectedItem.Id } })
+        $c.EditButton.Add_Click({ if ($c.ShareList.SelectedItem) { & $choose 'Edit' $c.ShareList.SelectedItem.Id } })
+        $c.RemoveButton.Add_Click({ if ($c.ShareList.SelectedItem) { & $choose 'Remove' $c.ShareList.SelectedItem.Id } })
+    }
+    $window.Add_Closing({
+        param($closingWindow, $e)
+        $null = $closingWindow
+        if ((-not $window.Tag -or $window.Tag.Action -eq 'Cancel') -and $shares.Count -gt 0) {
+            $answer = Show-GuiMessage -Message 'Shares you added are saved. Setup will resume the next time you open Share Manager.' -Title 'Close setup?' `
+                -Buttons YesNo -Icon Question -YesText 'Close setup' -NoText 'Keep going'
+            if ($answer -ne 'Yes') { $e.Cancel = $true; return }
+        }
+        if (-not $window.Tag) { $window.Tag = [PSCustomObject]@{ Action = 'Cancel'; ShareId = $null } }
+    })
+    $window.Add_ContentRendered({ $window.Activate() | Out-Null })
+    [void](Show-FluentWindowDialog -Window $window)
+    return $window.Tag
+}
+
+
+function Show-FluentCredentialCenter {
+    <# .SYNOPSIS
+        Manage saved credentials and credential backups.
+    #>
+    param([ValidateSet('Credentials', 'Backup')][string]$StartPage = 'Credentials')
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Credential Center" Width="780" Height="580" MinWidth="620" MinHeight="460"
+        ShowInTaskbar="False" ThemeMode="System" FontSize="14">
+  <Window.Resources>
+    <Style x:Key="Icon" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="Hint" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="24,20,24,16">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel>
+      <TextBlock Text="Credential Center" FontSize="20" FontWeight="SemiBold"/>
+      <TextBlock Text="Passwords are encrypted with Windows DPAPI for your account on this PC. Shares with the same username use one saved password."
+                 Style="{StaticResource Hint}" FontSize="14" Margin="0,4,0,12"/>
+    </StackPanel>
+    <TabControl x:Name="Tabs" Grid.Row="1">
+      <TabItem x:Name="CredentialsTab" Header="Saved credentials">
+        <Grid Margin="0,12,0,0">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <Grid Margin="0,0,0,8">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal">
+              <Button x:Name="AddButton" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,0">
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE710;" Margin="0,0,8,0"/><TextBlock Text="Add"/></StackPanel>
+              </Button>
+              <Button x:Name="UpdateButton" Margin="0,0,8,0">
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8AC;" Margin="0,0,8,0"/><TextBlock Text="Change password"/></StackPanel>
+              </Button>
+              <Button x:Name="RemoveButton" Margin="0,0,8,0">
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE74D;" Margin="0,0,8,0"/><TextBlock Text="Remove"/></StackPanel>
+              </Button>
+              <Button x:Name="UnusedButton" ToolTip="Remove credentials that no share uses">
+                <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE894;" Margin="0,0,8,0"/><TextBlock Text="Remove unused"/></StackPanel>
+              </Button>
+            </StackPanel>
+            <Grid Grid.Column="1" Width="220">
+              <TextBox x:Name="SearchBox" Padding="34,6,10,6" VerticalContentAlignment="Center" ToolTip="Search usernames"/>
+              <TextBlock Style="{StaticResource Icon}" Text="&#xE721;" Margin="12,0,0,0" HorizontalAlignment="Left" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+              <TextBlock x:Name="SearchHint" Text="Search usernames" Margin="36,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
+            </Grid>
+          </Grid>
+          <Border Grid.Row="1" CornerRadius="8" BorderThickness="1"
+                  Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+            <Grid>
+              <ListView x:Name="CredentialList" SelectionMode="Single" BorderThickness="0" Background="Transparent" Margin="4">
+                <ListView.ContextMenu>
+                  <ContextMenu>
+                    <MenuItem x:Name="CtxUpdate" Header="Change password..."/>
+                    <MenuItem x:Name="CtxRemove" Header="Remove"/>
+                  </ContextMenu>
+                </ListView.ContextMenu>
+                <ListView.View>
+                  <GridView>
+                    <GridViewColumn Header="Username" Width="240">
+                      <GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Username}" FontWeight="SemiBold" Opacity="{Binding RowOpacity}"/></DataTemplate></GridViewColumn.CellTemplate>
+                    </GridViewColumn>
+                    <GridViewColumn Header="Used by" Width="330">
+                      <GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding UsedBy}" TextTrimming="CharacterEllipsis" Opacity="{Binding RowOpacity}" ToolTip="{Binding UsedBy}"/></DataTemplate></GridViewColumn.CellTemplate>
+                    </GridViewColumn>
+                    <GridViewColumn Header="Encryption" Width="110">
+                      <GridViewColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Encryption}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/></DataTemplate></GridViewColumn.CellTemplate>
+                    </GridViewColumn>
+                  </GridView>
+                </ListView.View>
+              </ListView>
+              <TextBlock x:Name="EmptyText" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"
+                         Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+            </Grid>
+          </Border>
+          <TextBlock x:Name="DetailText" Grid.Row="2" Style="{StaticResource Hint}" FontSize="13" Margin="2,8,0,0"/>
+        </Grid>
+      </TabItem>
+      <TabItem x:Name="BackupTab" Header="Backup">
+        <StackPanel Margin="0,12,0,0">
+          <TextBlock Text="Credential backups stay encrypted and can only be restored by this Windows account on this PC."
+                     Style="{StaticResource Hint}" FontSize="14" Margin="0,0,0,12"/>
+          <Button x:Name="ExportButton" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,12" Margin="0,0,0,8">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Style="{StaticResource Icon}" Text="&#xEDE1;" FontSize="20" Margin="0,0,16,0"/>
+              <StackPanel Grid.Column="1"><TextBlock Text="Export credentials" FontWeight="SemiBold"/><TextBlock Text="Save a copy of the encrypted credential store." Style="{StaticResource Hint}"/></StackPanel>
+            </Grid>
+          </Button>
+          <Button x:Name="MergeButton" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,12" Margin="0,0,0,8">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Style="{StaticResource Icon}" Text="&#xE8B5;" FontSize="20" Margin="0,0,16,0"/>
+              <StackPanel Grid.Column="1"><TextBlock Text="Import and merge" FontWeight="SemiBold"/><TextBlock Text="Add usernames from a backup and keep the ones you have." Style="{StaticResource Hint}"/></StackPanel>
+            </Grid>
+          </Button>
+          <Button x:Name="ReplaceButton" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,12" Margin="0,0,0,8">
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock Style="{StaticResource Icon}" Text="&#xE895;" FontSize="20" Margin="0,0,16,0"/>
+              <StackPanel Grid.Column="1"><TextBlock Text="Import and replace" FontWeight="SemiBold"/><TextBlock Text="Replace every saved credential with the ones in a backup." Style="{StaticResource Hint}"/></StackPanel>
+            </Grid>
+          </Button>
+          <Button x:Name="FolderButton" HorizontalAlignment="Left" Margin="0,8,0,0">
+            <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE838;" Margin="0,0,8,0"/><TextBlock Text="Open data folder"/></StackPanel>
+          </Button>
+        </StackPanel>
+      </TabItem>
+    </TabControl>
+    <Grid Grid.Row="2" Margin="0,16,0,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <TextBlock x:Name="SummaryText" Style="{StaticResource Hint}" VerticalAlignment="Center"/>
+      <Button x:Name="CloseButton" Grid.Column="1" Content="Close" IsCancel="True" MinWidth="96"/>
+    </Grid>
+  </Grid>
+</Window>
+'@
+    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $c = @{}
+    foreach ($name in 'Tabs', 'BackupTab', 'SearchHint', 'AddButton', 'UpdateButton', 'RemoveButton', 'UnusedButton', 'SearchBox', 'CredentialList', 'CtxUpdate', 'CtxRemove',
+            'EmptyText', 'DetailText', 'ExportButton', 'MergeButton', 'ReplaceButton', 'FolderButton', 'SummaryText', 'CloseButton') {
+        $c[$name] = $window.FindName($name)
+    }
+
+    function Get-FluentCredentialRows {
+        $usage = @{}
+        foreach ($share in @(Get-ShareConfiguration)) {
+            if (-not $share -or [string]::IsNullOrWhiteSpace([string]$share.Username)) { continue }
+            $key = ([string]$share.Username).ToLowerInvariant()
+            if (-not $usage.ContainsKey($key)) { $usage[$key] = New-Object System.Collections.Generic.List[string] }
+            $usage[$key].Add("$($share.Name) ($($share.DriveLetter):)")
+        }
+        $store = Import-CredentialStore
+        $rows = foreach ($entry in @($store.Entries | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Username) })) {
+            $username = [string]$entry.Username
+            $users = $usage[$username.ToLowerInvariant()]
+            [PSCustomObject]@{
+                Username = $username
+                Encryption = if ($entry.PSObject.Properties['EncryptionType'] -and $entry.EncryptionType) { [string]$entry.EncryptionType } else { 'DPAPI' }
+                ShareCount = if ($users) { $users.Count } else { 0 }
+                UsedBy = if ($users) { ($users | Sort-Object) -join ', ' } else { 'Not used by any share' }
+                RowOpacity = if ($users) { 1.0 } else { 0.6 }
+            }
+        }
+        return @($rows | Sort-Object Username)
+    }
+
+    function Update-FluentCredentialList {
+        param([string]$Select)
+        $all = @(Get-FluentCredentialRows)
+        $needle = $c.SearchBox.Text.Trim()
+        $visible = @(if ($needle) { $all | Where-Object { $_.Username.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 } } else { $all })
+        $previous = if ($Select) { $Select } elseif ($c.CredentialList.SelectedItem) { $c.CredentialList.SelectedItem.Username } else { $null }
+        $c.CredentialList.ItemsSource = $visible
+        if ($previous) { $c.CredentialList.SelectedItem = @($visible | Where-Object { $_.Username -eq $previous })[0] }
+        $c.EmptyText.Text = if ($all.Count -eq 0) { 'No saved credentials yet.' } else { 'No usernames match the search.' }
+        $c.EmptyText.Visibility = if ($visible.Count -eq 0) { 'Visible' } else { 'Collapsed' }
+        $unused = @($all | Where-Object { $_.ShareCount -eq 0 }).Count
+        $c.SummaryText.Text = "$($all.Count) saved credential(s)" + $(if ($unused) { ", $unused unused" } else { '' })
+        $c.UnusedButton.IsEnabled = ($unused -gt 0)
+        Update-FluentCredentialSelection
+    }
+
+    function Update-FluentCredentialSelection {
+        $row = $c.CredentialList.SelectedItem
+        foreach ($control in @($c.UpdateButton, $c.RemoveButton, $c.CtxUpdate, $c.CtxRemove)) { $control.IsEnabled = [bool]$row }
+        $c.DetailText.Text = if (-not $row) { 'Select a credential to see which shares use it.' }
+            elseif ($row.ShareCount -eq 0) { "$($row.Username) is not used by any share." }
+            else { "$($row.Username) is used by $($row.ShareCount) share(s): $($row.UsedBy)" }
+    }
+
+    function Invoke-FluentCredentialCapture {
+        param([string]$Username)
+        $editing = [bool]$Username
+        $message = if ($editing) { "Change password for $Username" } else { 'Add a credential' }
+        $cred = Show-FluentCredentialPrompt -Username $Username -Message $message -ShowUsernameDropdown:(-not $editing) -LockUsername:$editing
+        if (-not $cred) { return }
+        if (Save-Credential -Credential $cred -PassThru) {
+            Update-FluentCredentialList -Select $cred.UserName
+            $c.SummaryText.Text = "Saved the password for $($cred.UserName)."
+        }
+    }
+
+    function Invoke-FluentCredentialRemove {
+        $row = $c.CredentialList.SelectedItem
+        if (-not $row) { return }
+        $note = if ($row.ShareCount -gt 0) { "`n`nStill used by: $($row.UsedBy). Those shares will ask for a password next time." } else { '' }
+        $answer = Show-GuiMessage -Message "Remove the saved password for $($row.Username)?$note" -Title 'Remove credential' -Buttons YesNo -Icon Warning -YesText 'Remove' -NoText 'Cancel' -DefaultButton Second
+        if ($answer -ne 'Yes') { return }
+        [void](Remove-Credential -Username $row.Username)
+        Update-FluentCredentialList
+        $c.SummaryText.Text = "Removed the credential for $($row.Username)."
+    }
+
+    function Invoke-FluentCredentialImport {
+        param([bool]$Merge)
+        $dialog = New-Object Microsoft.Win32.OpenFileDialog
+        $dialog.Title = 'Select a credentials backup'
+        $dialog.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'
+        $dialog.InitialDirectory = $baseFolder
+        if (-not $dialog.ShowDialog($window)) { return }
+        if (-not $Merge) {
+            $answer = Show-GuiMessage -Message 'Every saved credential will be replaced with the ones in this backup. This cannot be undone.' -Title 'Replace all credentials?' `
+                -Buttons YesNo -Icon Warning -YesText 'Replace' -NoText 'Cancel' -DefaultButton Second
+            if ($answer -ne 'Yes') { return }
+        }
+        Import-Credentials -ImportPath $dialog.FileName -Merge:$Merge
+        Update-FluentCredentialList
+    }
+
+    $c.AddButton.Add_Click({ Invoke-FluentCredentialCapture })
+    $c.UpdateButton.Add_Click({ if ($c.CredentialList.SelectedItem) { Invoke-FluentCredentialCapture -Username $c.CredentialList.SelectedItem.Username } })
+    $c.CtxUpdate.Add_Click({ if ($c.CredentialList.SelectedItem) { Invoke-FluentCredentialCapture -Username $c.CredentialList.SelectedItem.Username } })
+    $c.RemoveButton.Add_Click({ Invoke-FluentCredentialRemove })
+    $c.CtxRemove.Add_Click({ Invoke-FluentCredentialRemove })
+    $c.CredentialList.Add_MouseDoubleClick({ if ($c.CredentialList.SelectedItem) { Invoke-FluentCredentialCapture -Username $c.CredentialList.SelectedItem.Username } })
+    $c.CredentialList.Add_SelectionChanged({ Update-FluentCredentialSelection })
+    $c.CredentialList.Add_KeyDown({
+        param($eventSender, $e)
+        $null = $eventSender
+        if ($e.Key -eq [System.Windows.Input.Key]::Delete) { Invoke-FluentCredentialRemove; $e.Handled = $true }
+    })
+    $c.SearchBox.Add_TextChanged({
+        $c.SearchHint.Visibility = if ($c.SearchBox.Text.Length -gt 0) { 'Collapsed' } else { 'Visible' }
+        Update-FluentCredentialList
+    })
+    $c.UnusedButton.Add_Click({
+        $unused = @(Get-FluentCredentialRows | Where-Object { $_.ShareCount -eq 0 } | ForEach-Object { $_.Username })
+        if ($unused.Count -eq 0) { return }
+        $answer = Show-GuiMessage -Message ("Remove $($unused.Count) credential(s) that no share uses?`n`n" + ($unused -join ', ')) -Title 'Remove unused credentials' `
+            -Buttons YesNo -Icon Question -YesText 'Remove' -NoText 'Cancel'
+        if ($answer -ne 'Yes') { return }
+        foreach ($username in $unused) { [void](Remove-Credential -Username $username) }
+        Update-FluentCredentialList
+        $c.SummaryText.Text = "Removed $($unused.Count) unused credential(s)."
+    })
+    $c.ExportButton.Add_Click({
+        $dialog = New-Object Microsoft.Win32.SaveFileDialog
+        $dialog.Filter = 'JSON files (*.json)|*.json'
+        $dialog.DefaultExt = 'json'
+        $dialog.InitialDirectory = $baseFolder
+        $dialog.FileName = "creds_backup_$((Get-Date).ToString('yyyy-MM-dd_HHmmss')).json"
+        if ($dialog.ShowDialog($window)) { Export-Credentials -ExportPath $dialog.FileName }
+    })
+    $c.MergeButton.Add_Click({ Invoke-FluentCredentialImport -Merge $true })
+    $c.ReplaceButton.Add_Click({ Invoke-FluentCredentialImport -Merge $false })
+    $c.FolderButton.Add_Click({ Invoke-LogFileOpen -Target folder })
+    $c.CloseButton.Add_Click({ $window.Close() })
+    if ($StartPage -eq 'Backup') { $c.Tabs.SelectedItem = $c.BackupTab }
+    Update-FluentCredentialList
+    [void](Show-FluentWindowDialog -Window $window)
+}
+
+function Show-FluentProgress {
+    <# .SYNOPSIS
+        Shows a small progress window until the async result completes.
+    #>
+    param([string]$Title, [string]$Message, [Parameter(Mandatory = $true)][System.IAsyncResult]$AsyncResult)
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        Width="420" SizeToContent="Height" ResizeMode="NoResize"
+        ShowInTaskbar="False" ThemeMode="System" FontSize="14">
+  <StackPanel Margin="24,20,24,24">
+    <TextBlock Name="MessageText" TextWrapping="Wrap" Margin="0,0,0,16"/>
+    <ProgressBar IsIndeterminate="True"/>
+  </StackPanel>
+</Window>
+'@
+    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $window.Title = $Title
+    $window.FindName('MessageText').Text = $Message
+    $poll = New-Object System.Windows.Threading.DispatcherTimer
+    $poll.Interval = [TimeSpan]::FromMilliseconds(100)
+    $poll.Add_Tick({ if ($AsyncResult.IsCompleted) { $poll.Stop(); $window.Close() } })
+    $window.Add_ContentRendered({ $poll.Start() })
+    $window.Add_Closing({ param($eventSender, $e) $null = $eventSender; if (-not $AsyncResult.IsCompleted) { $e.Cancel = $true } })
+    [void](Show-FluentWindowDialog -Window $window)
+    $poll.Stop()
+}
+
+#endregion
+
+#region WinForms Interface
 
 function Show-GUI {
     Write-ActionLog -Message "Entering GUI mode" -Level INFO -Category 'Startup'
@@ -9509,11 +12507,14 @@ public class ListViewItemComparer : IComparer {
     $listView.View = 'Details'
     $listView.FullRowSelect = $true
     $listView.MultiSelect = $true
-    $listView.GridLines = $true
+    # Modern: Explorer list styling (hover, selection, flat header) without grid lines. Classic keeps grid lines.
+    $listView.GridLines = ($cfgTheme -ne 'Modern')
     $listView.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Clickable
     $listView.AllowColumnReorder = ($cfgTheme -eq 'Modern')
-    # Owner-draw header for Modern theme (items remain default for gridlines)
-    if ($cfgTheme -eq 'Modern') { $listView.OwnerDraw = $true } else { $listView.OwnerDraw = $false }
+    $listView.OwnerDraw = $false
+    if ($cfgTheme -eq 'Modern') {
+        $listView.Add_HandleCreated({ Set-ExplorerControlTheme -Control $listView })
+    }
     $listView.Top = $listTop
     $listView.Left = 15
     $listView.Width = 660
@@ -9608,40 +12609,6 @@ public class ListViewItemComparer : IComparer {
         $listView.Sort()
     })
 
-    # Owner-draw header rendering for Modern theme
-    if ($cfgTheme -eq 'Modern') {
-        $listView.Add_DrawColumnHeader({
-            $e = $args[1]
-            $g = $e.Graphics
-            $rect = $e.Bounds
-            # Background with subtle gradient
-            $light = [System.Drawing.SystemColors]::ControlLightLight
-            $mid   = [System.Drawing.SystemColors]::Control
-            $border= [System.Drawing.SystemColors]::ControlDark
-            $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, $light, $mid, 90)
-            $g.FillRectangle($brush, $rect)
-            $brush.Dispose()
-            $pen = New-Object System.Drawing.Pen($border)
-            $g.DrawRectangle($pen, ($rect.X), ($rect.Y), ($rect.Width-1), ($rect.Height-1))
-            $pen.Dispose()
-
-            # Text rendering via TextRenderer for better contrast/state handling
-            $flags = [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis
-            switch ($e.Header.TextAlign) {
-                ([System.Windows.Forms.HorizontalAlignment]::Center) { $flags = $flags -bor [System.Windows.Forms.TextFormatFlags]::HorizontalCenter }
-                ([System.Windows.Forms.HorizontalAlignment]::Right)  { $flags = $flags -bor [System.Windows.Forms.TextFormatFlags]::Right }
-                default { $flags = $flags -bor [System.Windows.Forms.TextFormatFlags]::Left }
-            }
-            # No sort arrows to avoid space issues on short columns
-            $textRect = [System.Drawing.Rectangle]::new($rect.X+6, $rect.Y, [Math]::Max(0, $rect.Width-12), $rect.Height)
-            [System.Windows.Forms.TextRenderer]::DrawText($g, $e.Header.Text, $e.Font, $textRect, [System.Drawing.SystemColors]::ControlText, $flags)
-            $e.DrawDefault = $false
-        })
-        # Items/subitems: use default to keep gridlines and selection
-        $listView.Add_DrawItem({ $args[1].DrawDefault = $true })
-        $listView.Add_DrawSubItem({ $args[1].DrawDefault = $true })
-    }
-    
     # Context menu for right-click on shares
     $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
     
@@ -9649,74 +12616,7 @@ public class ListViewItemComparer : IComparer {
     $menuConnect.Text = "Connect"
     $menuConnect.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) { return }
-        $shareId = $listView.SelectedItems[0].Tag
-        $share = Get-ShareConfiguration -ShareId $shareId
-        if (-not $share) {
-            Show-GuiStatusMessage -Message "Unable to resolve selected share." -DurationMs 3000
-            return
-        }
-
-        $shareName = if ($share.Name) { $share.Name } else { "(unnamed share)" }
-        $isShareEnabled = if ($share.PSObject.Properties['Enabled']) { [bool]$share.Enabled } else { $true }
-
-        if (-not $isShareEnabled) {
-            Show-GuiStatusMessage -Message "Share is disabled: $shareName" -DurationMs 3200
-            return
-        }
-
-        Show-GuiStatusMessage -Message "Checking connection state for: $shareName" -DurationMs 0
-        [System.Windows.Forms.Application]::DoEvents()
-
-        if (Test-ShareConnection -DriveLetter $share.DriveLetter) {
-            Show-GuiStatusMessage -Message "Already connected: $shareName" -DurationMs 2600
-            return
-        }
-        
-        Show-GuiStatusMessage -Message "Looking up credentials for: $shareName" -DurationMs 0
-        [System.Windows.Forms.Application]::DoEvents()
-        $cred = Get-CredentialForShare -Username $share.Username
-        if (-not $cred) {
-            Show-GuiStatusMessage -Message "Credentials needed for: $shareName" -DurationMs 0
-            [System.Windows.Forms.Application]::DoEvents()
-            # Prompt for credentials
-            $result = [System.Windows.Forms.MessageBox]::Show(
-                "No saved credentials found for $($share.Username).`n`nWould you like to enter credentials now?",
-                "Share Manager v$version",
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Question
-            )
-            if ($result -eq [System.Windows.Forms.DialogResult]::No) {
-                Show-GuiStatusMessage -Message "Connect cancelled for: $shareName" -DurationMs 2600
-                return
-            }
-            
-            # Show credential form
-            $newCred = Show-CredentialForm -Username $share.Username
-            if (-not $newCred) {
-                Show-GuiStatusMessage -Message "No credentials entered for: $shareName" -DurationMs 3000
-                return
-            }
-            $cred = $newCred
-        }
-        
-        $netUseTimeout = Get-PreferenceValue -Name "NetUseTimeoutSeconds" -Default 15 -AsInteger
-        if ($netUseTimeout -lt 5) { $netUseTimeout = 5 }
-        if ($netUseTimeout -gt 120) { $netUseTimeout = 120 }
-        Show-GuiStatusMessage -Message "Mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." -DurationMs 0
-        [System.Windows.Forms.Application]::DoEvents()
-        $result = Connect-NetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred -ReturnStatus -Silent
-        if (-not $result.Success) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Connection failed: $($result.ErrorMessage)",
-                "Connection Error",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
-            Show-GuiStatusMessage -Message "Connection failed: $shareName" -DurationMs 4200
-        } else {
-            Show-GuiStatusMessage -Message "Connected: $shareName" -DurationMs 3000
-        }
-        Update-ShareList
+        Invoke-WinFormsCommand { Invoke-GuiConnectShare -ShareId $listView.SelectedItems[0].Tag -OnStatus $guiStatus; Update-ShareList }
     })
     [void]$contextMenu.Items.Add($menuConnect)
     
@@ -9724,39 +12624,7 @@ public class ListViewItemComparer : IComparer {
     $menuDisconnect.Text = "Disconnect"
     $menuDisconnect.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) { return }
-        $shareId = $listView.SelectedItems[0].Tag
-        $share = Get-ShareConfiguration -ShareId $shareId
-        if (-not $share) {
-            Show-GuiStatusMessage -Message "Unable to resolve selected share." -DurationMs 3000
-            return
-        }
-
-        $shareName = if ($share.Name) { $share.Name } else { "(unnamed share)" }
-        $isShareEnabled = if ($share.PSObject.Properties['Enabled']) { [bool]$share.Enabled } else { $true }
-
-        if (-not $isShareEnabled) {
-            Show-GuiStatusMessage -Message "Share is disabled: $shareName" -DurationMs 3200
-            return
-        }
-        
-        Show-GuiStatusMessage -Message "Disconnecting $shareName from $($share.DriveLetter):..." -DurationMs 0
-        [System.Windows.Forms.Application]::DoEvents()
-        $disconnectResult = Disconnect-NetworkShare -DriveLetter $share.DriveLetter -Silent -ReturnStatus
-        if ($disconnectResult.Success) {
-            Show-GuiStatusMessage -Message "Disconnected: $shareName" -DurationMs 2800
-        } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
-            Show-GuiStatusMessage -Message "Not connected: $shareName" -DurationMs 2600
-        } else {
-            $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
-            Show-GuiStatusMessage -Message "Disconnect failed: $shareName" -DurationMs 4200
-            [System.Windows.Forms.MessageBox]::Show(
-                "Disconnect failed: $errorText",
-                "Disconnect Error",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Error
-            )
-        }
-        Update-ShareList
+        Invoke-WinFormsCommand { Invoke-GuiDisconnectShare -ShareId $listView.SelectedItems[0].Tag -OnStatus $guiStatus; Update-ShareList }
     })
     [void]$contextMenu.Items.Add($menuDisconnect)
     
@@ -9767,8 +12635,7 @@ public class ListViewItemComparer : IComparer {
     $menuEdit.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) { return }
         $shareId = $listView.SelectedItems[0].Tag
-        Show-ManageShareDialog -ShareId $shareId
-        Update-ShareList
+        Invoke-WinFormsCommand { Show-ManageShareDialog -ShareId $shareId; Update-ShareList }
     })
     [void]$contextMenu.Items.Add($menuEdit)
     
@@ -9776,15 +12643,7 @@ public class ListViewItemComparer : IComparer {
     $menuToggle.Text = "Toggle Enabled/Disabled"
     $menuToggle.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) { return }
-        $shareId = $listView.SelectedItems[0].Tag
-        
-        $config = Get-CachedConfig
-        $shareObj = $config.Shares | Where-Object { $_.Id -eq $shareId }
-        if ($shareObj) {
-            $shareObj.Enabled = -not $shareObj.Enabled
-            Save-AllShares -Config $config | Out-Null
-            Update-ShareList
-        }
+        Invoke-WinFormsCommand { Invoke-GuiToggleShareEnabled -ShareId $listView.SelectedItems[0].Tag; Update-ShareList -Cached }
     })
     [void]$contextMenu.Items.Add($menuToggle)
     
@@ -9792,15 +12651,7 @@ public class ListViewItemComparer : IComparer {
     $menuFavorite.Text = "* Toggle Favorite"
     $menuFavorite.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) { return }
-        $shareId = $listView.SelectedItems[0].Tag
-        
-        $config = Get-CachedConfig -Force
-        $shareObj = $config.Shares | Where-Object { $_.Id -eq $shareId }
-        if ($shareObj) {
-            $currentFav = if ($shareObj.PSObject.Properties['IsFavorite']) { $shareObj.IsFavorite } else { $false }
-            Set-ShareFavorite -ShareId $shareId -IsFavorite (-not $currentFav)
-            Update-ShareList
-        }
+        Invoke-WinFormsCommand { Invoke-GuiToggleShareFavorite -ShareId $listView.SelectedItems[0].Tag; Update-ShareList -Cached }
     })
     [void]$contextMenu.Items.Add($menuFavorite)
     
@@ -9811,30 +12662,7 @@ public class ListViewItemComparer : IComparer {
     $menuDelete.ForeColor = [System.Drawing.Color]::Red
     $menuDelete.Add_Click({
         if ($listView.SelectedItems.Count -eq 0) { return }
-        
-        $selectedCount = $listView.SelectedItems.Count
-        $shareIds = @($listView.SelectedItems | ForEach-Object { $_.Tag })
-        
-        $confirmMsg = if ($selectedCount -eq 1) {
-            $share = Get-ShareConfiguration -ShareId $shareIds[0]
-            "Delete share '$($share.Name)'?"
-        } else {
-            "Delete $selectedCount selected shares?"
-        }
-        
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            $confirmMsg,
-            "Confirm Delete",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Warning
-        )
-        
-        if ($result -eq 'Yes') {
-            foreach ($shareId in $shareIds) {
-                Remove-ShareConfiguration -ShareId $shareId
-            }
-            Update-ShareList
-        }
+        Invoke-WinFormsCommand { if (Invoke-GuiRemoveShares -ShareIds @($listView.SelectedItems | ForEach-Object { $_.Tag })) { Update-ShareList -Cached } }
     })
     [void]$contextMenu.Items.Add($menuDelete)
     
@@ -9843,27 +12671,7 @@ public class ListViewItemComparer : IComparer {
     # Double-click to toggle connection
     $listView.Add_DoubleClick({
         if ($listView.SelectedItems.Count -eq 0) { return }
-        $shareId = $listView.SelectedItems[0].Tag
-        $share = Get-ShareConfiguration -ShareId $shareId
-
-        if (-not $share) {
-            Show-GuiStatusMessage -Message "Unable to resolve selected share." -DurationMs 3000
-            return
-        }
-
-        $shareName = if ($share.Name) { $share.Name } else { "(unnamed share)" }
-        $isShareEnabled = if ($share.PSObject.Properties['Enabled']) { [bool]$share.Enabled } else { $true }
-        if (-not $isShareEnabled) {
-            Show-GuiStatusMessage -Message "Share is disabled: $shareName" -DurationMs 3200
-            return
-        }
-
-        # Route through existing handlers so double-click behavior stays in sync.
-        if (Test-ShareConnection -DriveLetter $share.DriveLetter) {
-            $menuDisconnect.PerformClick()
-        } else {
-            $menuConnect.PerformClick()
-        }
+        Invoke-WinFormsCommand { Invoke-GuiToggleShareConnection -ShareId $listView.SelectedItems[0].Tag -OnStatus $guiStatus; Update-ShareList }
     })
 
     # Toolbar panel (below ListView)
@@ -9888,8 +12696,7 @@ public class ListViewItemComparer : IComparer {
     $btnAdd.Top = 25
     $btnAdd.Left = 10
     $btnAdd.Add_Click({
-        Show-AddShareDialog
-        Update-ShareList
+        Invoke-WinFormsCommand { Show-AddShareDialog; Update-ShareList }
     })
     $grpShares.Controls.Add($btnAdd)
 
@@ -9900,133 +12707,7 @@ public class ListViewItemComparer : IComparer {
     $btnConnectAll.Top = 25
     $btnConnectAll.Left = 115
     $btnConnectAll.Add_Click({
-        $shares = @(Get-ShareConfiguration | Where-Object { $_.Enabled })
-        $success = 0
-        $failed = 0
-        $skipped = 0
-        $connectedShares = @()
-        $failedShares = @()
-        $skippedShares = @()
-        
-        $shareCount = if ($shares) { $shares.Count } else { 0 }
-        Write-ActionLog -Message "Connect All: Starting bulk connection ($shareCount enabled shares)" -Category 'Connection'
-
-        $netUseTimeout = Get-PreferenceValue -Name "NetUseTimeoutSeconds" -Default 15 -AsInteger
-        if ($netUseTimeout -lt 5) { $netUseTimeout = 5 }
-        if ($netUseTimeout -gt 120) { $netUseTimeout = 120 }
-
-        Set-GuiBulkOperationState -InProgress $true -Message "Connect All: preparing $shareCount share(s)..."
-        try {
-            $index = 0
-            foreach ($share in $shares) {
-                $index++
-                $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
-                
-                Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): checking $shareName..." -DurationMs 0
-                [System.Windows.Forms.Application]::DoEvents()
-                
-                if (Test-ShareConnection -DriveLetter $share.DriveLetter) { 
-                    Write-ActionLog -Message "Connect All: Skipping $shareName (already connected)" -Level DEBUG -Category 'Connection'
-                    $skipped++
-                    $skippedShares += $shareName
-                    Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): already connected: $shareName" -DurationMs 0
-                    [System.Windows.Forms.Application]::DoEvents()
-                    continue 
-                }
-                $cred = Get-CredentialForShare -Username $share.Username
-                if (-not $cred) {
-                    Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): credentials needed for $shareName" -DurationMs 0
-                    [System.Windows.Forms.Application]::DoEvents()
-                    # Prompt for credentials
-                    $result = [System.Windows.Forms.MessageBox]::Show(
-                        "No saved credentials found for $($share.Username) (Share: $shareName).`n`nWould you like to enter credentials now?",
-                        "Share Manager v$version",
-                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                        [System.Windows.Forms.MessageBoxIcon]::Question
-                    )
-                    if ($result -eq [System.Windows.Forms.DialogResult]::Yes) {
-                        $newCred = Show-CredentialForm -Username $share.Username
-                        if ($newCred) {
-                            $cred = $newCred
-                        } else {
-                            Write-ActionLog -Message "Connect All: User cancelled credential entry for $shareName" -Level WARN -Category 'Connection'
-                            $failed++
-                            $failedShares += $shareName
-                            continue
-                        }
-                    } else {
-                        Write-ActionLog -Message "Connect All: No credentials for $shareName" -Level WARN -Category 'Connection'
-                        Write-ActionLog -Message "Connect All: No credentials for $shareName (Username: $($share.Username))" -Level DEBUG -Category 'Connection'
-                        $failed++
-                        $failedShares += $shareName
-                        continue
-                    }
-                }
-                try {
-                    Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." -DurationMs 0
-                    [System.Windows.Forms.Application]::DoEvents()
-                    $connectResult = Connect-NetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred -ReturnStatus -Silent
-                    if ($connectResult.Success -or (Test-ShareConnection -DriveLetter $share.DriveLetter)) {
-                        $success++
-                        $connectedShares += $shareName
-                        $config = Get-CachedConfig -Force
-                        $shareObj = $config.Shares | Where-Object { $_.Id -eq $share.Id }
-                        if ($shareObj) {
-                            $shareObj.LastConnected = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-                            Save-AllShares -Config $config | Out-Null
-                        }
-                        Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): connected $shareName" -DurationMs 0
-                        [System.Windows.Forms.Application]::DoEvents()
-                        Write-ActionLog -Message "Connect All: Connected $shareName" -Category 'Connection'
-                    } else {
-                        $failed++
-                        $failedShares += $shareName
-                        $errorText = if ($connectResult.ErrorMessage) { $connectResult.ErrorMessage } else { "connection did not verify" }
-                        Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): failed $shareName - $errorText" -DurationMs 0
-                        [System.Windows.Forms.Application]::DoEvents()
-                        Write-ActionLog -Message "Connect All: Connection failed for $shareName - $errorText" -Level WARN -Category 'Connection'
-                    }
-                } catch {
-                    $failed++
-                    $failedShares += $shareName
-                    Show-GuiStatusMessage -Message "Connect All ($index/$shareCount): error on $shareName" -DurationMs 0
-                    [System.Windows.Forms.Application]::DoEvents()
-                    Write-ActionLog -Message "Connect All: Exception for $shareName - $_" -Level ERROR -Category 'Connection'
-                }
-            }
-        }
-        finally {
-            Set-GuiBulkOperationState -InProgress $false
-        }
-        
-        Write-ActionLog -Message "Connect All: Complete (success: $success, failed: $failed, skipped: $skipped)" -Category 'Connection'
-        Update-ShareList
-        Show-GuiStatusMessage -Message "Connect All: $success connected, $failed failed, $skipped skipped" -DurationMs 5000
-        
-        if ($success -gt 0 -or $failed -gt 0 -or $skipped -gt 0) {
-            $summary = "Connected: $success"
-            if ($connectedShares.Count -gt 0) {
-                $summary += "`n  " + ($connectedShares -join ', ')
-            }
-            if ($skipped -gt 0) {
-                $summary += "`n`nSkipped: $skipped (already connected)"
-                if ($skippedShares.Count -gt 0) {
-                    $summary += "`n  " + ($skippedShares -join ', ')
-                }
-            }
-            if ($failed -gt 0) {
-                $summary += "`n`nFailed: $failed"
-                if ($failedShares.Count -gt 0) {
-                    $summary += "`n  " + ($failedShares -join ', ')
-                }
-            }
-            [System.Windows.Forms.MessageBox]::Show(
-                $summary,
-                "Connect All",
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Information
-            )
-        }
+        Invoke-WinFormsCommand { Invoke-GuiConnectAllShares -OnStatus $guiStatus -OnBusy $guiBusy; Update-ShareList }
     })
     $grpShares.Controls.Add($btnConnectAll)
 
@@ -10037,89 +12718,7 @@ public class ListViewItemComparer : IComparer {
     $btnDisconnectAll.Top = 25
     $btnDisconnectAll.Left = 220
     $btnDisconnectAll.Add_Click({
-        $result = [System.Windows.Forms.MessageBox]::Show(
-            "Disconnect all connected shares?",
-            "Confirm",
-            [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Question
-        )
-        if ($result -eq 'Yes') {
-            $shares = @(Get-ShareConfiguration)
-            $disconnected = 0
-            $skipped = 0
-            $failed = 0
-            $disconnectedShares = @()
-            $skippedShares = @()
-            $failedShares = @()
-            
-            $shareCount = if ($shares) { $shares.Count } else { 0 }
-            Write-ActionLog -Message "Disconnect All: Starting bulk disconnection ($shareCount total shares)" -Category 'Connection'
-            
-            Set-GuiBulkOperationState -InProgress $true -Message "Disconnect All: preparing $shareCount share(s)..."
-            try {
-                $index = 0
-                foreach ($share in $shares) {
-                    $index++
-                    $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
-                    
-                    Show-GuiStatusMessage -Message "Disconnect All ($index/$shareCount): disconnecting $shareName..." -DurationMs 0
-                    [System.Windows.Forms.Application]::DoEvents()
-                    
-                    $disconnectResult = Disconnect-NetworkShare -DriveLetter $share.DriveLetter -Silent -ReturnStatus
-                    if ($disconnectResult.Success) {
-                        $disconnected++
-                        $disconnectedShares += $shareName
-                        Show-GuiStatusMessage -Message "Disconnect All ($index/$shareCount): disconnected $shareName" -DurationMs 0
-                        [System.Windows.Forms.Application]::DoEvents()
-                        Write-ActionLog -Message "Disconnect All: Disconnected $shareName" -Category 'Connection'
-                    } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
-                        $skipped++
-                        $skippedShares += $shareName
-                        Show-GuiStatusMessage -Message "Disconnect All ($index/$shareCount): not mapped: $shareName" -DurationMs 0
-                        [System.Windows.Forms.Application]::DoEvents()
-                    } else {
-                        $failed++
-                        $failedShares += $shareName
-                        $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
-                        Show-GuiStatusMessage -Message "Disconnect All ($index/$shareCount): failed $shareName - $errorText" -DurationMs 0
-                        [System.Windows.Forms.Application]::DoEvents()
-                        Write-ActionLog -Message "Disconnect All: Failed $shareName - $errorText" -Level WARN -Category 'Connection'
-                    }
-                }
-            }
-            finally {
-                Set-GuiBulkOperationState -InProgress $false
-            }
-            
-            Write-ActionLog -Message "Disconnect All: Complete (disconnected: $disconnected, skipped: $skipped, failed: $failed)" -Category 'Connection'
-            Update-ShareList
-            Show-GuiStatusMessage -Message "Disconnect All: $disconnected disconnected, $skipped not mapped, $failed failed" -DurationMs 5000
-            
-            if ($disconnected -gt 0 -or $skipped -gt 0 -or $failed -gt 0) {
-                $summary = "Disconnected: $disconnected"
-                if ($disconnectedShares.Count -gt 0) {
-                    $summary += "`n  " + ($disconnectedShares -join ', ')
-                }
-                if ($skipped -gt 0) {
-                    $summary += "`n`nSkipped: $skipped (not connected)"
-                    if ($skippedShares.Count -gt 0) {
-                        $summary += "`n  " + ($skippedShares -join ', ')
-                    }
-                }
-                if ($failed -gt 0) {
-                    $summary += "`n`nFailed: $failed"
-                    if ($failedShares.Count -gt 0) {
-                        $summary += "`n  " + ($failedShares -join ', ')
-                    }
-                }
-                [System.Windows.Forms.MessageBox]::Show(
-                    $summary,
-                    "Disconnect All",
-                    [System.Windows.Forms.MessageBoxButtons]::OK,
-                    [System.Windows.Forms.MessageBoxIcon]::Information
-                )
-            }
-        }
+        Invoke-WinFormsCommand { Invoke-GuiDisconnectAllShares -OnStatus $guiStatus -OnBusy $guiBusy; Update-ShareList }
     })
     $grpShares.Controls.Add($btnDisconnectAll)
 
@@ -10131,9 +12730,12 @@ public class ListViewItemComparer : IComparer {
     $btnRefresh.Left = 325
     $btnRefresh.Add_Click({
         Write-ActionLog -Message "Manual refresh requested" -Level DEBUG -Category 'GUI'
-        Clear-ConfigCache
-        Update-ShareList
-        Show-GuiStatusMessage -Message "Share list refreshed" -DurationMs 2200
+        Invoke-WinFormsCommand {
+            Clear-ConfigCache
+            Show-GuiStatusMessage -Message 'Checking connections...' -DurationMs 0
+            Update-ShareList
+            Show-GuiStatusMessage -Message "Share list refreshed" -DurationMs 2200
+        }
     })
     $grpShares.Controls.Add($btnRefresh)
     
@@ -10162,24 +12764,7 @@ public class ListViewItemComparer : IComparer {
     # Right-click quick menu for common credential tasks.
     $invokeCredentialImport = {
         param([bool]$MergeMode)
-
-        $ofd = New-Object System.Windows.Forms.OpenFileDialog
-        $ofd.Title = "Select Credentials Backup File"
-        $ofd.Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*"
-        $ofd.InitialDirectory = $baseFolder
-        if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
-
-        if (-not $MergeMode) {
-            $replaceConfirm = [System.Windows.Forms.MessageBox]::Show(
-                "Replace all stored credentials with this file?`n`nThis action cannot be undone.",
-                "Confirm Replace",
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
-            if ($replaceConfirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-        }
-
-        Import-Credentials -ImportPath $ofd.FileName -Merge:$MergeMode
+        Invoke-GuiCredentialImport -MergeMode $MergeMode
     }
 
     $credMenu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -10302,6 +12887,7 @@ public class ListViewItemComparer : IComparer {
         })
         $formSettings.Controls.Add($btnLog)
         
+        Enable-GuiFormScaling -Form $formSettings
         [void]$formSettings.ShowDialog()
     })
     $grpSystem.Controls.Add($btnSettings)
@@ -10313,14 +12899,7 @@ public class ListViewItemComparer : IComparer {
     $btnAbout.Height = 35
     $btnAbout.Top = 70
     $btnAbout.Left = 10
-    $btnAbout.Add_Click({
-        [System.Windows.Forms.MessageBox]::Show(
-            "Share Manager v$version`nAuthor: $author",
-            "About",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        )
-    })
+    $btnAbout.Add_Click({ Show-GuiAbout })
     $grpSystem.Controls.Add($btnAbout)
     
     # Bottom buttons (CLI/Exit) - position below the taller of the two groups
@@ -10334,12 +12913,9 @@ public class ListViewItemComparer : IComparer {
     $btnCLI.Left = 15
     $btnCLI.Anchor = 'Bottom,Left'
     $btnCLI.Add_Click({
-        $scriptPath = $PSCommandPath
-        if ($scriptPath) {
-            # Use cmd /c start for reliable process creation
+        if ($script:ApplicationPath) {
             $form.Close()
-            $cmdArgs = "/c start `"Share Manager CLI`" powershell.exe -ExecutionPolicy Bypass -NoProfile -File `"$scriptPath`" -StartupMode CLI"
-            Start-Process -FilePath "cmd.exe" -ArgumentList $cmdArgs -WindowStyle Hidden
+            Start-ShareManagerProcess -Mode CLI
         }
     })
     $form.Controls.Add($btnCLI)
@@ -10399,22 +12975,35 @@ public class ListViewItemComparer : IComparer {
         )
 
         $script:GuiBulkOperationInProgress = $InProgress
-        foreach ($control in @($btnConnectAll, $btnDisconnectAll, $btnRefresh, $btnAdd)) {
-            if ($control) {
-                $control.Enabled = -not $InProgress
-            }
-        }
-
-        if ($InProgress) {
-            $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-            if ($Message) {
-                Show-GuiStatusMessage -Message $Message -DurationMs 0
-            }
-        } else {
-            $form.Cursor = [System.Windows.Forms.Cursors]::Default
-        }
-        [System.Windows.Forms.Application]::DoEvents()
+        Update-GuiBusyState
+        if ($InProgress -and $Message) { Show-GuiStatusMessage -Message $Message -DurationMs 0 }
     }
+
+    # While network work runs in the background the window stays usable; share commands wait.
+    function Set-WinFormsBusyState {
+        param([bool]$Busy)
+        foreach ($control in @($btnRefresh, $btnAdd)) {
+            if ($control) { $control.Enabled = -not $Busy }
+        }
+        if ($btnConnectAll) { $btnConnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasDisconnected }
+        if ($btnDisconnectAll) { $btnDisconnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasConnected }
+        $form.Cursor = if ($Busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
+    }
+    $script:GuiBusyChanged = { param([bool]$Busy) Set-WinFormsBusyState -Busy $Busy }
+    $script:WinFormsCommandRunning = $false
+    function Invoke-WinFormsCommand {
+        param([Parameter(Mandatory = $true)][scriptblock]$Action)
+        if ((Test-GuiBusy) -or $script:WinFormsCommandRunning) {
+            Show-GuiStatusMessage -Message 'Please wait until the current operation finishes.' -DurationMs 2500
+            return
+        }
+        $script:WinFormsCommandRunning = $true
+        try { & $Action } finally { $script:WinFormsCommandRunning = $false }
+    }
+
+    # Callbacks for the shared GUI actions.
+    $guiStatus = { param([string]$Message, [int]$DurationMs) Show-GuiStatusMessage -Message $Message -DurationMs $DurationMs }
+    $guiBusy = { param([bool]$InProgress, [string]$Message) Set-GuiBulkOperationState -InProgress $InProgress -Message $Message }
 
     $resetFilters = {
         if ($cmbCategory.Items.Count -gt 0) {
@@ -10423,19 +13012,14 @@ public class ListViewItemComparer : IComparer {
         $chkFavoritesOnly.Checked = $false
         $txtSearch.Text = "Search shares..."
         $txtSearch.ForeColor = [System.Drawing.Color]::Gray
-        Update-ShareList
+        Update-ShareList -Cached
         Show-GuiStatusMessage -Message "Filters reset" -DurationMs 2200
     }
 
     $requireShareSelection = {
         if ($listView.SelectedItems.Count -gt 0) { return $true }
 
-        [System.Windows.Forms.MessageBox]::Show(
-            "Select at least one share first.",
-            "No Selection",
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Information
-        ) | Out-Null
+        (Show-GuiMessage -Message ("Select at least one share first.") -Title ("No Selection") -Buttons 'OK' -Icon 'Information') | Out-Null
 
         return $false
     }
@@ -10534,6 +13118,7 @@ public class ListViewItemComparer : IComparer {
         $shortcutForm.AcceptButton = $btnCloseShortcuts
         $shortcutForm.CancelButton = $btnCloseShortcuts
 
+        Enable-GuiFormScaling -Form $shortcutForm
         [void]$shortcutForm.ShowDialog($form)
     }
 
@@ -10729,7 +13314,7 @@ public class ListViewItemComparer : IComparer {
             return
         }
 
-        $isPrimaryConnected = Test-ShareConnection -DriveLetter $primaryShare.DriveLetter
+        $isPrimaryConnected = [bool]($script:WinFormsConnectionStates -and $script:WinFormsConnectionStates[[string]$primaryShare.DriveLetter])
         $menuConnect.Enabled = -not $isPrimaryConnected
         $miShareConnect.Enabled = -not $isPrimaryConnected
         $menuDisconnect.Enabled = $isPrimaryConnected
@@ -10810,6 +13395,16 @@ public class ListViewItemComparer : IComparer {
 
     # Helper function to update the ListView
     function Update-ShareList {
+        <# Reloads shares and checks connections in the background. -Cached only reapplies filters. #>
+        param([switch]$Cached)
+        if (-not $Cached -or $null -eq $script:WinFormsConnectionStates) {
+            $script:WinFormsConnectionStates = Get-GuiConnectionStates -DriveLetters @(Get-ShareConfiguration | ForEach-Object { [string]$_.DriveLetter })
+        }
+        # Redraw once at the end and return to the same rows, instead of flashing an empty list.
+        $keepSelected = @($listView.SelectedItems | ForEach-Object { [string]$_.Tag })
+        $keepFocused = if ($listView.FocusedItem) { [string]$listView.FocusedItem.Tag } else { $null }
+        $keepTop = if ($listView.Items.Count -gt 0 -and $listView.TopItem) { $listView.TopItem.Index } else { 0 }
+        $listView.BeginUpdate()
         $listView.Items.Clear()
         # Force cache refresh to ensure we see latest config state
         $allShares = @(Get-ShareConfiguration)
@@ -10869,11 +13464,15 @@ public class ListViewItemComparer : IComparer {
         $shareCount = if ($shares) { $shares.Count } else { 0 }
         Write-ActionLog -Message "Update-ShareList: Refreshing list with $shareCount shares" -Level DEBUG -Category 'GUI'
         
+        $connectedCount = 0
         foreach ($share in $shares) {
             $item = New-Object System.Windows.Forms.ListViewItem
-            
+            # Modern colors only the status column; Classic colors the whole row.
+            $item.UseItemStyleForSubItems = ($cfgTheme -ne 'Modern')
+
             # Status column with favorite indicator
-            $isConnected = Test-ShareConnection -DriveLetter $share.DriveLetter
+            $isConnected = [bool]$script:WinFormsConnectionStates[[string]$share.DriveLetter]
+            if ($isConnected) { $connectedCount++ }
             $isFavorite = if ($share.PSObject.Properties['IsFavorite']) { $share.IsFavorite } else { $false }
             # Use angle brackets for favorites, square brackets for regular
             if ($isFavorite) {
@@ -10913,17 +13512,19 @@ public class ListViewItemComparer : IComparer {
         
         # Re-apply sorting if a sorter is set
         if ($listView.ListViewItemSorter) { $listView.Sort() }
+        foreach ($listItem in $listView.Items) {
+            if ($keepSelected -contains [string]$listItem.Tag) { $listItem.Selected = $true }
+            if ($keepFocused -and [string]$listItem.Tag -eq $keepFocused) { $listItem.Focused = $true }
+        }
+        $listView.EndUpdate()
+        if ($keepTop -gt 0 -and $listView.Items.Count -gt 0) {
+            try { $listView.TopItem = $listView.Items[[Math]::Min($keepTop, $listView.Items.Count - 1)] } catch { $null = $_ }
+        }
         
         # Update status bar
         $visible = $shares.Count
         $totalAvailable = if ($allShares) { $allShares.Count } else { 0 }
         $total = $shares.Count
-        $connectedCount = 0
-        foreach ($share in $shares) {
-            if (Test-ShareConnection -DriveLetter $share.DriveLetter) {
-                $connectedCount++
-            }
-        }
 
         $activeFilters = @()
         if ($cmbCategory.SelectedItem -and $cmbCategory.SelectedItem -ne "All Categories") {
@@ -10945,9 +13546,11 @@ public class ListViewItemComparer : IComparer {
         # Update button states based on share status
         $hasDisconnected = ($total - $connectedCount) -gt 0
         $hasConnected = $connectedCount -gt 0
+        $script:WinFormsHasDisconnected = $hasDisconnected
+        $script:WinFormsHasConnected = $hasConnected
         
         # Enable Connect All only if there are disconnected shares
-        $btnConnectAll.Enabled = ($hasDisconnected -and -not $script:GuiBulkOperationInProgress)
+        $btnConnectAll.Enabled = ($hasDisconnected -and -not (Test-GuiBusy))
         if (-not $hasDisconnected) {
             $btnConnectAll.ForeColor = [System.Drawing.Color]::Gray
         } else {
@@ -10955,7 +13558,7 @@ public class ListViewItemComparer : IComparer {
         }
         
         # Enable Disconnect All only if there are connected shares
-        $btnDisconnectAll.Enabled = ($hasConnected -and -not $script:GuiBulkOperationInProgress)
+        $btnDisconnectAll.Enabled = ($hasConnected -and -not (Test-GuiBusy))
         if (-not $hasConnected) {
             $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Gray
         } else {
@@ -10983,15 +13586,15 @@ public class ListViewItemComparer : IComparer {
             $txtSearch.ForeColor = [System.Drawing.Color]::Gray
         }
     })
-    $txtSearch.Add_TextChanged({ Update-ShareList })
+    $txtSearch.Add_TextChanged({ Update-ShareList -Cached })
     
     # Category filter event
     # Event handlers
-    $script:categoryChangedHandler = { Update-ShareList }
+    $script:categoryChangedHandler = { Update-ShareList -Cached }
     $cmbCategory.Add_SelectedIndexChanged($script:categoryChangedHandler)
     
     # Favorites checkbox event
-    $chkFavoritesOnly.Add_CheckedChanged({ Update-ShareList })
+    $chkFavoritesOnly.Add_CheckedChanged({ Update-ShareList -Cached })
     
     # Keyboard shortcuts
     $form.KeyPreview = $true
@@ -11011,8 +13614,7 @@ public class ListViewItemComparer : IComparer {
         }
         # Ctrl+R: Refresh
         elseif ($e.Control -and $e.KeyCode -eq 'R') {
-            Clear-ConfigCache
-            Update-ShareList
+            $btnRefresh.PerformClick()
             $e.Handled = $true
         }
         # Ctrl+Shift+F: Reset all filters
@@ -11022,8 +13624,7 @@ public class ListViewItemComparer : IComparer {
         }
         # F5: Refresh (alternative)
         elseif ($e.KeyCode -eq 'F5') {
-            Clear-ConfigCache
-            Update-ShareList
+            $btnRefresh.PerformClick()
             $e.Handled = $true
         }
         # Ctrl+Shift+A: Connect All
@@ -11060,39 +13661,41 @@ public class ListViewItemComparer : IComparer {
             $e.Handled = $true
         }
         # Delete: Remove selected share(s)
-        elseif ($e.KeyCode -eq 'Delete' -and $listView.SelectedItems.Count -gt 0) {
-            $selectedCount = $listView.SelectedItems.Count
-            $shareIds = @($listView.SelectedItems | ForEach-Object { $_.Tag })
-            
-            $confirmMsg = if ($selectedCount -eq 1) {
-                $share = Get-ShareConfiguration -ShareId $shareIds[0]
-                "Delete share '$($share.Name)'?"
-            } else {
-                "Delete $selectedCount selected shares?"
-            }
-            
-            $result = [System.Windows.Forms.MessageBox]::Show(
-                $confirmMsg,
-                "Confirm Delete",
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            )
-            
-            if ($result -eq 'Yes') {
-                foreach ($shareId in $shareIds) {
-                    Remove-ShareConfiguration -ShareId $shareId
-                }
-                Update-ShareList
-            }
+        elseif ($e.KeyCode -eq 'Delete' -and $listView.SelectedItems.Count -gt 0 -and -not ($form.ActiveControl -is [System.Windows.Forms.TextBoxBase])) {
+            Invoke-WinFormsCommand { if (Invoke-GuiRemoveShares -ShareIds @($listView.SelectedItems | ForEach-Object { $_.Tag })) { Update-ShareList -Cached } }
             $e.Handled = $true
         }
     })
     
-    # Initial population
-    Update-ShareList
+    # Initial population; connection states are checked once the window is shown.
+    $script:WinFormsConnectionStates = @{}
+    Update-ShareList -Cached
+
+    # Reconnect dropped drives (opt-in): re-check now and then, quietly, while nothing else runs.
+    $script:GuiKeepConnectedPending = @()
+    $keepConnectedTimer = New-Object System.Windows.Forms.Timer
+    $keepConnectedTimer.Interval = $script:KEEP_CONNECTED_INTERVAL_SECONDS * 1000
+    $keepConnectedTimer.Add_Tick({
+        if ((Test-GuiBusy) -or $script:WinFormsCommandRunning) { return }
+        if (-not (Get-PreferenceValue -Name 'KeepConnected' -Default $false -AsBoolean)) { return }
+        Invoke-WinFormsCommand {
+            $check = Invoke-GuiKeepConnectedCheck -Previous $script:WinFormsConnectionStates -OnStatus $guiStatus `
+                -Refresh { $null = Update-ShareList; $script:WinFormsConnectionStates }
+            if ($check.Reconnected -gt 0) { Update-ShareList -Cached }
+        }
+    })
+    $keepConnectedTimer.Start()
 
     # Add form disposal handler for proper resource cleanup
     $form.Add_FormClosing({
+        param($eventSender, $e)
+        $null = $eventSender
+        if ((Test-GuiBusy) -or $script:WinFormsCommandRunning) {
+            $e.Cancel = $true
+            Show-GuiStatusMessage -Message 'Wait for the current operation to finish, then close Share Manager.' -DurationMs 3500
+            return
+        }
+        $script:GuiBusyChanged = $null
         Write-ActionLog -Message "User closed GUI" -Level INFO -Category 'Startup'
         try {
             # Dispose of context menu and its items
@@ -11100,6 +13703,10 @@ public class ListViewItemComparer : IComparer {
             if ($statusResetTimer) {
                 $statusResetTimer.Stop()
                 $statusResetTimer.Dispose()
+            }
+            if ($keepConnectedTimer) {
+                $keepConnectedTimer.Stop()
+                $keepConnectedTimer.Dispose()
             }
             # ListView will be disposed automatically by form
         }
@@ -11114,17 +13721,30 @@ public class ListViewItemComparer : IComparer {
         $form.Activate()
         $form.BringToFront()
         $form.TopMost = $false
+        if ($listView.Items.Count -gt 0) {
+            Show-GuiStatusMessage -Message 'Checking connections...' -DurationMs 0
+            Update-ShareList
+        }
+        $hint = Get-DesktopShortcutHint
+        if ($hint) { Show-GuiStatusMessage -Message $hint -DurationMs 8000 }
     })
 
-    [void]$form.ShowDialog()
+    Start-GuiRunner
+    try {
+        Enable-GuiFormScaling -Form $form
+        [void]$form.ShowDialog()
+    } finally {
+        $script:GuiBusyChanged = $null
+        Stop-GuiRunner
+    }
 }
 
 #endregion
 
 #region Mode Selection (Entry Point)
 
-# Allow test harnesses to load functions without executing startup flow.
-if ($env:SM_SKIP_ENTRYPOINT -eq '1') { return }
+# Allow test harnesses and the GUI background runner to load functions without executing startup flow.
+if ($env:SM_SKIP_ENTRYPOINT -eq '1' -or $ShareManagerLibraryMode) { return }
 
 if ($ApplyCleanup -and -not $CleanupData) { throw 'Use -CleanupData with -ApplyCleanup. Run -CleanupData alone to preview first.' }
 if ($CleanupData) {
@@ -11132,6 +13752,10 @@ if ($CleanupData) {
     if ($cleanupResults.Count) { $cleanupResults | Format-Table -AutoSize }
     else { Write-Host 'No old log archives or updater backups are eligible for cleanup.' }
     if (-not $ApplyCleanup) { Write-Host 'Preview only. Add -ApplyCleanup to delete eligible files. Recent rollback backups and active data are preserved.' }
+    return
+}
+if ($PostUpdate) {
+    Invoke-ShareManagerPostUpdateTask
     return
 }
 
@@ -11146,6 +13770,8 @@ Write-ActionLog -Message "Share Manager v$version starting" -Level INFO -Categor
 
 # Migrate legacy config first time
 Convert-LegacyConfig
+try { [void](Invoke-CredentialStorageMigration) }
+catch { Write-ActionLog -Message "Credential storage migration failed: $_" -Level WARN -Category 'Migration' }
 
 $cfg = Import-AllShares
 $needsSetup = Test-FirstRunNeeded -Config $cfg
@@ -11164,21 +13790,7 @@ if ($StartupMode -eq "CLI" -or $StartupMode -eq "GUI") {
         return
     }
     elseif ($StartupMode -eq "GUI") {
-        $script:UseGUI = $true
-        if ($needsSetup) {
-            $setupCompleted = Initialize-Config-GUI
-            if (-not $setupCompleted) {
-                Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
-                return
-            }
-        }
-        # Ensure automap scripts exist if persistent mapping is enabled
-        $persistent = Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean
-        if ($persistent) {
-            # Always call Install-LogonScript to ensure scripts are up-to-date
-            Install-LogonScript -Silent
-        }
-        Show-GUI
+        Start-GuiMode -NeedsSetup $needsSetup -NoHostSwitch:$NoHostSwitch
         return
     }
 }
@@ -11192,15 +13804,7 @@ if (-not $needsSetup) {
             return
         }
         "GUI" {
-            $script:UseGUI = $true
-            # Ensure automap scripts exist if persistent mapping is enabled
-            $persistent = Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean
-            if ($persistent) {
-                # Always call Install-LogonScript to ensure scripts are up-to-date
-                # The function will only write files if content changed or files are missing
-                Install-LogonScript -Silent
-            }
-            Show-GUI
+            Start-GuiMode -NeedsSetup $false -NoHostSwitch:$NoHostSwitch
             return
         }
         default { }  # Prompt if "Prompt"
@@ -11226,23 +13830,7 @@ catch [System.OperationCanceledException] { return }
         Start-CliMode
     }
     "2" {
-        $script:UseGUI = $true
-        Add-Type -AssemblyName System.Windows.Forms
-        Add-Type -AssemblyName Microsoft.VisualBasic
-        if ($needsSetup) {
-            $setupCompleted = Initialize-Config-GUI
-            if (-not $setupCompleted) {
-                Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
-                return
-            }
-        }
-        # Ensure automap scripts exist if persistent mapping is enabled
-        $persistent = Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean
-        if ($persistent) {
-            # Always call Install-LogonScript to ensure scripts are up-to-date
-            Install-LogonScript -Silent
-        }
-        Show-GUI
+        Start-GuiMode -NeedsSetup $needsSetup -NoHostSwitch:$NoHostSwitch
     }
         default {
         Write-Host "Invalid. Defaulting to CLI v${version}." -ForegroundColor Yellow
@@ -11254,3 +13842,5 @@ catch [System.OperationCanceledException] { return }
         Start-CliMode
     }
 }#endregion
+
+#endregion

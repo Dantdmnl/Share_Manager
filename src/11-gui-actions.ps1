@@ -1,0 +1,577 @@
+#region Shared GUI Actions (used by the WinForms and Fluent interfaces)
+
+# Each action reports progress through -OnStatus { param([string]$Message, [int]$DurationMs) }.
+# A duration of 0 keeps the message until the next one.
+#
+# Network work (net use, connection checks) runs on a background runner: a runspace with this
+# script loaded as a library. The GUI thread keeps processing input and painting while it waits,
+# and prompts stay on the GUI thread. Without a runner (tests, CLI) the same work runs inline.
+
+function Start-GuiRunner {
+    <# .SYNOPSIS
+        Starts loading the background runner. Returns at once; the first Invoke-GuiRunner waits for it.
+    #>
+    if ($script:GuiRunnerMode -eq 'Inline' -or $script:GuiRunner) { return }
+    if (-not $script:ApplicationPath -or -not (Test-Path -LiteralPath $script:ApplicationPath)) { return }
+    try {
+        $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
+        $runspace = [runspacefactory]::CreateRunspace($sessionState)
+        $runspace.Open()
+        $loader = [PowerShell]::Create()
+        $loader.Runspace = $runspace
+        [void]$loader.AddScript('param($Path) $ShareManagerLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
+        $script:GuiRunner = @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false }
+    } catch {
+        Write-ActionLog -Message "Background runner unavailable; GUI work runs inline: $_" -Level WARN -Category 'GUI'
+        $script:GuiRunner = $null
+    }
+}
+
+function Stop-GuiRunner {
+    $runner = $script:GuiRunner
+    $script:GuiRunner = $null
+    if (-not $runner) { return }
+    try {
+        if ($runner.Loader) { $runner.Loader.Dispose() }
+        $runner.Runspace.Dispose()
+    } catch {
+        Write-ActionLog -Message "Background runner cleanup failed: $_" -Level DEBUG -Category 'GUI'
+    }
+}
+
+function Wait-GuiAsyncResult {
+    <# .SYNOPSIS
+        Waits for background work while the GUI keeps handling input and painting.
+    #>
+    param([Parameter(Mandatory = $true)][System.IAsyncResult]$AsyncResult)
+    if ($AsyncResult.IsCompleted) { return }
+    if ($script:GuiFlavor -eq 'Fluent') {
+        $frame = New-Object System.Windows.Threading.DispatcherFrame
+        $poll = New-Object System.Windows.Threading.DispatcherTimer
+        $poll.Interval = [TimeSpan]::FromMilliseconds(30)
+        $poll.Add_Tick({ if ($AsyncResult.IsCompleted) { $poll.Stop(); $frame.Continue = $false } }.GetNewClosure())
+        $poll.Start()
+        try { [System.Windows.Threading.Dispatcher]::PushFrame($frame) } finally { $poll.Stop() }
+    } else {
+        while (-not $AsyncResult.AsyncWaitHandle.WaitOne(25)) { [System.Windows.Forms.Application]::DoEvents() }
+    }
+}
+
+function Test-GuiBusy {
+    return ([int]$script:GuiRunnerDepth -gt 0 -or [bool]$script:GuiBulkOperationInProgress)
+}
+
+function Update-GuiBusyState {
+    if ($script:GuiBusyChanged) {
+        try { & $script:GuiBusyChanged (Test-GuiBusy) } catch { Write-ActionLog -Message "Busy indicator failed: $_" -Level DEBUG -Category 'GUI' }
+    }
+}
+
+function Invoke-GuiRunner {
+    <# .SYNOPSIS
+        Runs a script block on the background runner and returns its output. The script block only
+        sees what it is given in -ArgumentList. Terminating errors propagate to the caller.
+    #>
+    param([Parameter(Mandatory = $true)][scriptblock]$ScriptBlock, [object[]]$ArgumentList = @())
+    $runner = $script:GuiRunner
+    if (-not $runner -or $script:GuiRunnerMode -eq 'Inline') { return (& $ScriptBlock @ArgumentList) }
+
+    $script:GuiRunnerDepth = [int]$script:GuiRunnerDepth + 1
+    Update-GuiBusyState
+    $worker = $null
+    $claimed = $false
+    try {
+        if (-not $runner.Ready) {
+            Wait-GuiAsyncResult -AsyncResult $runner.Pending
+            # Another request that waited on the load may have finished it meanwhile.
+            if (-not $script:GuiRunner) { return (& $ScriptBlock @ArgumentList) }
+            if (-not $runner.Ready) { try {
+                [void]$runner.Loader.EndInvoke($runner.Pending)
+                if ($runner.Loader.HadErrors -and $runner.Loader.Streams.Error.Count) { throw $runner.Loader.Streams.Error[0] }
+                $runner.Ready = $true
+                $runner.Loader.Dispose()
+                $runner.Loader = $null
+                Write-ActionLog -Message 'Background runner ready' -Level DEBUG -Category 'GUI'
+            } catch {
+                Write-ActionLog -Message "Background runner failed to load; GUI work runs inline: $_" -Level WARN -Category 'GUI'
+                Stop-GuiRunner
+                return (& $ScriptBlock @ArgumentList)
+            } }
+        }
+        # One pipeline at a time: a request made while another runs waits its turn.
+        # (RunspaceAvailability is not reliable for this, so the runner tracks its own use.)
+        while ($runner.InUse) { Wait-GuiAsyncResult -AsyncResult ([System.Threading.Tasks.Task]::Delay(30)) }
+        $runner.InUse = $true
+        $claimed = $true
+        $worker = [PowerShell]::Create()
+        $worker.Runspace = $runner.Runspace
+        # The worker reports a terminating error through a variable; EndInvoke does not rethrow it.
+        [void]$worker.AddScript({
+            param([string]$Code, [object[]]$Arguments)
+            $global:ShareManagerRunnerError = $null
+            Clear-ConfigCache
+            try { & ([scriptblock]::Create($Code)) @Arguments }
+            catch { $global:ShareManagerRunnerError = $_ }
+        }.ToString()).AddArgument($ScriptBlock.ToString()).AddArgument([object[]]$ArgumentList)
+        $pending = $worker.BeginInvoke()
+        Wait-GuiAsyncResult -AsyncResult $pending
+        try { $output = $worker.EndInvoke($pending) }
+        catch {
+            $inner = $_.Exception
+            while ($inner.InnerException -and $inner -is [System.Management.Automation.MethodInvocationException]) { $inner = $inner.InnerException }
+            throw $inner
+        }
+        foreach ($record in $worker.Streams.Error) { Write-ActionLog -Message "Background task: $record" -Level DEBUG -Category 'GUI' }
+        $failure = $runner.Runspace.SessionStateProxy.GetVariable('ShareManagerRunnerError')
+        if ($failure) { throw $failure.Exception }
+        Clear-ConfigCache
+        foreach ($item in $output) { $item }
+    }
+    finally {
+        if ($worker) { $worker.Dispose() }
+        if ($claimed) { $runner.InUse = $false }
+        $script:GuiRunnerDepth = [Math]::Max(0, [int]$script:GuiRunnerDepth - 1)
+        Update-GuiBusyState
+    }
+}
+
+function Test-GuiShareConnection {
+    param([string]$DriveLetter)
+    return [bool](Invoke-GuiRunner -ScriptBlock { param($Drive) Test-ShareConnection -DriveLetter $Drive } -ArgumentList @($DriveLetter))
+}
+
+function Get-GuiConnectionStates {
+    <# .SYNOPSIS
+        Checks several drive letters in one background call. Returns a hashtable of letter to bool.
+    #>
+    param([string[]]$DriveLetters)
+    $letters = @($DriveLetters | Where-Object { $_ } | Select-Object -Unique)
+    if ($letters.Count -eq 0) { return @{} }
+    $states = Invoke-GuiRunner -ArgumentList @(, [string[]]$letters) -ScriptBlock {
+        param([string[]]$Letters)
+        $found = @{}
+        foreach ($letter in $Letters) { $found[$letter] = [bool](Test-ShareConnection -DriveLetter $letter) }
+        $found
+    }
+    $result = @{}
+    foreach ($letter in $letters) { $result[$letter] = [bool]($states -and $states[$letter]) }
+    return $result
+}
+
+function Connect-GuiNetworkShare {
+    param([string]$SharePath, [string]$DriveLetter, [System.Management.Automation.PSCredential]$Credential)
+    return (Invoke-GuiRunner -ArgumentList @($SharePath, $DriveLetter, $Credential) -ScriptBlock {
+        param($Path, $Drive, [System.Management.Automation.PSCredential]$Cred)
+        Connect-NetworkShare -SharePath $Path -DriveLetter $Drive -Credential $Cred -ReturnStatus -Silent
+    })
+}
+
+function Disconnect-GuiNetworkShare {
+    param([string]$DriveLetter)
+    return (Invoke-GuiRunner -ArgumentList @($DriveLetter) -ScriptBlock {
+        param($Drive)
+        Disconnect-NetworkShare -DriveLetter $Drive -Silent -ReturnStatus
+    })
+}
+
+function Invoke-GuiPump {
+    <# .SYNOPSIS
+        Lets the active GUI repaint during long synchronous work.
+    #>
+    try {
+        if ($script:GuiFlavor -eq 'Fluent') {
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+        } else {
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+    } catch {
+        Write-ActionLog -Message "GUI repaint failed: $_" -Level DEBUG -Category 'GUI' -OncePerSeconds 10
+    }
+}
+
+function Get-GuiNetUseTimeout {
+    $timeout = Get-PreferenceValue -Name "NetUseTimeoutSeconds" -Default 15 -AsInteger
+    return [Math]::Min(120, [Math]::Max(5, $timeout))
+}
+
+function Get-GuiShareTarget {
+    <# .SYNOPSIS
+        Resolves a share for an action. Returns Share, Name and Enabled, or $null after reporting why.
+    #>
+    param([string]$ShareId, [scriptblock]$OnStatus)
+    $share = if ($ShareId) { Get-ShareConfiguration -ShareId $ShareId } else { $null }
+    if (-not $share) {
+        & $OnStatus "Unable to resolve selected share." 3000
+        return $null
+    }
+    return [PSCustomObject]@{
+        Share = $share
+        Name = if ($share.Name) { $share.Name } else { "(unnamed share)" }
+        Enabled = if ($share.PSObject.Properties['Enabled']) { [bool]$share.Enabled } else { $true }
+    }
+}
+
+function Get-GuiShareCredential {
+    <# .SYNOPSIS
+        Returns saved credentials for a share, or asks for them. Returns $null when none are provided.
+    #>
+    param($Share, [string]$Prompt)
+    $cred = Get-CredentialForShare -Username $Share.Username
+    if ($cred) { return $cred }
+    $answer = Show-GuiMessage -Message $Prompt -Title "Share Manager v$version" -Buttons YesNo -Icon Question -YesText 'Enter credentials' -NoText 'Cancel'
+    if ($answer -ne 'Yes') { return $null }
+    return (Show-CredentialForm -Username $Share.Username)
+}
+
+function Invoke-GuiConnectShare {
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    $share = $target.Share
+    $shareName = $target.Name
+    if (-not $target.Enabled) {
+        & $OnStatus "Share is disabled: $shareName" 3200
+        return
+    }
+
+    & $OnStatus "Checking connection state for: $shareName" 0
+    Invoke-GuiPump
+    if (Test-GuiShareConnection -DriveLetter $share.DriveLetter) {
+        & $OnStatus "Already connected: $shareName" 2600
+        return
+    }
+
+    & $OnStatus "Looking up credentials for: $shareName" 0
+    Invoke-GuiPump
+    $cred = Get-GuiShareCredential -Share $share `
+        -Prompt "No saved credentials found for $($share.Username).`n`nWould you like to enter credentials now?"
+    if (-not $cred) {
+        & $OnStatus "No credentials entered for: $shareName" 3000
+        return
+    }
+
+    $netUseTimeout = Get-GuiNetUseTimeout
+    & $OnStatus "Mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." 0
+    Invoke-GuiPump
+    $result = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred
+    if (-not $result.Success) {
+        [void](Show-GuiMessage -Message "Connection failed: $($result.ErrorMessage)" -Title "Connection Error" -Icon Error)
+        & $OnStatus "Connection failed: $shareName" 4200
+    } else {
+        & $OnStatus "Connected: $shareName" 3000
+    }
+}
+
+function Get-GuiReconnectCandidates {
+    <# .SYNOPSIS
+        Enabled shares that were connected at the previous check and are disconnected now. Pure function.
+    #>
+    param([hashtable]$Previous, [hashtable]$Current, [object[]]$Shares = @())
+    if (-not $Previous -or -not $Current) { return @() }
+    return @($Shares | Where-Object {
+        $letter = [string]$_.DriveLetter
+        $_.Enabled -and $Previous[$letter] -eq $true -and $Current.ContainsKey($letter) -and $Current[$letter] -eq $false
+    })
+}
+
+function Invoke-GuiReconnectDropped {
+    <# .SYNOPSIS
+        Quietly reconnects dropped shares on the background runner: no dialogs, only status text and
+        the log. Updates Current for shares that come back. Returns Reconnected and Pending (drive
+        letters to try again at the next check).
+    #>
+    param([hashtable]$Previous, [hashtable]$Current, [scriptblock]$OnStatus = { param($Message, $DurationMs) $null = $Message, $DurationMs })
+    $candidates = @(Get-GuiReconnectCandidates -Previous $Previous -Current $Current -Shares @(Get-ShareConfiguration))
+    $reconnected = New-Object System.Collections.Generic.List[string]
+    $pending = New-Object System.Collections.Generic.List[string]
+    foreach ($share in $candidates) {
+        $letter = [string]$share.DriveLetter
+        $cred = $null
+        try { $cred = Get-CredentialForShare -Username $share.Username } catch { $cred = $null }
+        if (-not $cred) {
+            Write-ActionLog -Message "Reconnect dropped drives: no saved password for $($share.Username), skipping $($share.Name)" -Level WARN -Category 'Connection' -OncePerSeconds 3600
+            continue
+        }
+        & $OnStatus "Reconnecting $($share.Name) ($letter`:)..." 0
+        $result = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $letter -Credential $cred
+        if ($result -and $result.Success) {
+            $Current[$letter] = $true
+            $reconnected.Add([string]$share.Name)
+            Write-ActionLog -Message "Reconnect dropped drives: reconnected $($share.Name) ($letter`:)" -Category 'Connection'
+        } else {
+            $pending.Add($letter)
+            Write-ActionLog -Message "Reconnect dropped drives: $($share.Name) is still unavailable - $($result.ErrorMessage)" -Level WARN -Category 'Connection' -OncePerSeconds 900
+        }
+    }
+    if ($reconnected.Count -gt 0) { & $OnStatus ("Reconnected: " + ($reconnected -join ', ')) 5000 }
+    elseif ($pending.Count -gt 0) { & $OnStatus "A dropped drive is still unavailable. Share Manager will try again." 5000 }
+    return [PSCustomObject]@{ Reconnected = $reconnected.Count; Pending = $pending.ToArray() }
+}
+
+function Invoke-GuiKeepConnectedCheck {
+    <# .SYNOPSIS
+        One "Reconnect dropped drives" pass. Refresh re-checks connections and returns the new states.
+        Drives that could not be reconnected stay wanted for the next pass.
+    #>
+    param([hashtable]$Previous, [Parameter(Mandatory = $true)][scriptblock]$Refresh, [scriptblock]$OnStatus)
+    $baseline = if ($Previous) { $Previous.Clone() } else { @{} }
+    foreach ($letter in @($script:GuiKeepConnectedPending)) { if ($letter) { $baseline[$letter] = $true } }
+    $current = & $Refresh
+    if ($current -isnot [hashtable]) { return [PSCustomObject]@{ Reconnected = 0; Pending = @() } }
+    $parameters = @{ Previous = $baseline; Current = $current }
+    if ($OnStatus) { $parameters.OnStatus = $OnStatus }
+    $result = Invoke-GuiReconnectDropped @parameters
+    $script:GuiKeepConnectedPending = @($result.Pending)
+    return $result
+}
+
+function Invoke-GuiDisconnectShare {
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    $share = $target.Share
+    $shareName = $target.Name
+    if (-not $target.Enabled) {
+        & $OnStatus "Share is disabled: $shareName" 3200
+        return
+    }
+
+    & $OnStatus "Disconnecting $shareName from $($share.DriveLetter):..." 0
+    Invoke-GuiPump
+    $disconnectResult = Disconnect-GuiNetworkShare -DriveLetter $share.DriveLetter
+    if ($disconnectResult.Success) {
+        & $OnStatus "Disconnected: $shareName" 2800
+    } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
+        & $OnStatus "Not connected: $shareName" 2600
+    } else {
+        $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
+        & $OnStatus "Disconnect failed: $shareName" 4200
+        [void](Show-GuiMessage -Message "Disconnect failed: $errorText" -Title "Disconnect Error" -Icon Error)
+    }
+}
+
+function Invoke-GuiToggleShareConnection {
+    <# .SYNOPSIS
+        Connects a disconnected share or disconnects a connected one (double-click behavior).
+    #>
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    if (-not $target.Enabled) {
+        & $OnStatus "Share is disabled: $($target.Name)" 3200
+        return
+    }
+    if (Test-GuiShareConnection -DriveLetter $target.Share.DriveLetter) {
+        Invoke-GuiDisconnectShare -ShareId $ShareId -OnStatus $OnStatus
+    } else {
+        Invoke-GuiConnectShare -ShareId $ShareId -OnStatus $OnStatus
+    }
+}
+
+function Format-GuiBulkSummary {
+    param([string]$DoneLabel, [string[]]$Done, [string]$SkippedLabel, [string[]]$Skipped, [string[]]$Failed)
+    $summary = "${DoneLabel}: $(@($Done).Count)"
+    if (@($Done).Count -gt 0) { $summary += "`n  " + ($Done -join ', ') }
+    if (@($Skipped).Count -gt 0) { $summary += "`n`nSkipped: $(@($Skipped).Count) ($SkippedLabel)`n  " + ($Skipped -join ', ') }
+    if (@($Failed).Count -gt 0) { $summary += "`n`nFailed: $(@($Failed).Count)`n  " + ($Failed -join ', ') }
+    return $summary
+}
+
+function Invoke-GuiConnectAllShares {
+    <# .SYNOPSIS
+        Connects every enabled share. -OnBusy { param([bool]$InProgress, [string]$Message) } locks the UI.
+    #>
+    param([Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @(Get-ShareConfiguration | Where-Object { $_.Enabled })
+    $connectedShares = @()
+    $failedShares = @()
+    $skippedShares = @()
+    $shareCount = $shares.Count
+    Write-ActionLog -Message "Connect All: Starting bulk connection ($shareCount enabled shares)" -Category 'Connection'
+    $netUseTimeout = Get-GuiNetUseTimeout
+
+    & $OnBusy $true "Connect All: preparing $shareCount share(s)..."
+    try {
+        $index = 0
+        foreach ($share in $shares) {
+            $index++
+            $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
+            & $OnStatus "Connect All ($index/$shareCount): checking $shareName..." 0
+            Invoke-GuiPump
+
+            if (Test-GuiShareConnection -DriveLetter $share.DriveLetter) {
+                Write-ActionLog -Message "Connect All: Skipping $shareName (already connected)" -Level DEBUG -Category 'Connection'
+                $skippedShares += $shareName
+                & $OnStatus "Connect All ($index/$shareCount): already connected: $shareName" 0
+                Invoke-GuiPump
+                continue
+            }
+            if (-not (Get-CredentialForShare -Username $share.Username)) {
+                & $OnStatus "Connect All ($index/$shareCount): credentials needed for $shareName" 0
+                Invoke-GuiPump
+            }
+            $cred = Get-GuiShareCredential -Share $share `
+                -Prompt "No saved credentials found for $($share.Username) (Share: $shareName).`n`nWould you like to enter credentials now?"
+            if (-not $cred) {
+                Write-ActionLog -Message "Connect All: No credentials for $shareName" -Level WARN -Category 'Connection'
+                Write-ActionLog -Message "Connect All: No credentials for $shareName (Username: $($share.Username))" -Level DEBUG -Category 'Connection'
+                $failedShares += $shareName
+                continue
+            }
+            try {
+                & $OnStatus "Connect All ($index/$shareCount): mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." 0
+                Invoke-GuiPump
+                $connectResult = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred
+                if ($connectResult.Success -or (Test-GuiShareConnection -DriveLetter $share.DriveLetter)) {
+                    $connectedShares += $shareName
+                    $config = Get-CachedConfig -Force
+                    $shareObj = $config.Shares | Where-Object { $_.Id -eq $share.Id }
+                    if ($shareObj) {
+                        $shareObj.LastConnected = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                        Save-AllShares -Config $config | Out-Null
+                    }
+                    & $OnStatus "Connect All ($index/$shareCount): connected $shareName" 0
+                    Invoke-GuiPump
+                    Write-ActionLog -Message "Connect All: Connected $shareName" -Category 'Connection'
+                } else {
+                    $failedShares += $shareName
+                    $errorText = if ($connectResult.ErrorMessage) { $connectResult.ErrorMessage } else { "connection did not verify" }
+                    & $OnStatus "Connect All ($index/$shareCount): failed $shareName - $errorText" 0
+                    Invoke-GuiPump
+                    Write-ActionLog -Message "Connect All: Connection failed for $shareName - $errorText" -Level WARN -Category 'Connection'
+                }
+            } catch {
+                $failedShares += $shareName
+                & $OnStatus "Connect All ($index/$shareCount): error on $shareName" 0
+                Invoke-GuiPump
+                Write-ActionLog -Message "Connect All: Exception for $shareName - $_" -Level ERROR -Category 'Connection'
+            }
+        }
+    }
+    finally {
+        & $OnBusy $false $null
+    }
+
+    $success = $connectedShares.Count; $failed = $failedShares.Count; $skipped = $skippedShares.Count
+    Write-ActionLog -Message "Connect All: Complete (success: $success, failed: $failed, skipped: $skipped)" -Category 'Connection'
+    & $OnStatus "Connect All: $success connected, $failed failed, $skipped skipped" 5000
+    if ($success + $failed + $skipped -gt 0) {
+        $summary = Format-GuiBulkSummary -DoneLabel 'Connected' -Done $connectedShares -SkippedLabel 'already connected' -Skipped $skippedShares -Failed $failedShares
+        $icon = if ($failed -gt 0) { 'Warning' } else { 'Information' }
+        [void](Show-GuiMessage -Message $summary -Title "Connect All" -Icon $icon)
+    }
+}
+
+function Invoke-GuiDisconnectAllShares {
+    param([Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $answer = Show-GuiMessage -Message "Disconnect all connected shares?" -Title "Confirm" -Buttons YesNo -Icon Question -YesText 'Disconnect all' -NoText 'Cancel'
+    if ($answer -ne 'Yes') { return }
+
+    $shares = @(Get-ShareConfiguration)
+    $disconnectedShares = @()
+    $skippedShares = @()
+    $failedShares = @()
+    $shareCount = $shares.Count
+    Write-ActionLog -Message "Disconnect All: Starting bulk disconnection ($shareCount total shares)" -Category 'Connection'
+
+    & $OnBusy $true "Disconnect All: preparing $shareCount share(s)..."
+    try {
+        $index = 0
+        foreach ($share in $shares) {
+            $index++
+            $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
+            & $OnStatus "Disconnect All ($index/$shareCount): disconnecting $shareName..." 0
+            Invoke-GuiPump
+            $disconnectResult = Disconnect-GuiNetworkShare -DriveLetter $share.DriveLetter
+            if ($disconnectResult.Success) {
+                $disconnectedShares += $shareName
+                & $OnStatus "Disconnect All ($index/$shareCount): disconnected $shareName" 0
+                Invoke-GuiPump
+                Write-ActionLog -Message "Disconnect All: Disconnected $shareName" -Category 'Connection'
+            } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
+                $skippedShares += $shareName
+                & $OnStatus "Disconnect All ($index/$shareCount): not mapped: $shareName" 0
+                Invoke-GuiPump
+            } else {
+                $failedShares += $shareName
+                $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
+                & $OnStatus "Disconnect All ($index/$shareCount): failed $shareName - $errorText" 0
+                Invoke-GuiPump
+                Write-ActionLog -Message "Disconnect All: Failed $shareName - $errorText" -Level WARN -Category 'Connection'
+            }
+        }
+    }
+    finally {
+        & $OnBusy $false $null
+    }
+
+    $disconnected = $disconnectedShares.Count; $skipped = $skippedShares.Count; $failed = $failedShares.Count
+    Write-ActionLog -Message "Disconnect All: Complete (disconnected: $disconnected, skipped: $skipped, failed: $failed)" -Category 'Connection'
+    & $OnStatus "Disconnect All: $disconnected disconnected, $skipped not mapped, $failed failed" 5000
+    if ($disconnected + $skipped + $failed -gt 0) {
+        $summary = Format-GuiBulkSummary -DoneLabel 'Disconnected' -Done $disconnectedShares -SkippedLabel 'not connected' -Skipped $skippedShares -Failed $failedShares
+        $icon = if ($failed -gt 0) { 'Warning' } else { 'Information' }
+        [void](Show-GuiMessage -Message $summary -Title "Disconnect All" -Icon $icon)
+    }
+}
+
+function Invoke-GuiToggleShareEnabled {
+    param([Parameter(Mandatory = $true)][string]$ShareId)
+    $config = Get-CachedConfig -Force
+    $shareObj = $config.Shares | Where-Object { $_.Id -eq $ShareId }
+    if (-not $shareObj) { return }
+    $shareObj.Enabled = -not $shareObj.Enabled
+    Save-AllShares -Config $config | Out-Null
+}
+
+function Invoke-GuiToggleShareFavorite {
+    param([Parameter(Mandatory = $true)][string]$ShareId)
+    $config = Get-CachedConfig -Force
+    $shareObj = $config.Shares | Where-Object { $_.Id -eq $ShareId }
+    if (-not $shareObj) { return }
+    $currentFav = if ($shareObj.PSObject.Properties['IsFavorite']) { [bool]$shareObj.IsFavorite } else { $false }
+    Set-ShareFavorite -ShareId $ShareId -IsFavorite (-not $currentFav)
+}
+
+function Invoke-GuiRemoveShares {
+    <# .SYNOPSIS
+        Confirms and removes shares. Returns $true when shares were removed.
+    #>
+    param([string[]]$ShareIds)
+    $ids = @($ShareIds | Where-Object { $_ })
+    if ($ids.Count -eq 0) { return $false }
+    $confirmMsg = if ($ids.Count -eq 1) {
+        $share = Get-ShareConfiguration -ShareId $ids[0]
+        "Delete share '$($share.Name)'?"
+    } else {
+        "Delete $($ids.Count) selected shares?"
+    }
+    $answer = Show-GuiMessage -Message $confirmMsg -Title "Confirm Delete" -Buttons YesNo -Icon Warning -YesText 'Delete' -NoText 'Cancel'
+    if ($answer -ne 'Yes') { return $false }
+    foreach ($shareId in $ids) { Remove-ShareConfiguration -ShareId $shareId }
+    return $true
+}
+
+function Invoke-GuiCredentialImport {
+    param([bool]$MergeMode)
+    $ofd = New-Object System.Windows.Forms.OpenFileDialog
+    $ofd.Title = "Select Credentials Backup File"
+    $ofd.Filter = "JSON Files (*.json)|*.json|All Files (*.*)|*.*"
+    $ofd.InitialDirectory = $baseFolder
+    if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    if (-not $MergeMode) {
+        $answer = Show-GuiMessage -Message "Replace all stored credentials with this file?`n`nThis action cannot be undone." `
+            -Title "Confirm Replace" -Buttons YesNo -Icon Warning -YesText 'Replace' -NoText 'Cancel'
+        if ($answer -ne 'Yes') { return }
+    }
+    Import-Credentials -ImportPath $ofd.FileName -Merge:$MergeMode
+}
+
+function Show-GuiAbout {
+    $hostText = "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+    $styleText = if ($script:GuiFlavor -eq 'Fluent') { 'Modern (Windows 11 style)' } else { Get-PreferenceValue -Name 'Theme' -Default 'Classic' }
+    [void](Show-GuiMessage -Message "Share Manager v$version`nAuthor: $author`n`nRunning on $hostText`nInterface: $styleText" -Title "About Share Manager")
+}
+
+#endregion

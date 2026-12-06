@@ -1,0 +1,39 @@
+/* Small additions to the Zensical theme. Colors follow the blue palette in zensical.toml. */
+.md-typeset { line-height: 1.7; }
+.md-typeset h2 { margin-top: 2em; }
+
+/* Screenshots stand apart from the page in both color schemes. */
+.md-typeset img {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 8px;
+}
+
+/* Commands: a framed panel that scrolls on its own on narrow screens. */
+.md-typeset pre {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-left: 3px solid var(--md-accent-fg-color);
+  border-radius: 6px;
+  margin-block: 1em 1.4em;
+}
+.md-typeset pre > code {
+  padding: .9rem 3rem .9rem 1rem;
+  font-size: .8rem;
+  line-height: 1.7;
+  white-space: pre;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  tab-size: 4;
+}
+.md-typeset :not(pre) > code {
+  padding: .1em .35em;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 4px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.md-typeset .md-code__button { color: var(--md-default-fg-color--light); }
+.md-typeset .md-code__button:hover { color: var(--md-accent-fg-color); }
+.md-typeset .md-code__button:focus-visible { outline: 2px solid var(--md-accent-fg-color); outline-offset: 2px; }
+@media (max-width: 600px) {
+  .md-typeset pre > code { font-size: .75rem; padding: .9rem 2.5rem .9rem .8rem; }
+}
