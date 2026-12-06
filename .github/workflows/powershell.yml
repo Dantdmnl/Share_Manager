@@ -185,6 +185,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # "release not found" on stderr is the expected answer for a new tag; it must not stop the step.
+          $ErrorActionPreference = 'Continue'
           gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) {
               Write-Host "Release $env:TAG already exists; its notes and assets are left unchanged."
