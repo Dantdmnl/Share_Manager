@@ -1,1 +1,6 @@
 /Debug/test-results/
+
+# Generated documentation and its tools
+/site/
+/.cache/
+/.venv/

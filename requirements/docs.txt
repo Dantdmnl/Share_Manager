@@ -1,0 +1,2 @@
+# Documentation tooling only; Share Manager itself needs no Python.
+zensical==0.1.3

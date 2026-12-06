@@ -1,17 +1,11 @@
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support
-# documentation.
-#
-# https://github.com/microsoft/action-psscriptanalyzer
-# For more information on PSScriptAnalyzer in general, see
-# https://github.com/PowerShell/PSScriptAnalyzer
+# Checks Share Manager like scripts/check.ps1 does, and publishes the release for a version tag.
 
 name: PowerShell quality checks
 
 on:
   push:
     branches: [ "main" ]
+    tags: [ "V*" ]
   pull_request:
     branches: [ "main" ]
   schedule:
@@ -52,6 +46,20 @@ jobs:
           Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck
           Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
           Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Force
+
+      - name: Check that Share_Manager.ps1 matches src/
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Check 2>&1 |
+              Tee-Object -FilePath Debug/test-results/build.log
+          exit $LASTEXITCODE
+
+      - name: Check that the version is the same everywhere
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\set-version.ps1 -Check
+          exit $LASTEXITCODE
 
       - name: Run syntax and quality checks
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -109,6 +117,20 @@ jobs:
               Tee-Object -FilePath Debug/test-results/update-gui.log
           exit $LASTEXITCODE
 
+      - name: Run Fluent GUI smoke test (PowerShell 7.5+)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (-not (Get-Command pwsh.exe -ErrorAction SilentlyContinue)) {
+              Write-Host '[SKIP] PowerShell 7 is not installed on this runner.'
+              exit 0
+          }
+          # The test skips itself when pwsh is older than 7.5 (no WPF ThemeMode).
+          & pwsh.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\Debug\test_fluent_gui.ps1 2>&1 |
+              Tee-Object -FilePath Debug/test-results/fluent-gui.log
+          exit $LASTEXITCODE
+
       - name: Upload test reports and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -118,32 +140,57 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-  build:
-    permissions:
-      contents: read # for actions/checkout to fetch code
-      security-events: write # for github/codeql-action/upload-sarif to upload SARIF results
-      actions: read # only required for a private repository by github/codeql-action/upload-sarif to get the Action run status
-    name: PSScriptAnalyzer
-    runs-on: ubuntu-latest
+  release:
+    # Runs for a pushed version tag such as V2.7.0, after every check passed on that tag.
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/V')
+    needs: [regression-tests]
+    runs-on: windows-latest
     timeout-minutes: 10
+    permissions:
+      contents: write # only this job may create the release
+    defaults:
+      run:
+        shell: powershell
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Run PSScriptAnalyzer
-        uses: microsoft/psscriptanalyzer-action@6b2948b1944407914a58661c49941824d149734f
-        with:
-          # Check https://github.com/microsoft/action-psscriptanalyzer for more info about the options.
-          # The below set up runs PSScriptAnalyzer to your entire repository and runs some basic security rules.
-          path: .
-          recurse: true
-          # Include your own basic security rules. Removing this option will run all the rules
-          includeRule: '"PSAvoidGlobalAliases", "PSAvoidUsingConvertToSecureStringWithPlainText"'
-          output: results.sarif
+      - name: Check tag, version and changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse "$env:TAG^{commit}"
+          git merge-base --is-ancestor $commit origin/main
+          if ($LASTEXITCODE -ne 0) { throw "$env:TAG is not on main. Tag a commit that is on main." }
+          & .\scripts\build.ps1 -Check
+          if ($LASTEXITCODE -ne 0) { throw 'Share_Manager.ps1 does not match src/.' }
+          & .\scripts\set-version.ps1 -Check
+          if ($LASTEXITCODE -ne 0) { throw 'The version is not the same everywhere.' }
+          $match = Select-String -Path .\Share_Manager.ps1 -Pattern "^\`$version\s*=\s*'(\d+\.\d+\.\d+)'" | Select-Object -First 1
+          $version = $match.Matches[0].Groups[1].Value
+          if ($env:TAG -cne "V$version") { throw "Tag $env:TAG does not match the script version $version; expected V$version." }
+          $notes = & .\scripts\set-version.ps1 -Notes
+          if ($LASTEXITCODE -ne 0) { throw 'No release notes.' }
+          # Windows PowerShell writes a BOM with -Encoding UTF8; GitHub files must not have one.
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\notes.md", (($notes -join "`n") + "`n"), $utf8)
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "VERSION=$version`n", $utf8)
 
-      # Upload the SARIF file generated in the previous step
-      - name: Upload SARIF results file
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: results.sarif
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+              Write-Host "Release $env:TAG already exists; its notes and assets are left unchanged."
+              exit 0
+          }
+          # The updater requires exactly one asset named Share_Manager.ps1; GitHub adds its SHA-256 digest.
+          gh release create $env:TAG Share_Manager.ps1 --repo $env:GITHUB_REPOSITORY --verify-tag --latest `
+              --title "Share Manager $env:VERSION" --notes-file "$env:RUNNER_TEMP\notes.md"
+          exit $LASTEXITCODE

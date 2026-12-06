@@ -1,0 +1,61 @@
+[project]
+site_name = "Share Manager"
+site_description = "Map and manage network shares on Windows from a window or the command line."
+site_url = "https://dantdmnl.github.io/Share_Manager/"
+repo_url = "https://github.com/Dantdmnl/Share_Manager"
+repo_name = "Dantdmnl/Share_Manager"
+edit_uri = "edit/main/docs/"
+docs_dir = "docs"
+site_dir = "site"
+copyright = "MIT License - Dantdmnl"
+extra_css = ["stylesheets/docs.css"]
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    { "First steps" = "getting-started.md" },
+    { "Requirements" = "requirements.md" },
+  ] },
+  { "Use Share Manager" = [
+    { "Working with shares" = "shares.md" },
+    { "Credentials" = "credentials.md" },
+    { "The window (GUI)" = "gui.md" },
+    { "Using the CLI" = "cli.md" },
+    { "Preferences" = "preferences.md" },
+    { "Terms explained" = "glossary.md" },
+  ] },
+  { "Maintain" = [
+    { "Backup and restore" = "backup-and-restore.md" },
+    { "Updates" = "updates.md" },
+    { "Troubleshooting" = "troubleshooting.md" },
+    { "Privacy and data" = "privacy.md" },
+    { "Upgrading from older versions" = "migration.md" },
+  ] },
+  { "Contribute" = [
+    { "Development" = "development.md" },
+    { "Releases and CI" = "releases.md" },
+    { "Documentation website" = "documentation.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+font = false
+features = ["navigation.tabs", "navigation.sections", "navigation.top", "navigation.footer", "content.code.copy", "search.highlight"]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "blue"
+accent = "blue"
+toggle.icon = "lucide/moon"
+toggle.name = "Dark mode"
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "blue"
+accent = "blue"
+toggle.icon = "lucide/sun"
+toggle.name = "Light mode"
+
+[project.validation]
+invalid_links = true
+invalid_link_anchors = true

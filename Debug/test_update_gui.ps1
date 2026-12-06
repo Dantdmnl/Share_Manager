@@ -11,7 +11,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $scriptPath = Join-Path $PSScriptRoot '..\Share_Manager.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
-foreach ($name in @('ConvertTo-ShareManagerReleaseInfo', 'Get-ShareManagerScriptVersion', 'Install-ShareManagerUpdate', 'Invoke-ShareManagerUpdateTask')) {
+foreach ($name in @('ConvertTo-ShareManagerReleaseInfo', 'Get-ShareManagerScriptVersion', 'Install-ShareManagerUpdate', 'Invoke-GuiBackgroundTask', 'Enable-GuiFormScaling', 'Invoke-ShareManagerUpdateTask')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }

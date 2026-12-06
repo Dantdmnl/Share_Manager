@@ -235,6 +235,17 @@ finally {
     }
 
     Context "Credential argument boundaries" {
+        It "decrypts the first entry when a username is stored twice" {
+            $first = ConvertTo-SecureString 'first password' -AsPlainText -Force | ConvertFrom-SecureString
+            $second = ConvertTo-SecureString 'second password' -AsPlainText -Force | ConvertFrom-SecureString
+            Mock Import-CredentialStore { [PSCustomObject]@{ Entries = @(
+                [PSCustomObject]@{ Username = 'dup'; Encrypted = $first; EncryptionType = 'DPAPI' }
+                [PSCustomObject]@{ Username = 'dup'; Encrypted = $second; EncryptionType = 'DPAPI' }
+            ) } }.GetNewClosure()
+            $cred = Get-CredentialForShare -Username 'dup'
+            $cred.GetNetworkCredential().Password | Should Be 'first password'
+        }
+
         It "passes separate arguments for manual and generated AutoMap credentials" {
             $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
             $autoMapSource = $sourceAst.Find({
@@ -283,7 +294,6 @@ finally {
             Mock Test-ShareOnline { return $true }
             Mock Invoke-CmdKeyAdd { return [PSCustomObject]@{ ExitCode = 1; Output = 'synthetic failure' } }
             Mock Invoke-CmdKeyDelete { throw 'Must not delete credentials during connect' }
-            Mock Invoke-CmdKeyList { throw 'Must not infer password freshness from username' }
             Mock Invoke-NetUseWithCredential { return [PSCustomObject]@{ ExitCode = 0; Output = '' } }
             Mock Set-MappedDriveLabel { }
             Mock Install-LogonScript { }
@@ -384,28 +394,69 @@ finally {
     }
 
     Context "GUI bulk operation feedback" {
-        It "updates progress while connecting all shares" {
-            $scriptText = Get-Content -Path $script:ScriptPath -Raw
+        BeforeEach {
+            $script:StatusLog = New-Object System.Collections.Generic.List[string]
+            $script:BusyLog = New-Object System.Collections.Generic.List[string]
+            $script:OnStatus = { param([string]$Message, [int]$DurationMs) $null = $DurationMs; $script:StatusLog.Add($Message) }
+            $script:OnBusy = { param([bool]$InProgress, [string]$Message) $null = $Message; $script:BusyLog.Add([string]$InProgress) }
+            $script:GuiShare = [PSCustomObject]@{ Id = '1'; Name = 'NAS'; DriveLetter = 'G'; SharePath = '\\nas\share'; Username = 'user'; Enabled = $true }
+            Mock Invoke-GuiPump { }
+            Mock Get-CredentialForShare { return (New-Object System.Management.Automation.PSCredential('user', (ConvertTo-SecureString 'x' -AsPlainText -Force))) }
+            Mock Get-CachedConfig { return [PSCustomObject]@{ Shares = @() } }
+        }
 
-            $scriptText | Should Match 'Connect All \(\$index/\$shareCount\): mapping'
-            $scriptText | Should Match 'Connect-NetworkShare[\s\S]+-ReturnStatus[\s\S]+-Silent'
-            $scriptText | Should Match 'Set-GuiBulkOperationState -InProgress \$true'
+        It "updates progress and locks the UI while connecting all shares" {
+            Mock Get-ShareConfiguration { return @($script:GuiShare) }
+            Mock Test-ShareConnection { return $false }
+            Mock Connect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Mock Show-GuiMessage { return 'OK' }
+            Invoke-GuiConnectAllShares -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            Assert-MockCalled Connect-NetworkShare -Times 1 -Exactly -Scope It -ParameterFilter { $ReturnStatus -and $Silent -and $DriveLetter -eq 'G' }
+            ($script:StatusLog -join "`n") | Should Match 'Connect All \(1/1\): mapping NAS to G:'
+            ($script:BusyLog -join ',') | Should Be 'True,False'
+            Assert-MockCalled Show-GuiMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Message -match 'Connected: 1' }
         }
 
         It "reports not-mapped disconnect results separately" {
-            $scriptText = Get-Content -Path $script:ScriptPath -Raw
+            $script:SecondShare = [PSCustomObject]@{ Id = '2'; Name = 'Media'; DriveLetter = 'M'; SharePath = '\\nas\media'; Username = 'user'; Enabled = $true }
+            Mock Get-ShareConfiguration { return @($script:GuiShare, $script:SecondShare) }
+            Mock Disconnect-NetworkShare { if ($DriveLetter -eq 'G') { return [PSCustomObject]@{ Success = $true } } return [PSCustomObject]@{ Success = $false; ErrorType = 'NotMapped' } }
+            Mock Show-GuiMessage { return 'Yes' }
+            Invoke-GuiDisconnectAllShares -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            ($script:StatusLog -join "`n") | Should Match 'Disconnect All \(1/2\): disconnecting NAS'
+            $script:StatusLog[$script:StatusLog.Count - 1] | Should Be 'Disconnect All: 1 disconnected, 1 not mapped, 0 failed'
+        }
 
-            $scriptText | Should Match 'Disconnect All \(\$index/\$shareCount\): disconnecting'
-            $scriptText | Should Match '\$disconnectResult\.ErrorType -eq "NotMapped"'
-            $scriptText | Should Match 'not mapped, \$failed failed'
+        It "does not disconnect anything when Disconnect All is not confirmed" {
+            Mock Get-ShareConfiguration { return @($script:GuiShare) }
+            Mock Disconnect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Mock Show-GuiMessage { return 'No' }
+            Invoke-GuiDisconnectAllShares -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            Assert-MockCalled Disconnect-NetworkShare -Times 0 -Exactly -Scope It
+            $script:BusyLog.Count | Should Be 0
         }
 
         It "updates progress for manual GUI connect and disconnect" {
-            $scriptText = Get-Content -Path $script:ScriptPath -Raw
+            Mock Get-ShareConfiguration { return $script:GuiShare }
+            Mock Test-ShareConnection { return $false }
+            Mock Connect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Mock Disconnect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Invoke-GuiConnectShare -ShareId '1' -OnStatus $script:OnStatus
+            Invoke-GuiDisconnectShare -ShareId '1' -OnStatus $script:OnStatus
+            $log = $script:StatusLog -join "`n"
+            $log | Should Match 'Checking connection state for: NAS'
+            $log | Should Match 'Mapping NAS to G:'
+            $log | Should Match 'Connected: NAS'
+            $log | Should Match 'Disconnecting NAS from G:'
+        }
 
-            $scriptText | Should Match 'Checking connection state for: \$shareName'
-            $scriptText | Should Match 'Mapping \$shareName to \$\(\$share\.DriveLetter\):'
-            $scriptText | Should Match 'Disconnecting \$shareName from \$\(\$share\.DriveLetter\):'
+        It "does not connect a disabled share" {
+            $script:GuiShare.Enabled = $false
+            Mock Get-ShareConfiguration { return $script:GuiShare }
+            Mock Connect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Invoke-GuiToggleShareConnection -ShareId '1' -OnStatus $script:OnStatus
+            Assert-MockCalled Connect-NetworkShare -Times 0 -Exactly -Scope It
+            $script:StatusLog[0] | Should Be 'Share is disabled: NAS'
         }
     }
 
@@ -428,12 +479,13 @@ finally {
             $scriptText | Should Match 'Connect-NetworkShare[\s\S]+-ReturnStatus[\s\S]+-Silent'
         }
 
-        It "lets single-share CLI disconnect attempt configured drive letters" {
-            $scriptText = Get-Content -Path $script:ScriptPath -Raw
+        It "lets CLI disconnect attempt configured drive letters without a connection check" {
+            $body = (Get-Command Invoke-CliManageAction).Definition
+            $disconnect = $body.Substring($body.IndexOf('Disconnecting $($share.Name)'))
 
-            $scriptText | Should Match 'Configured Shares:'
-            $scriptText | Should Match 'not detected'
-            $scriptText | Should Match 'Disconnect-NetworkShare -DriveLetter \$share\.DriveLetter -ReturnStatus'
+            $disconnect | Should Match 'Disconnect-NetworkShare -DriveLetter \$share\.DriveLetter -ReturnStatus'
+            $disconnect | Should Match "ErrorType -eq 'NotMapped'"
+            $disconnect | Should Not Match 'Test-ShareConnection'
         }
     }
 
@@ -1357,6 +1409,691 @@ finally {
             Mock Write-Host { }
             Update-ShareManager
             Assert-MockCalled Invoke-ShareManagerUpdateTask -Times 0 -Exactly -Scope It -ParameterFilter { $Operation -eq 'Install' }
+        }
+
+        It "starts the post-update run hidden with -PostUpdate and reports its exit code" {
+            $script:PostUpdateExit = 0
+            Mock Start-HiddenProcess {
+                $process = [PSCustomObject]@{ ExitCode = $script:PostUpdateExit }
+                $process | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Milliseconds) $null = $Milliseconds; return $true }
+                return $process
+            }
+            (Invoke-ShareManagerPostUpdate -ScriptPath 'C:\Tools\Share_Manager.ps1') | Should Be $true
+            Assert-MockCalled Start-HiddenProcess -Times 1 -Exactly -Scope It -ParameterFilter {
+                $ArgumentList -match '-PostUpdate' -and $ArgumentList -notmatch '-StartupMode' -and
+                $ArgumentList -notmatch '-STA(\s|$)' -and $ArgumentList -match '-File "C:\\Tools\\Share_Manager.ps1"'
+            }
+            $script:PostUpdateExit = 1
+            (Invoke-ShareManagerPostUpdate -ScriptPath 'C:\Tools\Share_Manager.ps1') | Should Be $false
+        }
+
+        It "refreshes generated files with the new script after installing, and restarts only when asked" {
+            Mock Invoke-ShareManagerUpdateTask { return [PSCustomObject]@{ Version = '99.0.0'; ReleaseUrl = 'https://github.com/Dantdmnl/Share_Manager/releases' } } -ParameterFilter { $Operation -eq 'Check' }
+            Mock Invoke-ShareManagerUpdateTask { return [PSCustomObject]@{ Version = '99.0.0'; BackupPath = 'backup.bak' } } -ParameterFilter { $Operation -eq 'Install' }
+            Mock Invoke-ShareManagerPostUpdate { return $true }
+            Mock Restart-ShareManagerGui { }
+            Mock Show-GuiMessage { if ($YesText -eq 'Install') { return 'Yes' } return 'No' }
+            Update-ShareManager -UseGUI
+            Assert-MockCalled Invoke-ShareManagerPostUpdate -Times 1 -Exactly -Scope It
+            Assert-MockCalled Restart-ShareManagerGui -Times 0 -Exactly -Scope It
+
+            Mock Show-GuiMessage { return 'Yes' }
+            Update-ShareManager -UseGUI
+            Assert-MockCalled Restart-ShareManagerGui -Times 1 -Exactly -Scope It
+        }
+
+        It "refreshes the AutoMap logon script in post-update mode only with persistent mapping" {
+            Mock Install-LogonScript { }
+            Mock Get-PreferenceValue { return $true } -ParameterFilter { $Name -eq 'PersistentMapping' }
+            Invoke-ShareManagerPostUpdateTask
+            Mock Get-PreferenceValue { return $false } -ParameterFilter { $Name -eq 'PersistentMapping' }
+            Invoke-ShareManagerPostUpdateTask
+            Assert-MockCalled Install-LogonScript -Times 1 -Exactly -Scope It -ParameterFilter { $Silent }
+        }
+    }
+
+    Context "Modern interface host" {
+        It "uses the Fluent interface in PowerShell 7.5+ with the Modern theme" {
+            Get-GuiHostPlan -Theme Modern -Edition Core -HostVersion ([version]'7.5.0') -WindowsBuild 22631 | Should Be 'Fluent'
+            Get-GuiHostPlan -Theme Modern -Edition Core -HostVersion ([version]'7.6.1') -WindowsBuild 19045 | Should Be 'Fluent'
+        }
+
+        It "keeps the Classic theme and old Windows builds on the standard interface" {
+            Get-GuiHostPlan -Theme Classic -Edition Core -HostVersion ([version]'7.6.0') -WindowsBuild 22631 | Should Be 'Standard'
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 17134 | Should Be 'Standard'
+        }
+
+        It "moves to an installed PowerShell 7.5+ unless host switching is disabled" {
+            $pwsh = [PSCustomObject]@{ Path = 'C:\Program Files\PowerShell\7\pwsh.exe'; Version = [version]'7.6.0' }
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 -PowerShell7 $pwsh | Should Be 'Relaunch'
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 -PowerShell7 $pwsh -NoHostSwitch | Should Be 'Standard'
+        }
+
+        It "explains winget exit codes, including negative HRESULTs" {
+            Get-WingetExitDescription -ExitCode 0 | Should Match '0x00000000'
+            Get-WingetExitDescription -ExitCode -1978335135 | Should Match 'already installed.*0x8A150061'
+            Get-WingetExitDescription -ExitCode -1978334967 | Should Match 'restart'
+            Get-WingetExitDescription -ExitCode 1602 | Should Match 'cancelled'
+            Get-WingetExitDescription -ExitCode $null | Should Match 'did not report'
+        }
+
+        It "reports PowerShell 7 as installed when it is found despite a winget error code" {
+            Mock Get-Command { [PSCustomObject]@{ Source = 'C:\winget.exe' } } -ParameterFilter { $Name -eq 'winget.exe' }
+            Mock Invoke-GuiBackgroundTask { -1978335135 }
+            Mock Wait-PowerShell7Installation { [PSCustomObject]@{ Path = 'C:\Program Files\PowerShell\7\pwsh.exe'; Version = [version]'7.6.1' } }
+            Mock Get-PowerShell7RegisteredLocations { @('C:\Program Files\PowerShell\7\') }
+            $result = Install-PowerShell7
+            $result.Success | Should Be $true
+            $result.Message | Should Match '7\.6\.1'
+        }
+
+        It "explains why PowerShell 7 is missing after installing" {
+            Mock Get-Command { [PSCustomObject]@{ Source = 'C:\winget.exe' } } -ParameterFilter { $Name -eq 'winget.exe' }
+            Mock Invoke-GuiBackgroundTask { 1602 }
+            Mock Wait-PowerShell7Installation { $null }
+            Mock Get-PowerShell7RegisteredLocations { @() }
+            $result = Install-PowerShell7
+            $result.Success | Should Be $false
+            $result.Message | Should Match 'cancelled'
+        }
+
+        It "reads registered PowerShell 7 folders without failing" {
+            { @(Get-PowerShell7RegisteredLocations) } | Should Not Throw
+        }
+
+        It "opens the Fluent first-setup window while the Fluent interface is active" {
+            $script:GuiFlavor = 'Fluent'
+            try {
+                Mock Show-FluentFirstRunChoice { [PSCustomObject]@{ Action = 'Finish'; ShareId = $null } }
+                (Show-FirstRunChoiceGUI -Preferences ([PSCustomObject]@{ PreferredMode = 'GUI'; Theme = 'Modern' })).Action | Should Be 'Finish'
+                Assert-MockCalled Show-FluentFirstRunChoice -Times 1 -Exactly -Scope It
+            } finally { $script:GuiFlavor = $null }
+        }
+
+        It "keeps Modern on the standard interface when the Windows 11 style is turned off" {
+            $pwsh = [PSCustomObject]@{ Path = 'C:\Program Files\PowerShell\7\pwsh.exe'; Version = [version]'7.6.0' }
+            Get-GuiHostPlan -Theme Modern -Edition Core -HostVersion ([version]'7.6.0') -WindowsBuild 22631 -FluentStyle $false | Should Be 'Standard'
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 -PowerShell7 $pwsh -FluentStyle $false | Should Be 'Standard'
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 -FluentStyle $false | Should Be 'Standard'
+        }
+
+        It "offers to install or update PowerShell 7 until the offer is declined" {
+            $old = [PSCustomObject]@{ Path = 'C:\Program Files\PowerShell\7\pwsh.exe'; Version = [version]'7.4.6' }
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 | Should Be 'OfferInstall'
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 -PowerShell7 $old | Should Be 'OfferUpgrade'
+            Get-GuiHostPlan -Theme Modern -Edition Core -HostVersion ([version]'7.4.6') -WindowsBuild 22631 -PowerShell7 $old | Should Be 'OfferUpgrade'
+            Get-GuiHostPlan -Theme Modern -Edition Desktop -HostVersion ([version]'5.1') -WindowsBuild 22631 -PromptState Declined | Should Be 'Standard'
+        }
+
+        It "reads stable PowerShell versions and ignores previews" {
+            ConvertTo-PowerShellReleaseVersion -ProductVersion '7.5.2 SHA: 0123abcd' | Should Be ([version]'7.5.2')
+            ConvertTo-PowerShellReleaseVersion -ProductVersion '7.6.0' | Should Be ([version]'7.6.0')
+            ConvertTo-PowerShellReleaseVersion -ProductVersion '7.6.0-preview.4 SHA: 0123abcd' | Should BeNullOrEmpty
+            ConvertTo-PowerShellReleaseVersion -ProductVersion '' | Should BeNullOrEmpty
+        }
+
+        It "builds launch arguments for the GUI, the CLI and post-update runs" {
+            $gui = Get-ShareManagerLaunchArguments -Mode GUI -ScriptPath 'C:\My Tools\Share_Manager.ps1' -NoHostSwitch
+            $gui | Should Match '-STA(\s|$)'
+            $gui | Should Match '-File "C:\\My Tools\\Share_Manager.ps1"'
+            $gui | Should Match '-StartupMode GUI'
+            $gui | Should Match '-NoHostSwitch'
+            $cli = Get-ShareManagerLaunchArguments -Mode CLI -ScriptPath 'C:\Share_Manager.ps1'
+            $cli | Should Not Match '-STA(\s|$)'
+            $cli | Should Match '-StartupMode CLI'
+        }
+
+        It "does not offer PowerShell 7 before setup finishes" {
+            Mock Get-PreferenceValue { return $Default }
+            Mock Get-PowerShell7Installation { return $null }
+            Mock Get-WindowsBuildNumber { return 22631 }
+            Mock Show-PowerShell7Offer { return 'Install' }
+            Resolve-GuiHost -Theme Modern | Should Be 'Standard'
+            Assert-MockCalled Show-PowerShell7Offer -Times 0 -Exactly -Scope It
+        }
+
+        It "remembers a declined PowerShell 7 offer" {
+            Mock Get-PreferenceValue { if ($Name -eq 'Theme') { return 'Modern' } return $Default }
+            Mock Get-PowerShell7Installation { return $null }
+            Mock Get-WindowsBuildNumber { return 22631 }
+            Mock Set-GuiVisualStyle { }
+            Mock Show-PowerShell7Offer { return 'Decline' }
+            Mock Set-PreferenceValue { return $true }
+            Mock Install-PowerShell7 { }
+            Resolve-GuiHost -AllowOffer | Should Be 'Standard'
+            Assert-MockCalled Set-PreferenceValue -Times 1 -Exactly -Scope It -ParameterFilter { $Name -eq 'PowerShell7Prompt' -and $Value -eq 'Declined' }
+            Assert-MockCalled Install-PowerShell7 -Times 0 -Exactly -Scope It
+        }
+
+        It "installs PowerShell 7 after consent and reopens the GUI in it" {
+            $script:PwshLookups = 0
+            Mock Get-PreferenceValue { if ($Name -eq 'Theme') { return 'Modern' } return $Default }
+            Mock Get-PowerShell7Installation {
+                $script:PwshLookups++
+                if ($script:PwshLookups -gt 1) { return [PSCustomObject]@{ Path = 'C:\pwsh\pwsh.exe'; Version = [version]'7.6.0' } }
+                return $null
+            }
+            Mock Get-WindowsBuildNumber { return 22631 }
+            Mock Set-GuiVisualStyle { }
+            Mock Show-PowerShell7Offer { return 'Install' }
+            Mock Invoke-PowerShell7Setup { return $true }
+            Mock Show-GuiMessage { return 'OK' }
+            Mock Start-ShareManagerProcess { }
+            Mock Write-Host { }
+            Resolve-GuiHost -AllowOffer | Should Be 'Relaunched'
+            Assert-MockCalled Start-ShareManagerProcess -Times 1 -Exactly -Scope It -ParameterFilter { $Mode -eq 'GUI' -and $HostPath -eq 'C:\pwsh\pwsh.exe' -and $NoHostSwitch }
+        }
+
+        It "stops before setup when the GUI moves to PowerShell 7" {
+            Mock Resolve-GuiHost { return 'Relaunched' }
+            Mock Initialize-Config-GUI { return $true }
+            Mock Show-GUI { }
+            Mock Start-GuiRunner { }
+            Start-GuiMode -NeedsSetup $true
+            Assert-MockCalled Initialize-Config-GUI -Times 0 -Exactly -Scope It
+            Assert-MockCalled Show-GUI -Times 0 -Exactly -Scope It
+        }
+
+        It "runs setup, then the standard GUI, when PowerShell 7 is not used" {
+            Mock Resolve-GuiHost { return 'Standard' }
+            Mock Initialize-Config-GUI { return $true }
+            Mock Get-PreferenceValue { return $Default }
+            Mock Show-GUI { }
+            Mock Start-GuiRunner { }
+            Start-GuiMode -NeedsSetup $true
+            Assert-MockCalled Initialize-Config-GUI -Times 1 -Exactly -Scope It
+            Assert-MockCalled Resolve-GuiHost -Times 1 -Exactly -Scope It -ParameterFilter { $AllowOffer }
+            Assert-MockCalled Show-GUI -Times 1 -Exactly -Scope It
+            $script:GuiFlavor | Should Be 'WinForms'
+        }
+    }
+
+    Context "Share list rows" {
+        BeforeEach {
+            $script:RowShares = @(
+                [PSCustomObject]@{ Id = '1'; Name = 'NAS backup'; SharePath = '\\nas\backup'; DriveLetter = 'G'; Enabled = $true; IsFavorite = $true; Category = 'Backups'; Description = 'Nightly'; LastConnected = $null; ConnectionCount = 3 }
+                [PSCustomObject]@{ Id = '2'; Name = 'Media'; SharePath = '\\nas\media'; DriveLetter = 'N'; Enabled = $true; IsFavorite = $false; Category = 'Media'; Description = '' }
+                [PSCustomObject]@{ Id = '3'; Name = 'Archive'; SharePath = '\\old\archive'; DriveLetter = 'Z'; Enabled = $false; Category = '' }
+            )
+            $script:Rows = @(
+                ConvertTo-GuiShareRow -Share $script:RowShares[0] -IsConnected $true
+                ConvertTo-GuiShareRow -Share $script:RowShares[1] -IsConnected $false
+                ConvertTo-GuiShareRow -Share $script:RowShares[2] -IsConnected $true
+            )
+        }
+
+        It "derives state, status text, category and dimming" {
+            $script:Rows[0].State | Should Be 'Connected'
+            $script:Rows[0].Drive | Should Be 'G:'
+            $script:Rows[0].ToolTip | Should Match 'Connections: 3'
+            $script:Rows[1].State | Should Be 'Disconnected'
+            $script:Rows[1].StatusText | Should Be 'Not connected'
+            $script:Rows[2].State | Should Be 'Disabled'
+            $script:Rows[2].StatusText | Should Be 'Disabled, connected'
+            $script:Rows[2].Category | Should Be 'General'
+            $script:Rows[2].IsFavorite | Should Be $false
+            ($script:Rows[2].RowOpacity -lt 1) | Should Be $true
+        }
+
+        It "filters by category, favorites and search text" {
+            @(Select-GuiShareRows -Rows $script:Rows -Category 'Media').Count | Should Be 1
+            $favorites = @(Select-GuiShareRows -Rows $script:Rows -FavoritesOnly $true)
+            $favorites.Count | Should Be 1
+            $favorites[0].Name | Should Be 'NAS backup'
+            $found = @(Select-GuiShareRows -Rows $script:Rows -SearchText 'NIGHTLY')
+            $found.Count | Should Be 1
+            $found[0].Name | Should Be 'NAS backup'
+            @(Select-GuiShareRows -Rows $script:Rows -SearchText 'z:')[0].Name | Should Be 'Archive'
+            @(Select-GuiShareRows -Rows $script:Rows -SearchText '  ').Count | Should Be 3
+            @(Select-GuiShareRows -Rows $script:Rows -Category 'Work').Count | Should Be 0
+        }
+
+        It "sorts by status as connected, not connected, then disabled" {
+            (@(Get-SortedGuiShareRows -Rows $script:Rows -Column State) | ForEach-Object { $_.Name }) -join ',' | Should Be 'NAS backup,Media,Archive'
+            (@(Get-SortedGuiShareRows -Rows $script:Rows -Column Name) | ForEach-Object { $_.Name }) -join ',' | Should Be 'Archive,Media,NAS backup'
+            (@(Get-SortedGuiShareRows -Rows $script:Rows -Column Drive -Descending $true) | ForEach-Object { $_.Name }) -join ',' | Should Be 'Archive,Media,NAS backup'
+        }
+
+        It "shows Checking until a share's connection state is known" {
+            $row = ConvertTo-GuiShareRow -Share $script:RowShares[1] -IsConnected $null
+            $row.State | Should Be 'Checking'
+            $row.StatusText | Should Be 'Checking...'
+            $row.IsConnected | Should Be $false
+            (ConvertTo-GuiShareRow -Share $script:RowShares[2] -IsConnected $null).State | Should Be 'Disabled'
+        }
+    }
+
+    Context "Reconnect dropped drives" {
+        BeforeEach {
+            $script:KeepShares = @(
+                [PSCustomObject]@{ Id = 'a'; Name = 'NAS'; DriveLetter = 'G'; SharePath = '\\nas\g'; Enabled = $true; Username = 'u' }
+                [PSCustomObject]@{ Id = 'b'; Name = 'Off'; DriveLetter = 'K'; SharePath = '\\nas\k'; Enabled = $false; Username = 'u' }
+                [PSCustomObject]@{ Id = 'c'; Name = 'Media'; DriveLetter = 'M'; SharePath = '\\nas\m'; Enabled = $true; Username = 'u' }
+            )
+            Mock Get-ShareConfiguration { $script:KeepShares }
+            Mock Get-CredentialForShare { New-Object System.Management.Automation.PSCredential('u', (ConvertTo-SecureString 'x' -AsPlainText -Force)) }
+            $script:GuiKeepConnectedPending = @()
+        }
+
+        It "only picks enabled shares that were connected and dropped" {
+            $previous = @{ G = $true; K = $true; M = $false }
+            $current = @{ G = $false; K = $false; M = $false }
+            $picked = @(Get-GuiReconnectCandidates -Previous $previous -Current $current -Shares $script:KeepShares)
+            $picked.Count | Should Be 1
+            $picked[0].DriveLetter | Should Be 'G'
+            @(Get-GuiReconnectCandidates -Previous $null -Current $current -Shares $script:KeepShares).Count | Should Be 0
+        }
+
+        It "reconnects quietly and records the new state" {
+            Mock Connect-GuiNetworkShare { [PSCustomObject]@{ Success = $true } }
+            Mock Show-GuiMessage { 'OK' }
+            $current = @{ G = $false; M = $false }
+            $result = Invoke-GuiReconnectDropped -Previous @{ G = $true; M = $false } -Current $current
+            $result.Reconnected | Should Be 1
+            $current['G'] | Should Be $true
+            Assert-MockCalled Connect-GuiNetworkShare -Times 1 -Exactly -Scope It -ParameterFilter { $DriveLetter -eq 'G' }
+            Assert-MockCalled Show-GuiMessage -Times 0 -Exactly -Scope It
+        }
+
+        It "keeps trying a drive that is still unavailable" {
+            Mock Connect-GuiNetworkShare { [PSCustomObject]@{ Success = $false; ErrorMessage = 'offline' } }
+            $states = @{ G = $true; M = $false }
+            $first = Invoke-GuiKeepConnectedCheck -Previous $states -Refresh { @{ G = $false; M = $false } }
+            $first.Reconnected | Should Be 0
+            @($script:GuiKeepConnectedPending) | Should Be @('G')
+            # The next check starts from "disconnected", but G is still wanted.
+            Mock Connect-GuiNetworkShare { [PSCustomObject]@{ Success = $true } }
+            $second = Invoke-GuiKeepConnectedCheck -Previous @{ G = $false; M = $false } -Refresh { @{ G = $false; M = $false } }
+            $second.Reconnected | Should Be 1
+            @($script:GuiKeepConnectedPending).Count | Should Be 0
+        }
+
+        It "skips shares without a saved password" {
+            Mock Get-CredentialForShare { $null }
+            Mock Connect-GuiNetworkShare { [PSCustomObject]@{ Success = $true } }
+            $result = Invoke-GuiReconnectDropped -Previous @{ G = $true } -Current @{ G = $false }
+            $result.Reconnected | Should Be 0
+            Assert-MockCalled Connect-GuiNetworkShare -Times 0 -Exactly -Scope It
+        }
+
+        It "drops the settings that never had an effect" {
+            $defaults = (New-DefaultSharesConfig).Preferences
+            $defaults.PSObject.Properties['AutoReconnect'] | Should BeNullOrEmpty
+            $defaults.PSObject.Properties['ReconnectInterval'] | Should BeNullOrEmpty
+            $defaults.KeepConnected | Should Be $false
+        }
+    }
+
+    Context "CLI settings menus" {
+        BeforeEach {
+            $script:MenuKeys = New-Object System.Collections.Queue
+            $script:PromptAnswers = New-Object System.Collections.Queue
+            $script:SavedPrefs = @{}
+            Mock Clear-Host { }
+            Mock Write-Host { }
+            Mock Read-CliMenuKey { if ($script:MenuKeys.Count) { $script:MenuKeys.Dequeue() } else { 'B' } }
+            Mock Read-CliPrompt { if ($script:PromptAnswers.Count) { $script:PromptAnswers.Dequeue() } else { '' } }
+            Mock Wait-CliKeyPress { }
+            Mock Get-DesktopShortcutStatus { [PSCustomObject]@{ State = 'Missing' } }
+            Mock Get-DesktopShortcutView { [PSCustomObject]@{ ButtonText = 'Create'; Text = 'No shortcut'; Action = 'Create' } }
+            Mock Get-PreferenceValue {
+                if ($script:SavedPrefs.ContainsKey($Name)) { return $script:SavedPrefs[$Name] }
+                return $Default
+            }
+            Mock Set-PreferenceValue { $script:SavedPrefs[$Name] = $Value; $true }
+        }
+
+        It "toggles keep connected with one key and returns on Back" {
+            $script:MenuKeys.Enqueue('2'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            $script:SavedPrefs['KeepConnected'] | Should Be $true
+            Assert-MockCalled Read-CliMenuKey -Times 2 -Exactly -Scope It
+        }
+
+        It "cycles the startup mode" {
+            $script:SavedPrefs['PreferredMode'] = 'GUI'
+            $script:MenuKeys.Enqueue('7'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            $script:SavedPrefs['PreferredMode'] | Should Be 'Prompt'
+        }
+
+        It "keeps a timeout when the number is out of range or empty" {
+            $script:MenuKeys.Enqueue('5'); $script:MenuKeys.Enqueue('6'); $script:MenuKeys.Enqueue('B')
+            $script:PromptAnswers.Enqueue('99'); $script:PromptAnswers.Enqueue('7'); $script:PromptAnswers.Enqueue('')
+            Set-CliPreferences
+            $script:SavedPrefs['UncProbeTimeoutSeconds'] | Should Be 7
+            $script:SavedPrefs.ContainsKey('NetUseTimeoutSeconds') | Should Be $false
+        }
+
+        It "installs the logon script only when reconnect at logon is switched on" {
+            Mock Install-LogonScript { }
+            Mock Remove-LogonScript { }
+            $script:MenuKeys.Enqueue('1'); $script:MenuKeys.Enqueue('1'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            Assert-MockCalled Install-LogonScript -Times 1 -Exactly -Scope It
+            Assert-MockCalled Remove-LogonScript -Times 1 -Exactly -Scope It
+            $script:SavedPrefs['PersistentMapping'] | Should Be $false
+        }
+
+        It "removes a credential only after confirmation" {
+            Mock Get-AllCredentials { @([PSCustomObject]@{ Username = 'bob' }, [PSCustomObject]@{ Username = 'alice' }) }
+            Mock Get-ShareConfiguration { @() }
+            Mock Remove-Credential { }
+            $script:MenuKeys.Enqueue('R'); $script:MenuKeys.Enqueue('R'); $script:MenuKeys.Enqueue('B')
+            $script:PromptAnswers.Enqueue('1'); $script:PromptAnswers.Enqueue('n')
+            $script:PromptAnswers.Enqueue('2'); $script:PromptAnswers.Enqueue('y')
+            Update-CliCredentialsMenu
+            # Sorted list: 1 = alice, 2 = bob.
+            Assert-MockCalled Remove-Credential -Times 1 -Exactly -Scope It -ParameterFilter { $Username -eq 'bob' }
+        }
+
+        It "returns to the menu when password entry is cancelled" {
+            Mock Get-AllCredentials { @() }
+            Mock Get-ShareConfiguration { @() }
+            Mock Save-Credential { }
+            Mock Read-Password { throw [System.OperationCanceledException]::new('Esc') }
+            $script:MenuKeys.Enqueue('A'); $script:MenuKeys.Enqueue('B')
+            $script:PromptAnswers.Enqueue('bob')
+            { Update-CliCredentialsMenu } | Should Not Throw
+            Assert-MockCalled Save-Credential -Times 0 -Exactly -Scope It
+            Assert-MockCalled Read-CliMenuKey -Times 2 -Exactly -Scope It
+        }
+
+        It "no longer uses the Visual Basic input box" {
+            $source = Get-Content -LiteralPath $script:ScriptPath -Raw
+            $source -match 'Microsoft\.VisualBasic' | Should Be $false
+        }
+    }
+
+    Context "Legacy credential storage" {
+        BeforeEach {
+            foreach ($file in @($credentialsStorePath, $keyPath, $credentialPath, "$credentialPath.v1.backup") + @(Get-ChildItem -LiteralPath $baseFolder -Filter 'creds_backup_*.json' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) {
+                if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+            }
+            $script:LegacyKey = [byte[]](1..32)
+            $script:AesSecret = { param($Text) ConvertTo-SecureString $Text -AsPlainText -Force | ConvertFrom-SecureString -Key $script:LegacyKey }
+            $script:ReadPassword = { param($User) (Get-CredentialForShare -Username $User).GetNetworkCredential().Password }
+        }
+
+        It "does nothing when no legacy files exist" {
+            Invoke-CredentialStorageMigration | Should BeNullOrEmpty
+        }
+
+        It "converts AES entries in the store and in backups, then removes key.bin" {
+            [IO.File]::WriteAllBytes($keyPath, $script:LegacyKey)
+            $store = [PSCustomObject]@{ Entries = @(
+                [PSCustomObject]@{ Username = 'aes-user'; Encrypted = (& $script:AesSecret 'aes pass') }
+                [PSCustomObject]@{ Username = 'dpapi-user'; Encrypted = (ConvertTo-SecureString 'dpapi pass' -AsPlainText -Force | ConvertFrom-SecureString); EncryptionType = 'DPAPI' }
+            ) }
+            $store | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $credentialsStorePath -Encoding UTF8
+            $backup = Join-Path $baseFolder 'creds_backup_2020-01-01_000000.json'
+            [PSCustomObject]@{ Entries = @([PSCustomObject]@{ Username = 'old-backup'; Encrypted = (& $script:AesSecret 'backup pass'); EncryptionType = 'AES' }) } |
+                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $backup -Encoding UTF8
+
+            $summary = Invoke-CredentialStorageMigration
+            $summary.Converted | Should Be 2
+            $summary.Unreadable | Should Be 0
+            Test-Path -LiteralPath $keyPath | Should Be $false
+            & $script:ReadPassword 'aes-user' | Should Be 'aes pass'
+            & $script:ReadPassword 'dpapi-user' | Should Be 'dpapi pass'
+            @((Get-Content -LiteralPath $backup -Raw | ConvertFrom-Json).Entries)[0].EncryptionType | Should Be 'DPAPI'
+        }
+
+        It "recovers the password the 2.0 upgrade left in cred.txt.v1.backup" {
+            [IO.File]::WriteAllBytes($keyPath, $script:LegacyKey)
+            Set-Content -LiteralPath "$credentialPath.v1.backup" -Value @('legacy-user', (& $script:AesSecret 'legacy pass')) -Encoding UTF8
+            [PSCustomObject]@{ Entries = @() } | ConvertTo-Json | Set-Content -LiteralPath $credentialsStorePath -Encoding UTF8
+
+            $summary = Invoke-CredentialStorageMigration
+            $summary.Recovered | Should Be 1
+            & $script:ReadPassword 'legacy-user' | Should Be 'legacy pass'
+            Test-Path -LiteralPath "$credentialPath.v1.backup" | Should Be $false
+            Test-Path -LiteralPath $keyPath | Should Be $false
+        }
+
+        It "keeps key.bin when an entry cannot be converted" {
+            [IO.File]::WriteAllBytes($keyPath, $script:LegacyKey)
+            [PSCustomObject]@{ Entries = @([PSCustomObject]@{ Username = 'broken'; Encrypted = 'not-a-secret'; EncryptionType = 'AES' }) } |
+                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $credentialsStorePath -Encoding UTF8
+            $summary = Invoke-CredentialStorageMigration
+            $summary.Unreadable | Should Be 1
+            Test-Path -LiteralPath $keyPath | Should Be $true
+        }
+
+        It "warns about pre-2.0 passwords in an imported backup once key.bin is gone" {
+            $import = Join-Path $baseFolder 'old-export.json'
+            [PSCustomObject]@{ Entries = @([PSCustomObject]@{ Username = 'gone'; Encrypted = (& $script:AesSecret 'x'); EncryptionType = 'AES' }) } |
+                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $import -Encoding UTF8
+            Mock Write-Host { }
+            Mock Show-GuiMessage { 'OK' }
+            $previousUseGui = $script:UseGUI
+            try {
+                $script:UseGUI = $false
+                Import-Credentials -ImportPath $import
+                Assert-MockCalled Write-Host -Scope It -ParameterFilter { "$Object" -match 'before version 2\.0' }
+                $script:UseGUI = $true
+                Import-Credentials -ImportPath $import
+                Assert-MockCalled Show-GuiMessage -Scope It -ParameterFilter { $Message -match 'before version 2\.0' }
+            } finally { $script:UseGUI = $previousUseGui }
+            Remove-Item -LiteralPath $import -Force
+        }
+    }
+
+    Context "Desktop shortcut" {
+        BeforeEach {
+            $script:LinkDir = Join-Path ([IO.Path]::GetTempPath()) ('smlnk_' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $script:LinkDir | Out-Null
+            $script:LinkPath = Join-Path $script:LinkDir 'Share Manager.lnk'
+            $script:CopyA = Join-Path $script:LinkDir 'A\Share_Manager.ps1'
+            $script:CopyB = Join-Path $script:LinkDir 'B\Share_Manager.ps1'
+            foreach ($copy in $script:CopyA, $script:CopyB) { New-Item -ItemType File -Path $copy -Force | Out-Null }
+        }
+        AfterEach { Remove-Item -LiteralPath $script:LinkDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+        It "reads the script path from shortcut arguments" {
+            Get-ShortcutScriptPath -Arguments '-NoProfile -ExecutionPolicy Bypass -File "C:\My Tools\Share_Manager.ps1"' | Should Be 'C:\My Tools\Share_Manager.ps1'
+            Get-ShortcutScriptPath -Arguments '-File C:\Tools\Share_Manager.ps1 -StartupMode GUI' | Should Be 'C:\Tools\Share_Manager.ps1'
+            Get-ShortcutScriptPath -Arguments '-NoProfile' | Should BeNullOrEmpty
+        }
+
+        It "creates a shortcut that opens this copy and reports it as current" {
+            (Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA).State | Should Be 'Missing'
+            Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA | Should Be $true
+            $status = Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA
+            $status.State | Should Be 'Current'
+            $status.TargetScript | Should Be $script:CopyA
+            (Get-DesktopShortcutView -Status $status).Action | Should Be 'Remove'
+        }
+
+        It "tells another existing copy apart from a moved one" {
+            [void](Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA)
+            $other = Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyB
+            $other.State | Should Be 'Other'
+            (Get-DesktopShortcutView -Status $other).Action | Should Be 'Update'
+            Remove-Item -LiteralPath $script:CopyA -Force
+            $broken = Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyB
+            $broken.State | Should Be 'Broken'
+            (Get-DesktopShortcutView -Status $broken).Text | Should Match ([regex]::Escape($script:CopyA))
+            Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyB | Should Be $true
+            (Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyB).State | Should Be 'Current'
+        }
+
+        It "removes the shortcut" {
+            [void](Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA)
+            Remove-DesktopShortcut -ShortcutPath $script:LinkPath | Should Be $true
+            Test-Path -LiteralPath $script:LinkPath | Should Be $false
+        }
+
+        It "opens PowerShell 7.5+ when installed, whatever the theme" {
+            Mock Get-PreferenceValue { 'Classic' } -ParameterFilter { $Name -eq 'Theme' }
+            Mock Get-PowerShell7Installation { [PSCustomObject]@{ Path = 'C:\pwsh\pwsh.exe'; Version = [version]'7.5.1' } }
+            Get-DesktopShortcutHostPath | Should Be 'C:\pwsh\pwsh.exe'
+            Mock Get-PowerShell7Installation { [PSCustomObject]@{ Path = 'C:\pwsh\pwsh.exe'; Version = [version]'7.4.6' } }
+            Get-DesktopShortcutHostPath | Should Match 'WindowsPowerShell\\v1\.0\\powershell\.exe$'
+            Mock Get-PowerShell7Installation { $null }
+            Get-DesktopShortcutHostPath | Should Match 'WindowsPowerShell\\v1\.0\\powershell\.exe$'
+        }
+
+        It "offers to create a shortcut when there is none" {
+            $view = Get-DesktopShortcutView -Status ([PSCustomObject]@{ State = 'Missing'; TargetScript = $null })
+            $view.Action | Should Be 'Create'
+            $view.ButtonText | Should Be 'Create'
+        }
+    }
+
+    Context "Share editor logic" {
+        BeforeEach {
+            $script:EditorShares = @(
+                [PSCustomObject]@{ Id = 'a'; Name = 'NAS backup'; SharePath = '\\nas\backup'; DriveLetter = 'G'; Enabled = $true; Username = 'ruben' }
+                [PSCustomObject]@{ Id = 'b'; Name = 'Old archive'; SharePath = '\\old\archive'; DriveLetter = 'K'; Enabled = $false; Username = 'ruben' }
+            )
+            Mock Import-AllShares { return [PSCustomObject]@{ Shares = $script:EditorShares } }
+            Mock Get-ShareConfiguration { if ($ShareId) { return @($script:EditorShares | Where-Object { $_.Id -eq $ShareId })[0] } return $script:EditorShares }
+            Mock Show-GuiMessage { return 'Yes' }
+            Mock Resolve-GuiUncPathInput { return $Path }
+            $used = @([System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() })
+            $script:FreeLetter = @([char[]](77..90) | ForEach-Object { [string]$_ } | Where-Object { $_ -notin $used -and $_ -notin @('G', 'K') })[0]
+        }
+
+        It "names the first missing or invalid field" {
+            (Test-GuiShareInput -Name ' ' -Path '\\nas\x' -DriveLetter 'Z' -Username 'u').Field | Should Be 'Name'
+            (Test-GuiShareInput -Name 'X' -Path '' -DriveLetter 'Z' -Username 'u').Field | Should Be 'Path'
+            (Test-GuiShareInput -Name 'X' -Path '\\nas\x' -DriveLetter '' -Username 'u').Field | Should Be 'Drive'
+            (Test-GuiShareInput -Name 'X' -Path '\\nas\x' -DriveLetter $script:FreeLetter -Username '').Field | Should Be 'Username'
+        }
+
+        It "rejects drive letters and paths that another share already uses when adding" {
+            $drive = Test-GuiShareInput -Mode Add -Name 'X' -Path '\\nas\other' -DriveLetter 'k' -Username 'u'
+            $drive.Field | Should Be 'Drive'
+            $drive.Error | Should Match 'Old archive'
+            $path = Test-GuiShareInput -Mode Add -Name 'X' -Path '\\nas\backup' -DriveLetter $script:FreeLetter -Username 'u'
+            $path.Field | Should Be 'Path'
+            $path.Error | Should Match 'NAS backup'
+        }
+
+        It "only treats enabled shares as drive conflicts when editing" {
+            (Test-GuiShareInput -Mode Edit -ShareId 'x' -Name 'X' -Path '\\nas\y' -DriveLetter 'K' -Username 'u').Error | Should BeNullOrEmpty
+            (Test-GuiShareInput -Mode Edit -ShareId 'x' -Name 'X' -Path '\\nas\y' -DriveLetter 'G' -Username 'u').Field | Should Be 'Drive'
+            (Test-GuiShareInput -Mode Edit -ShareId 'a' -Name 'X' -Path '\\nas\backup' -DriveLetter 'G' -Username 'u').Error | Should BeNullOrEmpty
+        }
+
+        It "returns the resolved path, or Cancelled when a path correction is declined" {
+            $ok = Test-GuiShareInput -Mode Add -Name 'X' -Path '\\nas\new' -DriveLetter $script:FreeLetter -Username 'u'
+            $ok.Error | Should BeNullOrEmpty
+            $ok.Path | Should Be '\\nas\new'
+            Mock Resolve-GuiUncPathInput { return $null }
+            $declined = Test-GuiShareInput -Mode Add -Name 'X' -Path '\\nas\new' -DriveLetter $script:FreeLetter -Username 'u'
+            $declined.Cancelled | Should Be $true
+            $declined.Error | Should BeNullOrEmpty
+        }
+
+        It "lists drive letters D to Z and marks the ones other shares use" {
+            $choices = @(Get-GuiDriveLetterChoices -ShareId 'a')
+            $choices.Count | Should Be 23
+            $choices[0].Letter | Should Be 'D'
+            $k = @($choices | Where-Object { $_.Letter -eq 'K' })[0]
+            $k.InUse | Should Be $true
+            $k.Label | Should Match 'Old archive'
+            (@($choices | Where-Object { $_.Letter -eq 'G' })[0].Label) | Should Not Match 'NAS backup'
+        }
+
+        It "offers to connect a new share and reports success" {
+            Mock Get-CredentialForShare { return (New-Object System.Management.Automation.PSCredential('ruben', (ConvertTo-SecureString 'x' -AsPlainText -Force))) }
+            Mock Connect-NetworkShare { return @{ Success = $true } }
+            Mock Get-CachedConfig { return [PSCustomObject]@{ Shares = @([PSCustomObject]@{ Id = 'a'; LastConnected = $null }) } }
+            Mock Save-AllShares { return $true }
+            $script:StatusLog = New-Object System.Collections.Generic.List[string]
+            Complete-GuiShareAdd -ShareId 'a' -OnStatus { param($Message, $DurationMs) $null = $DurationMs; $script:StatusLog.Add($Message) }
+            Assert-MockCalled Connect-NetworkShare -Times 1 -Exactly -Scope It
+            Assert-MockCalled Save-AllShares -Times 1 -Exactly -Scope It
+            $script:StatusLog[-1] | Should Be 'Connected: NAS backup'
+        }
+
+        It "asks for a new password after an authentication failure and retries" {
+            Mock Get-CredentialForShare { return (New-Object System.Management.Automation.PSCredential('ruben', (ConvertTo-SecureString 'x' -AsPlainText -Force))) }
+            $script:ConnectAttempts = 0
+            Mock Connect-NetworkShare { $script:ConnectAttempts++; if ($script:ConnectAttempts -eq 1) { return @{ Success = $false; ErrorType = 'Authentication'; ErrorMessage = 'denied' } } return @{ Success = $true } }
+            Mock Show-CredentialForm { return (New-Object System.Management.Automation.PSCredential('ruben', (ConvertTo-SecureString 'y' -AsPlainText -Force))) }
+            Mock Save-Credential { }
+            Mock Get-CachedConfig { return [PSCustomObject]@{ Shares = @() } }
+            Mock Save-AllShares { return $true }
+            Complete-GuiShareAdd -ShareId 'a'
+            $script:ConnectAttempts | Should Be 2
+            Assert-MockCalled Save-Credential -Times 1 -Exactly -Scope It
+        }
+
+        It "does not connect when no password is saved" {
+            Mock Get-CredentialForShare { return $null }
+            Mock Show-GuiMessage { return 'No' }
+            Mock Connect-NetworkShare { return @{ Success = $true } }
+            Complete-GuiShareAdd -ShareId 'a'
+            Assert-MockCalled Connect-NetworkShare -Times 0 -Exactly -Scope It
+            Assert-MockCalled Show-GuiMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Icon -eq 'Warning' }
+        }
+
+        It "explains relabelled buttons when falling back to a Windows message box" {
+            # MessageBox::Show cannot be mocked; check that the fallback appends the button legend.
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
+            $source = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-GuiMessage' }, $true).Extent.Text
+            $source | Should Match '= \$YesText'
+            $source | Should Match 'No = \$NoText'
+        }
+    }
+
+    Context "GUI messages and background runner" {
+        BeforeEach { Stop-GuiRunner }
+
+        It "gives a single OK button its full label" {
+            $specs = @(Get-FluentMessageButtonSpec -Buttons OK)
+            $specs.Count | Should Be 1
+            $specs[0].Text | Should Be 'OK'
+            $specs[0].Result | Should Be 'OK'
+        }
+
+        It "labels Yes/No/Cancel buttons and keeps their results" {
+            $specs = @(Get-FluentMessageButtonSpec -Buttons YesNoCancel -YesText 'Delete' -NoText 'Keep')
+            ($specs | ForEach-Object { $_.Text }) -join ',' | Should Be 'Delete,Keep,Cancel'
+            ($specs | ForEach-Object { $_.Result }) -join ',' | Should Be 'Yes,No,Cancel'
+            (@(Get-FluentMessageButtonSpec -Buttons YesNo) | ForEach-Object { $_.Text }) -join ',' | Should Be 'Yes,No'
+            (@(Get-FluentMessageButtonSpec -Buttons OKCancel) | ForEach-Object { $_.Result }) -join ',' | Should Be 'OK,Cancel'
+        }
+
+        It "routes every message box through Show-GuiMessage" {
+            $tokens = $null; $parseErrors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$tokens, [ref]$parseErrors)
+            $direct = @($ast.FindAll({ param($node)
+                $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                $node.Expression.Extent.Text -match 'MessageBox\]$' -and $node.Member.Extent.Text -eq 'Show' }, $true) | Where-Object {
+                $owner = $_
+                while ($owner -and $owner -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $owner = $owner.Parent }
+                -not $owner -or $owner.Name -ne 'Show-GuiMessage'
+            })
+            $direct.Count | Should Be 0
+        }
+
+        It "runs work inline when no background runner is active" {
+            $script:GuiRunner | Should BeNullOrEmpty
+            (Invoke-GuiRunner -ArgumentList @(2, 5) -ScriptBlock { param($a, $b) $a + $b }) | Should Be 7
+            [int]$script:GuiRunnerDepth | Should Be 0
+        }
+
+        It "checks connection states for each drive letter once" {
+            Mock Test-ShareConnection { return ($DriveLetter -eq 'G') }
+            $states = Get-GuiConnectionStates -DriveLetters @('G', 'N', 'G', '')
+            $states.Count | Should Be 2
+            $states['G'] | Should Be $true
+            $states['N'] | Should Be $false
+            Assert-MockCalled Test-ShareConnection -Times 2 -Exactly -Scope It
+        }
+
+        It "maps and unmaps through the runner wrappers with silent status results" {
+            Mock Connect-NetworkShare { return @{ Success = $true } }
+            Mock Disconnect-NetworkShare { return @{ Success = $true } }
+            $cred = New-Object System.Management.Automation.PSCredential('user', (ConvertTo-SecureString 'x' -AsPlainText -Force))
+            (Connect-GuiNetworkShare -SharePath '\\nas\backup' -DriveLetter 'G' -Credential $cred).Success | Should Be $true
+            (Disconnect-GuiNetworkShare -DriveLetter 'G').Success | Should Be $true
+            Assert-MockCalled Connect-NetworkShare -Times 1 -Exactly -Scope It -ParameterFilter { $Silent -and $ReturnStatus -and $DriveLetter -eq 'G' }
+            Assert-MockCalled Disconnect-NetworkShare -Times 1 -Exactly -Scope It -ParameterFilter { $Silent -and $ReturnStatus }
         }
     }
 

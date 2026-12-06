@@ -1,0 +1,4 @@
+# PowerShell 5.1 needs CRLF in scripts; Git stores LF.
+*.ps1  text eol=crlf
+*.psd1 text eol=crlf
+*.png  binary

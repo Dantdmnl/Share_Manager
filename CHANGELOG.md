@@ -6,11 +6,48 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-06
+
 ### Added
-- Windows PowerShell 5.1 CI for syntax, analyzer errors, regressions, AutoMap/launcher scenarios, and offline GUI smoke tests, using pinned Pester and analyzer dependencies. Preserve test logs and an NUnit XML report as artifacts; retain the separate SARIF scan and add manual workflow dispatch.
+- Fluent (Windows 11 style) main window for the Modern theme when running in PowerShell 7.5+ on Windows 10 1809 or later. It follows the system light/dark mode and accent colour and adds instant search, a favourites filter, sortable columns, a per-share context menu, an empty state, and an F1 shortcut list. Dialogs follow the system colour mode.
+- One-time offer, after first setup, to install or update PowerShell 7 through `winget` for the Fluent interface. If PowerShell 7.5+ is already installed, the GUI reopens in it automatically. Declining is remembered, and Preferences shows the PowerShell 7 status with an Install/Update button.
+- After installing an update, the new script runs once with `-PostUpdate` to regenerate generated files (the AutoMap logon script when persistent mapping is enabled). Share Manager then offers to restart in the correct host.
+- Fluent versions of the dialogs opened from the Fluent window: Add/Edit Share (with inline validation and a drive-letter list that shows what uses each letter), password prompt, Preferences, Backup & Restore, the Credential Center, update progress, and all messages. The first-run setup wizard and the PowerShell 7 offer still use Windows Forms.
+- A background runner keeps the GUI responsive. Connecting, disconnecting, bulk actions and connection checks run in a separate PowerShell runspace while the window keeps repainting; a progress bar shows, and actions that would conflict are disabled until the work finishes. The share list appears immediately and fills in connection states afterwards.
+- Fluent first-setup window when setup runs in PowerShell 7.5+. The PowerShell 7 offer stays a Windows Forms window, because it only appears when PowerShell 7 is not available.
+- **Windows 11 style** option under the Modern theme (on by default). Turning it off keeps Modern in the standard Windows Forms look, without PowerShell 7.
+- Desktop shortcut in Preferences (GUI and CLI). The button follows the shortcut's state: **Create**, **Remove**, **Use this copy** when it opens another copy, or **Update** when the script it opens has moved. The GUI also mentions a broken shortcut at startup. The shortcut opens PowerShell 7.5+ when it is installed, so changing the theme later needs no restart in another PowerShell, and Windows PowerShell otherwise.
+- **Reconnect dropped drives while open** (Preferences, off by default). While the GUI is open it checks every two minutes and quietly reconnects drives that dropped, for example after sleep or a VPN change. Drives you disconnect yourself stay disconnected, and shares without a saved password are skipped.
+- Fluent GUI smoke test (`Debug/test_fluent_gui.ps1`), run in CI when the runner's PowerShell 7 is 7.5 or later.
+- The source is split into numbered parts in `src/`. `scripts/build.ps1` joins them into the single `Share_Manager.ps1` that users download (`-FromScript` writes direct edits back, `-Check` runs in CI), and `scripts/check.ps1` runs the same checks as CI. `AGENTS.md` describes the repository, and `.gitattributes` keeps scripts in CRLF.
+- Documentation website built with Zensical from `docs/`, published to GitHub Pages by `.github/workflows/docs.yml` once enabled. The task-based pages replace the long README, `MIGRATION.md` and `GDPR-COMPLIANCE.md`, and correct outdated details (log file names, the **Auto-unmap** default and behavior, helper names in the contributor guide). New pages cover requirements and network access, a glossary, and releases and CI.
+- `scripts/set-version.ps1` sets the version in the script, `README.md` and `CHANGELOG.md` in one step; `-Check` (run by `scripts/check.ps1` and CI) fails when they disagree. Pushing a version tag such as `V2.7.0` publishes the GitHub release once all checks pass on it, with the changelog section as notes. `scripts/docs-screenshots.ps1` remakes the documentation screenshots from example data without showing windows.
+- Windows PowerShell 5.1 CI for syntax, analyzer errors, regressions, AutoMap/launcher scenarios, and offline GUI smoke tests, using pinned Pester and analyzer dependencies. Preserve test logs and an NUnit XML report as artifacts, and add manual workflow dispatch. The separate PSScriptAnalyzer SARIF scan is removed; the analyzer runs in the syntax check with the project settings.
 
 ### Changed
+- Windows Forms Modern theme: Explorer-style list visuals without grid lines, and the custom gradient header is removed. Status colours remain on the status column only. Windows Forms is still the fallback on Windows PowerShell 5.1 and older Windows builds.
+- GUI share actions (connect, disconnect, bulk operations, favourites, enable/disable, remove, credential import) are shared by both interfaces. The main window checks each share's connection once per refresh instead of twice.
+- Update and PowerShell 7 prompts use clearer button labels (**Install** / **Not now**, **Restart now** / **Later**). Switching between GUI and CLI, and restarting after a theme change, reopen in the same PowerShell host.
+- CLI Preferences and Credentials match the main menu. Preferences are grouped like the GUI, one key changes a setting at once, and Esc goes back; **Keep drives connected** is included. Credentials lists the saved usernames with how many shares use each, and adds, removes (after confirmation), exports and imports from the same screen.
+- Adding a credential in the Windows Forms Credential Center opens one username and password dialog with saved usernames, instead of two separate prompts.
+- Windows Forms Preferences and the password prompt size themselves to their content instead of using fixed positions. Preferences lists connection options in the same order as the CLI and the Fluent window (which now also lists **Reconnect dropped drives** second), and Esc cancels.
+- Passwords saved by versions before 2.0 are converted at startup: remaining AES entries in `creds.json` and credential backups in the data folder are re-encrypted with DPAPI, a password left in `cred.txt` is recovered, and `key.bin` and the old files are deleted once nothing needs them. Importing an old backup converts it too, and says which passwords must be entered again.
 - Document function-scoped analyzer exceptions for the native `net use` and `cmdkey` argument wrappers, allowing CI to reject analyzer errors without changing credential handling.
+
+### Removed
+- The **AutoReconnect** and **ReconnectInterval** settings, which had no effect; they are removed from saved preferences. **Reconnect dropped drives while open** replaces them.
+- The dependency on `Microsoft.VisualBasic` (its input box) and unused single-share code from before 2.0.
+
+### Fixed
+- Pressing Delete while typing in the GUI search box no longer offers to remove the selected share.
+- After installing PowerShell 7, Share Manager could report a failure although the installation worked. It now also reads the install folder that the PowerShell installer records in the registry (64-bit view, so it works from 32-bit PowerShell too), waits up to 20 seconds for the installer to finish, and judges success by what is installed rather than by winget's exit code. Failures explain common winget codes.
+- Windows Forms windows scale with the display. PowerShell 7 is DPI aware, so at 125% or 150% text grew while positions stayed fixed and could be cut off.
+- The first-setup window has a consistent layout: aligned rows, equal button sizes and spacing, a visible separator, and no scroll bars at higher scaling.
+- The main window no longer shifts while it works. In the Fluent window the progress indicator is a thin bar over the top of the list instead of pushing the status text aside. The share count reads "Checking ... shares..." until states are known instead of briefly showing 0 connected, and Connect all / Disconnect all stay disabled until then. Refreshing keeps the scroll position, selection and focused row in both interfaces, and the category filter is rebuilt only when categories change.
+- A credential store that lists the same username twice no longer fails to decrypt; the first entry is used.
+- The CLI Credentials menu clears the screen like the other menus.
+- Message buttons in the Fluent interface showed only "K" instead of "OK" for single-button messages.
+- When a password is already saved, the prompt now says what Yes and No do (**Use saved password** / **Replace password**), also in Windows Forms message boxes.
 
 ## [2.6.0] - 2026-09-29
 
