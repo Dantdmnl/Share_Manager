@@ -7,7 +7,7 @@
 
 | Workflow | When | What it does |
 | --- | --- | --- |
-| **PowerShell quality checks** (`.github/workflows/powershell.yml`) | Every push and pull request to `main`, version tags, weekly and on demand | The same checks as `.\scripts\check.ps1` in Windows PowerShell 5.1 with Pester 4.10.1 and PSScriptAnalyzer 1.25.0, the Fluent smoke test in PowerShell 7, and a PSScriptAnalyzer security scan. For a version tag it then publishes the release. |
+| **PowerShell quality checks** (`.github/workflows/powershell.yml`) | Every push and pull request to `main`, version tags, weekly and on demand | The same checks as `.\scripts\check.ps1` in Windows PowerShell 5.1 with Pester 4.10.1 and PSScriptAnalyzer 1.25.0, and the Fluent smoke test in PowerShell 7. For a version tag it then publishes the release. |
 | **Documentation** (`.github/workflows/docs.yml`) | Changes to `docs/` | Strict Zensical build; publishes to GitHub Pages from `main` once [enabled](documentation.md#publish-on-github-pages). |
 
 Test failures and analyzer errors fail the run; analyzer warnings stay visible in the uploaded
