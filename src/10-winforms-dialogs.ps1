@@ -311,13 +311,15 @@ function Show-PreferencesForm {
     return $result
 }
 
-function Hide-ConsoleWindow {
-    Write-Host "Share Manager v$version is opening in GUI mode." -ForegroundColor Cyan
-    Write-Host "Continue in the Share Manager window." -ForegroundColor Gray
-
+function Get-ConsoleWindowInfo {
+    <# .SYNOPSIS
+        The console window of this process: Handle, ClassName and ProcessCount (processes sharing the
+        console). Windows Terminal shows a console through a window of class PseudoConsoleWindow.
+    #>
     if (-not ('ShareManagerConsoleWindow' -as [type])) {
         Add-Type @"
 using System;
+using System.Text;
 using System.Runtime.InteropServices;
 public class ShareManagerConsoleWindow {
     [DllImport("kernel32.dll")]
@@ -326,18 +328,260 @@ public class ShareManagerConsoleWindow {
     public static extern uint GetConsoleProcessList(uint[] processList, uint processCount);
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
 }
 "@
     }
-    $hWnd = [ShareManagerConsoleWindow]::GetConsoleWindow()
-    if ($hWnd -ne [IntPtr]::Zero) {
+    $info = [PSCustomObject]@{ Handle = [ShareManagerConsoleWindow]::GetConsoleWindow(); ClassName = ''; ProcessCount = 0 }
+    if ($info.Handle -ne [IntPtr]::Zero) {
+        $className = New-Object System.Text.StringBuilder 256
+        [void][ShareManagerConsoleWindow]::GetClassName($info.Handle, $className, $className.Capacity)
+        $info.ClassName = $className.ToString()
         $consoleProcesses = New-Object 'uint32[]' 16
-        if ([ShareManagerConsoleWindow]::GetConsoleProcessList($consoleProcesses, $consoleProcesses.Length) -ne 1) {
+        $info.ProcessCount = [int][ShareManagerConsoleWindow]::GetConsoleProcessList($consoleProcesses, $consoleProcesses.Length)
+    }
+    return $info
+}
+
+function Test-TerminalHostedConsole {
+    <# .SYNOPSIS
+        True when Share Manager alone owns a console shown by Windows Terminal, as when a shortcut or
+        Explorer starts it while Windows Terminal is the default terminal. Windows Terminal ignores
+        requests to hide that console. When the terminal also runs a shell, it stays.
+    #>
+    try {
+        $info = Get-ConsoleWindowInfo
+        return ($info.Handle -ne [IntPtr]::Zero -and $info.ProcessCount -eq 1 -and $info.ClassName -eq 'PseudoConsoleWindow')
+    } catch {
+        Write-ActionLog -Message "Console check failed: $_" -Level DEBUG -Category 'Startup'
+        return $false
+    }
+}
+
+function Hide-ConsoleWindow {
+    Write-Host "Share Manager v$version is opening in GUI mode." -ForegroundColor Cyan
+    Write-Host "Continue in the Share Manager window." -ForegroundColor Gray
+
+    $console = Get-ConsoleWindowInfo
+    if ($console.Handle -ne [IntPtr]::Zero) {
+        # Another process, such as the shell the user typed in, shares this console: leave it.
+        if ($console.ProcessCount -ne 1) {
             Write-Host 'This terminal will remain visible while the GUI is open.' -ForegroundColor Gray
             return
         }
-        [void][ShareManagerConsoleWindow]::ShowWindow($hWnd, 0)
+        [void][ShareManagerConsoleWindow]::ShowWindow($console.Handle, 0)
     }
+}
+
+function Initialize-ForegroundApi {
+    if (-not ('ShareManagerForeground' -as [type])) {
+        Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ShareManagerForeground {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+}
+"@
+    }
+}
+
+function Grant-ForegroundTo {
+    <# .SYNOPSIS
+        Lets another process (the PowerShell the GUI moves to) bring its window to the front. Windows
+        only allows this while this process may still set the foreground itself.
+    #>
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+    try {
+        Initialize-ForegroundApi
+        [void][ShareManagerForeground]::AllowSetForegroundWindow($ProcessId)
+    } catch {
+        Write-ActionLog -Message "Could not pass on the foreground: $_" -Level DEBUG -Category 'Startup'
+    }
+}
+
+function Set-GuiForeground {
+    <# .SYNOPSIS
+        Brings a window to the front, so the user does not have to find it on the taskbar. When
+        Windows refuses (another app has the focus), joins that app's input queue for a moment,
+        which Windows accepts.
+    #>
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
+    if ($Handle -eq [IntPtr]::Zero) { return $false }
+    try {
+        Initialize-ForegroundApi
+        if ([ShareManagerForeground]::IsIconic($Handle)) { [void][ShareManagerForeground]::ShowWindow($Handle, 9) }
+        if ([ShareManagerForeground]::SetForegroundWindow($Handle) -and [ShareManagerForeground]::GetForegroundWindow() -eq $Handle) { return $true }
+        $foreground = [ShareManagerForeground]::GetForegroundWindow()
+        $foregroundThread = [ShareManagerForeground]::GetWindowThreadProcessId($foreground, [IntPtr]::Zero)
+        $thisThread = [ShareManagerForeground]::GetCurrentThreadId()
+        $attached = $false
+        if ($foregroundThread -ne 0 -and $foregroundThread -ne $thisThread) {
+            $attached = [ShareManagerForeground]::AttachThreadInput($thisThread, $foregroundThread, $true)
+        }
+        try {
+            [void][ShareManagerForeground]::BringWindowToTop($Handle)
+            [void][ShareManagerForeground]::SetForegroundWindow($Handle)
+        } finally {
+            if ($attached) { [void][ShareManagerForeground]::AttachThreadInput($thisThread, $foregroundThread, $false) }
+        }
+        $result = [ShareManagerForeground]::GetForegroundWindow() -eq $Handle
+        if (-not $result) { Write-ActionLog -Message 'Windows kept another window in front' -Level DEBUG -Category 'GUI' }
+        return $result
+    } catch {
+        Write-ActionLog -Message "Could not bring the window to the front: $_" -Level DEBUG -Category 'GUI'
+        return $false
+    }
+}
+
+function Start-StartupSplash {
+    <# .SYNOPSIS
+        Shows a small "Share Manager - Starting" window while the GUI loads, so slower PCs show
+        something at once. It runs on its own thread and keeps animating while this one works.
+        Complete-StartupSplash closes it.
+    #>
+    param([string]$Status = 'Starting...')
+    if ($script:StartupSplash) { return }
+    $splash = {
+        param($sync)
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        [System.Windows.Forms.Application]::EnableVisualStyles()
+        # Follow the Windows app mode and accent color, as the Windows 11 style does.
+        $dark = $false
+        try { $dark = (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme') -eq 0 } catch { $dark = $false }
+        $accent = [System.Drawing.Color]::FromArgb(0, 103, 192)
+        try {
+            $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
+            $accent = [System.Drawing.Color]::FromArgb([int]($abgr -band 255), [int](($abgr -shr 8) -band 255), [int](($abgr -shr 16) -band 255))
+        } catch { $accent = [System.Drawing.Color]::FromArgb(0, 103, 192) }
+        $back = if ($dark) { [System.Drawing.Color]::FromArgb(32, 32, 32) } else { [System.Drawing.Color]::FromArgb(243, 243, 243) }
+        $sync.Brushes = @{
+            Text = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::FromArgb(27, 27, 27) }))
+            Muted = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::FromArgb(200, 200, 200) } else { [System.Drawing.Color]::FromArgb(96, 96, 96) }))
+            Track = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::FromArgb(64, 64, 64) } else { [System.Drawing.Color]::FromArgb(218, 218, 218) }))
+            Accent = New-Object System.Drawing.SolidBrush($accent)
+        }
+        $sync.Border = New-Object System.Drawing.Pen($(if ($dark) { [System.Drawing.Color]::FromArgb(60, 60, 60) } else { [System.Drawing.Color]::FromArgb(205, 205, 205) }))
+        $sync.TitleFont = New-Object System.Drawing.Font('Segoe UI Semibold', 15)
+        $sync.TextFont = New-Object System.Drawing.Font('Segoe UI', 9.5)
+        $sync.Position = 0
+
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = 'Share Manager'
+        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+        $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+        $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+        $form.ClientSize = New-Object System.Drawing.Size(360, 132)
+        $form.BackColor = $back
+        $form.ShowInTaskbar = $true
+        $form.Icon = [System.Drawing.SystemIcons]::Application
+        [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic,Instance').SetValue($form, $true, $null)
+        $form.Add_Paint({
+            param($formSender, $e)
+            $g = $e.Graphics
+            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+            $scale = $formSender.DeviceDpi / 96.0
+            $width = $formSender.ClientSize.Width; $height = $formSender.ClientSize.Height
+            $g.DrawRectangle($sync.Border, 0, 0, $width - 1, $height - 1)
+            $g.DrawString('Share Manager', $sync.TitleFont, $sync.Brushes.Text, [float](24 * $scale), [float](22 * $scale))
+            $g.DrawString([string]$sync.Status, $sync.TextFont, $sync.Brushes.Muted, [float](25 * $scale), [float](58 * $scale))
+            # An indeterminate bar: a segment that slides along a thin track.
+            $barX = [int](24 * $scale); $barY = $height - [int](30 * $scale); $barWidth = $width - 2 * $barX; $barHeight = [Math]::Max(2, [int](3 * $scale))
+            $g.FillRectangle($sync.Brushes.Track, $barX, $barY, $barWidth, $barHeight)
+            $segment = [int]($barWidth * 0.3)
+            $x = $barX - $segment + ($sync.Position % ($barWidth + $segment))
+            $g.SetClip((New-Object System.Drawing.Rectangle($barX, $barY, $barWidth, $barHeight)))
+            $g.FillRectangle($sync.Brushes.Accent, $x, $barY, $segment, $barHeight)
+            $g.ResetClip()
+        })
+        $timer = New-Object System.Windows.Forms.Timer
+        $timer.Interval = 16
+        $timer.Add_Tick({
+            if ($sync.Close) { $timer.Stop(); $form.Close(); return }
+            $sync.Position += [Math]::Max(3, [int]($form.ClientSize.Width / 90))
+            $form.Invalidate()
+        })
+        $form.Add_Shown({ $timer.Start() })
+        if (-not $sync.Close) { [System.Windows.Forms.Application]::Run($form) }
+        $timer.Dispose(); $form.Dispose()
+    }
+    try {
+        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false })
+        $runspace = [runspacefactory]::CreateRunspace()
+        $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
+        $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+        $runspace.Open()
+        $shell = [powershell]::Create()
+        $shell.Runspace = $runspace
+        [void]$shell.AddScript($splash.ToString()).AddArgument($sync)
+        $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
+    } catch {
+        Write-ActionLog -Message "Startup window unavailable: $_" -Level DEBUG -Category 'Startup'
+        $script:StartupSplash = $null
+    }
+}
+
+function Set-StartupSplashStatus {
+    param([string]$Status)
+    if ($script:StartupSplash) { $script:StartupSplash.Sync.Status = $Status }
+}
+
+function Stop-StartupSplash {
+    if (-not $script:StartupSplash) { return }
+    $splash = $script:StartupSplash
+    $script:StartupSplash = $null
+    $splash.Sync.Close = $true
+    try {
+        if ($splash.Async.AsyncWaitHandle.WaitOne(3000)) {
+            $splash.Shell.Dispose()
+            $splash.Runspace.Dispose()
+        }
+    } catch {
+        Write-ActionLog -Message "Startup window cleanup failed: $_" -Level DEBUG -Category 'Startup'
+    }
+}
+
+function Complete-StartupSplash {
+    <# .SYNOPSIS
+        The GUI is ready: closes this process's startup window, and tells the process that started
+        this one (when it moved to another PowerShell) to close its startup window too.
+    #>
+    Stop-StartupSplash
+    if ($script:StartupSignalName) {
+        try {
+            $signal = [System.Threading.EventWaitHandle]::OpenExisting($script:StartupSignalName)
+            [void]$signal.Set()
+            $signal.Dispose()
+        } catch {
+            Write-ActionLog -Message "Startup signal unavailable: $_" -Level DEBUG -Category 'Startup'
+        }
+        $script:StartupSignalName = $null
+    }
+}
+
+function Wait-StartupHandoff {
+    <# .SYNOPSIS
+        After moving the GUI to another process, keeps the startup window until that process is
+        ready, ends, or the timeout passes.
+    #>
+    param([Parameter(Mandatory = $true)][System.Threading.EventWaitHandle]$Ready, [int]$TimeoutSeconds = 30)
+    if (-not $script:StartupSplash) { Start-StartupSplash -Status 'Opening Share Manager...' }
+    else { Set-StartupSplashStatus -Status 'Opening Share Manager...' }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($Ready.WaitOne(200)) { break }
+        if ($script:LastStartedProcess -and $script:LastStartedProcess.HasExited) { break }
+    }
+    Stop-StartupSplash
 }
 
 function Show-AddShareDialog {
@@ -1764,6 +2008,10 @@ function Show-PreferencesDialog {
             } else {
                 $config.Preferences | Add-Member -MemberType NoteProperty -Name $p.Name -Value $p.Value
             }
+        }
+        # Turning the Windows 11 style on again asks again for PowerShell 7 when it is missing.
+        if ($newPrefs.PSObject.Properties['FluentStyle'] -and [bool]$newPrefs.FluentStyle -and -not $oldFluentStyle) {
+            $config.Preferences | Add-Member -MemberType NoteProperty -Name 'PowerShell7Prompt' -Value 'Ask' -Force
         }
         Save-AllShares -Config $config | Out-Null
         

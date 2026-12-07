@@ -1365,10 +1365,13 @@ public class ListViewItemComparer : IComparer {
 
     # Bring window to front on launch
     $form.Add_Shown({
+        # Take the front before the startup window closes, while Windows still allows it.
         $form.TopMost = $true
         $form.Activate()
         $form.BringToFront()
+        [void](Set-GuiForeground -Handle $form.Handle)
         $form.TopMost = $false
+        Complete-StartupSplash
         if ($listView.Items.Count -gt 0) {
             Show-GuiStatusMessage -Message 'Checking connections...' -DurationMs 0
             Update-ShareList

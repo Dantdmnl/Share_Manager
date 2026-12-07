@@ -23,7 +23,7 @@
     - Secure password handling with memory cleanup (ZeroFreeBSTR)
     - Automatic migration from legacy encryption
     - Credentials stored per-user, per-machine (non-portable)
-    - Special characters in passwords properly handled via cmdkey
+    - Passwords go to Windows through its API, never on a command line
     
     Reliability and usability:
     - Atomic file operations prevent configuration corruption
@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.7.0
+    2.7.1
 
 .NOTES
     - No administrator permissions required
@@ -69,7 +69,7 @@ param(
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.7.0'
+$version        = '2.7.1'
 $author         = 'Dantdmnl'
 $script:ApplicationPath = $PSCommandPath
 
@@ -158,6 +158,10 @@ $script:UseGUI = $false
 # WinForms or Fluent (WPF, PowerShell 7.5+); set when the GUI starts.
 $script:GuiFlavor = 'WinForms'
 $script:PowerShell7InstalledThisSession = $false
+# Startup window while the GUI loads, and the signal from a parent process that shows it.
+$script:StartupSplash = $null
+$script:StartupSignalName = $null
+$script:LastStartedProcess = $null
 # Background runner for GUI network work (see Invoke-GuiRunner). 'Inline' runs work on the GUI thread.
 $script:GuiRunner = $null
 $script:GuiRunnerMode = 'Background'

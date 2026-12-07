@@ -6,6 +6,29 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-07
+
+### Added
+- A small startup window ("Share Manager - Starting...") appears as soon as the GUI starts and shows progress until the main window is ready, so slower PCs show at once that something is happening. It follows the Windows light or dark mode and accent colour, and stays up while the GUI moves to PowerShell 7.
+- When no window can be shown (a remote PowerShell session, SSH, a scheduled task without a desktop, or Windows Server Core without Windows Forms), Share Manager says why, starts the CLI instead and saves CLI as the startup mode. Change it back under **Preferences > Start in**.
+
+### Security
+- Passwords no longer appear on a command line. Connecting a share and reconnecting at logon (AutoMap) used `net use` and `cmdkey` with the password as an argument, where other programs running as you, and Windows process auditing, could read it. Share Manager now hands the password to Windows through its networking and Credential Manager APIs, in memory only. Saved credentials are stored exactly as before. Where PowerShell is locked down and cannot load the Windows API (Constrained Language Mode or application control), connecting falls back to `net use` as before, so drives still connect.
+
+### Changed
+- Network paths typed or pasted in other forms are corrected instead of refused: a missing or extra backslash (`\192.168.1.100\share`, `\\\nas\share`, `\\nas\\share`), forward slashes (`//nas/share`), `smb://` and `file://` links, and a trailing backslash. A path without a share name, or a folder on this PC, gets a message that says what is missing. Shares saved earlier with such a path are corrected once at startup.
+- Declining the PowerShell 7 offer turns off **Windows 11 style**, so Preferences shows the look you actually get. Turning it back on offers PowerShell 7 again.
+
+### Fixed
+- The Share Manager window, the first-setup window and the PowerShell 7 offer now open in front of other windows, also after moving to PowerShell 7, instead of sometimes only flashing on the taskbar.
+- Logs at the default level no longer contain share paths, profile folders, usernames or the computer name; these are replaced by placeholders such as `<network path>` and `%USERPROFILE%`. The `DEBUG` level keeps the details for troubleshooting.
+- AutoMap started by hand from a PowerShell 7 terminal could not decrypt any saved password, so no drive was reconnected. PowerShell 7 passes its own module folders on to Windows PowerShell, which then fails to load `ConvertTo-SecureString`. The AutoMap launcher now resets the module path. At a normal logon this did not occur.
+- A wrong password reported by the server as error 86 ("The specified network password is not correct") is now recognised as a sign-in problem when connecting, instead of an unknown error.
+- The AutoMap log (`LogonScript.log` and its events file) no longer contains server names, share paths, usernames or file paths; it names the drive letter and share name instead.
+- With reconnect at logon on, every connection logged a "Credential Manager update failed" warning. Share Manager also tried to save the password for `\\server`, a form Windows rejects; it now saves it only for the server name, which is the one Windows uses.
+- PowerShell 7 installed as an app package (MSIX) is found. winget installs PowerShell 7.7 and later this way, so after installing it through Share Manager the install was reported as failed (later as "no newer version was available") and the Windows 11 style never opened. Share Manager now reads the package version and starts PowerShell through its app alias, which also keeps the desktop shortcut working after PowerShell updates.
+- Starting the GUI from the desktop shortcut or Explorer no longer leaves a Windows Terminal window open. Windows Terminal ignores requests to hide the console, so Share Manager now opens the window in a separate hidden process and the terminal closes. Started from a terminal you are using, the terminal stays as before.
+
 ## [2.7.0] - 2026-12-06
 
 ### Added

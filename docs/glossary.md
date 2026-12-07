@@ -64,7 +64,7 @@ Short explanations of the words these pages use, in alphabetical order.
 
 **UNC path**
 :   The network address of a share: two backslashes, the server name or IP address, and the share
-    name, such as `\\nas\photos` or `\\192.168.1.2\backup`.
+    name, such as `\\nas\photos` or `\\192.168.1.100\share`.
 
 **VPN**
 :   A secure connection to a remote network, such as your office network from home. Shares behind

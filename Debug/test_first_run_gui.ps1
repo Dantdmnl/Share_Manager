@@ -9,9 +9,19 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# An error in an event handler fails the test instead of opening the WinForms error dialog.
+[System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::ThrowException)
 
 $scriptPath = Join-Path $PSScriptRoot '..\Share_Manager.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
+# The dialog takes the front when shown; load the real helpers for that.
+foreach ($helper in @('Initialize-ForegroundApi', 'Set-GuiForeground')) {
+    $helperDefinition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $helper }, $true)
+    if (-not $helperDefinition) { throw "$helper was not found." }
+    . ([scriptblock]::Create($helperDefinition.Extent.Text))
+}
+function Write-ActionLog { }
+function Complete-StartupSplash { $script:SplashCompleted = $true }
 $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Show-FirstRunChoiceGUI' }, $true)
 if (-not $definition) { throw 'First-run GUI choice function was not found.' }
 . ([scriptblock]::Create($definition.Extent.Text))
@@ -74,6 +84,7 @@ try {
     if (-not $choice -or $choice.Action -ne 'Finish') {
         throw 'Finish Setup did not return the expected setup choice.'
     }
+    if (-not $script:SplashCompleted) { throw 'The setup window did not close the startup window when shown.' }
     $script:SmokeShares = @([PSCustomObject]@{ Id = 'share-1'; Name = 'Example'; DriveLetter = 'Z'; SharePath = '\\server\share' })
     $attempts = 0
     $timer.Start()

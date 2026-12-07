@@ -29,9 +29,10 @@ includes only Windows PowerShell 5.1, so:
 - **If PowerShell 7.5+ is installed**, Share Manager opens the window in it automatically, even
   when you started it from Windows PowerShell.
 - **If it is missing or older**, Share Manager asks once, after first setup, whether to install
-  or update it with `winget`. Your answer is remembered. You can install it later with
-  **Install PowerShell 7...** in Preferences. If `winget` is not available or the install fails,
-  Share Manager offers to open Microsoft's download page.
+  or update it with `winget`. If you decline, **Windows 11 style** is turned off in Preferences;
+  turning it back on asks again. You can also install it later with **Install PowerShell 7...**
+  in Preferences. If `winget` is not available or the install fails, Share Manager offers to
+  open Microsoft's download page.
 
 After installing, restart Share Manager to use the new window. If an install is reported as
 failed while PowerShell 7 does open, see

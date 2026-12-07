@@ -3,6 +3,11 @@
 The CLI is a menu in the terminal. It offers the same actions as the window and works well over
 remote sessions and on PCs without PowerShell 7.
 
+When the window cannot open, as in a remote PowerShell session, over SSH, in a scheduled task
+without a desktop or on Windows Server Core, Share Manager says why and starts the CLI instead. It
+also saves CLI as the startup mode; change it back with **Start in** in
+[Preferences](preferences.md#startup).
+
 ![The Share Manager CLI main menu](assets/cli.png){ loading=lazy }
 
 ## Main menu

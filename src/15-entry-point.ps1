@@ -68,7 +68,12 @@ if (-not $needsSetup) {
     }
 }
 
-# If no saved config or preference is "Prompt", ask user
+# If no saved config or preference is "Prompt", ask user, unless only the CLI can run here.
+$guiAvailability = Test-GuiAvailability
+if (-not $guiAvailability.Available) {
+    Start-CliFallback -Reason $guiAvailability.Reason -NeedsSetup $needsSetup
+    return
+}
 Set-TerminalBlackBackground
 Write-Host ""
 Write-Host "Choose startup mode for Share Manager v${version}:" -ForegroundColor Cyan

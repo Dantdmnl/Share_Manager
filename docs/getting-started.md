@@ -5,7 +5,7 @@ This page takes you from download to a connected drive. It takes about five minu
 ## Requirements
 
 - Windows 10 or 11 with Windows PowerShell 5.1 (included in Windows).
-- A share you can reach, such as `\\nas\photos` or `\\192.168.1.2\backup`, and its username and password.
+- A share you can reach, such as `\\nas\photos` or `\\192.168.1.100\share`, and its username and password.
 - Optional: PowerShell 7.5 or later for the Windows 11 style window. Share Manager offers to
   install it for you; see [The window (GUI)](gui.md#windows-11-style-and-powershell-7).
 

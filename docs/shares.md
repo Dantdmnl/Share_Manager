@@ -11,7 +11,7 @@ In the window choose **Add** (or press `Ctrl+N`). In the CLI press `1`.
 | Field | What to enter |
 | --- | --- |
 | Name | How the share appears in the list and, by default, in Explorer, for example `Photos`. |
-| Path | `\\server\folder`, for example `\\nas\photos` or `\\192.168.1.2\backup`. |
+| Path | `\\server\folder`, for example `\\nas\photos` or `\\192.168.1.100\share`. Other forms are corrected for you: `192.168.1.100\share`, forward slashes, `smb://` and `file://` links, and extra or missing backslashes. |
 | Drive letter | A free letter. The list shows which letters are in use and by what. |
 | Username | The account on the server, for example `nas\anna` or `anna`. Saved usernames are offered. |
 | Category, description | Optional, to organize the list. |

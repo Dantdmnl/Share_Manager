@@ -25,7 +25,7 @@ build joins them in file name order.
 | `02-share-config.ps1` | Shares and preferences (`Get-CachedConfig`, `Get-PreferenceValue`), import and export |
 | `03-credentials.ps1` | DPAPI credential store, legacy migration, `Read-Password` |
 | `04-desktop-shortcut.ps1` | Desktop shortcut status, create, update and remove |
-| `05-network.ps1` | Share checks, `net use`, drive labels |
+| `05-network.ps1` | Share checks, mapping and Credential Manager through the Windows API, drive labels |
 | `06-first-run.ps1` | First setup (CLI and Windows Forms) |
 | `07-interface-host.ps1` | PowerShell 7 detection and install, choosing the GUI host |
 | `08-credential-form.ps1` | Windows Forms password prompt |

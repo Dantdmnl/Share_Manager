@@ -131,7 +131,7 @@ finally {
             (Test-ValidUncPath -Path '\\server\share') | Should Be $true
             (Test-ValidUncPath -Path '\\server\share\folder') | Should Be $true
             (Test-ValidUncPath -Path '\\server\share\folder\') | Should Be $true
-            (Test-ValidUncPath -Path '\\192.168.1.2\backup') | Should Be $true
+            (Test-ValidUncPath -Path '\\192.168.1.100\share') | Should Be $true
         }
 
         It "rejects invalid UNC paths" {
@@ -144,28 +144,28 @@ finally {
         }
 
         It "suggests a single-dot IPv4 correction without silently applying it" {
-            $check = Get-UncPathValidation -Path '\\192.168..1.2\backup'
+            $check = Get-UncPathValidation -Path '\\192.168..1.100\share'
             $check.Valid | Should Be $false
             $check.Message | Should Match 'consecutive dots'
-            $check.Suggestion | Should Be '\\192.168.1.2\backup'
+            $check.Suggestion | Should Be '\\192.168.1.100\share'
             (Get-UncPathValidation -Path '\\999.168.1.2\backup').Suggestion | Should BeNullOrEmpty
         }
 
         It "uses a malformed-server suggestion only after CLI confirmation" {
-            $script:UncAnswers = @('\\192.168..1.2\backup', 'y')
+            $script:UncAnswers = @('\\192.168..1.100\share', 'y')
             $script:UncAnswerIndex = 0
             Mock Read-CliPrompt { $answer = $script:UncAnswers[$script:UncAnswerIndex]; $script:UncAnswerIndex++; return $answer }
             Mock Write-Host { }
-            (Read-CliUncPath) | Should Be '\\192.168.1.2\backup'
+            (Read-CliUncPath) | Should Be '\\192.168.1.100\share'
             $script:UncAnswerIndex | Should Be 2
         }
 
         It "accepts the suggested correction when Enter selects the default" {
-            $script:UncAnswers = @('\\192.168..1.2\backup', '')
+            $script:UncAnswers = @('\\192.168..1.100\share', '')
             $script:UncAnswerIndex = 0
             Mock Read-CliPrompt { $answer = $script:UncAnswers[$script:UncAnswerIndex]; $script:UncAnswerIndex++; return $answer }
             Mock Write-Host { }
-            (Read-CliUncPath) | Should Be '\\192.168.1.2\backup'
+            (Read-CliUncPath) | Should Be '\\192.168.1.100\share'
             $script:UncAnswerIndex | Should Be 2
         }
     }
@@ -215,6 +215,24 @@ finally {
             $second.Preferences.PreferredMode | Should Be 'Prompt'
         }
 
+        It "corrects saved share paths that are now repaired on input, and leaves the rest alone" {
+            $rawConfig = [PSCustomObject]@{
+                Shares = @(
+                    (New-ShareEntry -Name 'Trailing' -SharePath '\\nas\photos\' -DriveLetter 'P' -Username 'user'),
+                    (New-ShareEntry -Name 'Slashes' -SharePath '//nas/music' -DriveLetter 'M' -Username 'user'),
+                    (New-ShareEntry -Name 'Fine' -SharePath '\\nas\video' -DriveLetter 'V' -Username 'user'),
+                    (New-ShareEntry -Name 'NoShare' -SharePath '\\nas' -DriveLetter 'N' -Username 'user')
+                )
+            }
+            $rawConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $sharesPath -Encoding UTF8
+
+            $paths = @((Import-AllShares).Shares | ForEach-Object { $_.SharePath })
+            ($paths -join '|') | Should Be '\\nas\photos|\\nas\music|\\nas\video|\\nas'
+
+            $saved = Get-Content -Path $sharesPath -Raw | ConvertFrom-Json
+            (@($saved.Shares | ForEach-Object { $_.SharePath }) -join '|') | Should Be '\\nas\photos|\\nas\music|\\nas\video|\\nas'
+        }
+
         It "backfills legacy preferences without sharing the default object" {
             $legacyConfig = [PSCustomObject]@{
                 SharePath = '\\srv\legacy'
@@ -246,7 +264,7 @@ finally {
             $cred.GetNetworkCredential().Password | Should Be 'first password'
         }
 
-        It "passes separate arguments for manual and generated AutoMap credentials" {
+        It "saves manual and AutoMap credentials through the Windows API, as cmdkey would" {
             $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
             $autoMapSource = $sourceAst.Find({
                 param($node)
@@ -256,21 +274,43 @@ finally {
             $autoMapAst = [System.Management.Automation.Language.Parser]::ParseInput($autoMapSource, [ref]$null, [ref]$null)
             $definition = $autoMapAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-AutoMapCredentialTarget' }, $true)
             . ([scriptblock]::Create($definition.Extent.Text))
-            function cmdkey {
-                $script:CapturedCredentialArguments = @($args | ForEach-Object { $_ })
-                $global:LASTEXITCODE = 0
+            $nativeNetworkSource = Get-NativeNetworkSource
+            # Unique targets that resolve nowhere; removed again below.
+            $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
+            $manualTarget = "sm-test-$id.invalid"
+            $autoTarget = "sm-auto-$id.invalid"
+            $password = 'synthetic password & $value "quoted"'
+            try {
+                (Save-WindowsCredential -Target $manualTarget -Username 'domain\test' -Password $password).ExitCode | Should Be 0
+                (Set-AutoMapCredentialTarget -ServerTarget $autoTarget -Username 'domain\test' -Password $password).Updated | Should Be $true
+                $list = cmdkey /list | Out-String
+                $list | Should Match ([regex]::Escape($manualTarget))
+                $list | Should Match ([regex]::Escape($autoTarget))
+                $list | Should Match 'domain\\test'
+            } finally {
+                Invoke-CmdKeyDelete -Target $manualTarget | Out-Null
+                Invoke-CmdKeyDelete -Target $autoTarget | Out-Null
             }
-            $password = 'synthetic password & $value'
-            Invoke-CmdKeyAdd -Target 'server' -Username 'domain\test' -Password $password | Out-Null
-            $script:CapturedCredentialArguments.Count | Should Be 3
-            $script:CapturedCredentialArguments[0] | Should Be '/add:server'
-            $script:CapturedCredentialArguments[1] | Should Be '/user:domain\test'
-            $script:CapturedCredentialArguments[2] | Should Be ('/pass:' + $password)
-            Set-AutoMapCredentialTarget -ServerTarget '\\server' -Username 'domain\test' -Password $password | Out-Null
-            $script:CapturedCredentialArguments.Count | Should Be 3
-            $script:CapturedCredentialArguments[0] | Should Be '/add:\\server'
-            $script:CapturedCredentialArguments[1] | Should Be '/user:domain\test'
-            $script:CapturedCredentialArguments[2] | Should Be ('/pass:' + $password)
+        }
+
+        It "maps through the Windows API and reports Windows errors like net use" {
+            # An invalid local name fails at once, without any network traffic.
+            $result = Invoke-NativeDriveMapping -Drive '1:' -Share '\\sm-test.invalid\share' -Username 'test' -Password 'synthetic' -Remember $false -Source (Get-NativeNetworkSource)
+            $result.ExitCode | Should Not Be 0
+            $result.Output | Should Match ('^System error ' + $result.ExitCode + ' has occurred\.')
+        }
+
+        It "falls back to net use where PowerShell cannot load the Windows API" {
+            # A fresh process, because this one has the API loaded already; invalid C# stands in for a blocked Add-Type.
+            $command = "`$env:SM_SKIP_ENTRYPOINT='1'; . '$($script:ScriptPath)'; `$r = Invoke-NativeDriveMapping -Drive '1:' -Share '\\sm-test.invalid\share' -Username 'test' -Password 'synthetic' -Remember `$false -Source 'not C#'; '' + `$r.Fallback + '|' + (`$r.ExitCode -ne 0)"
+            $output = & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command $command 2>&1
+            ($output | Select-Object -Last 1) | Should Be 'True|True'
+        }
+
+        It "keeps passwords off command lines" {
+            $scriptText = Get-Content -Path $script:ScriptPath -Raw
+            $scriptText | Should Not Match '/pass:'
+            $scriptText | Should Not Match '/USER:\$username \$password'
         }
 
         It "stops and removes a timed-out mapping job" {
@@ -292,7 +332,7 @@ finally {
             Mock Get-PreferenceValue { if ($Name -eq 'PersistentMapping') { return $true }; return $Default }
             Mock Test-DrivePath { return $false }
             Mock Test-ShareOnline { return $true }
-            Mock Invoke-CmdKeyAdd { return [PSCustomObject]@{ ExitCode = 1; Output = 'synthetic failure' } }
+            Mock Save-WindowsCredential { return [PSCustomObject]@{ ExitCode = 1; Output = 'synthetic failure' } }
             Mock Invoke-CmdKeyDelete { throw 'Must not delete credentials during connect' }
             Mock Invoke-NetUseWithCredential { return [PSCustomObject]@{ ExitCode = 0; Output = '' } }
             Mock Set-MappedDriveLabel { }
@@ -301,19 +341,19 @@ finally {
             $credential = New-Object System.Management.Automation.PSCredential('test-user', (ConvertTo-SecureString 'synthetic-new-password' -AsPlainText -Force))
             $result = Connect-NetworkShare -DriveLetter Z -SharePath '\\srv\docs' -Credential $credential -Silent -ReturnStatus
             $result.Success | Should Be $true
-            Assert-MockCalled Invoke-CmdKeyAdd -Times 2 -Exactly -Scope It -ParameterFilter { $Password -eq 'synthetic-new-password' }
+            Assert-MockCalled Save-WindowsCredential -Times 1 -Exactly -Scope It -ParameterFilter { $Password -eq 'synthetic-new-password' }
             Assert-MockCalled Invoke-NetUseWithCredential -Times 1 -Exactly -Scope It -ParameterFilter { $Username -eq 'test-user' -and $Password -eq 'synthetic-new-password' }
             Assert-MockCalled Invoke-CmdKeyDelete -Times 0 -Exactly -Scope It
         }
 
-        It "creates both bare-server and UNC credential targets" {
+        It "saves the credential for the bare server name, which Windows accepts" {
             $targets = @(Get-CredentialTargetsForSharePath -SharePath '\\srv\docs')
 
-            ($targets -contains 'srv') | Should Be $true
-            ($targets -contains '\\srv') | Should Be $true
+            $targets.Count | Should Be 1
+            $targets[0] | Should Be 'srv'
         }
 
-        It "always passes supplied credentials to net use" {
+        It "always passes supplied credentials to the mapping" {
             $connectText = (Get-Command Connect-NetworkShare).ScriptBlock.ToString()
             $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
             $wrapperText = $sourceAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-NetUseWithCredential' }, $true).Extent.Text
@@ -321,18 +361,19 @@ finally {
             $connectText | Should Match 'Invoke-NetUseWithCredential'
             $connectText | Should Match '-Username \$user'
             $connectText | Should Match '-Password \$plainPassword'
-            $wrapperText | Should Match 'net use "\$drive`:\" \$share /USER:\$username \$password \$flag'
+            $wrapperText | Should Match 'Invoke-NativeDriveMapping'
+            $wrapperText | Should Match '-Username \$username -Password \$password'
         }
 
-        It "uses cmdkey only for persistent mappings" {
+        It "saves Windows credentials only for persistent mappings" {
             $functionText = (Get-Command Connect-NetworkShare).ScriptBlock.ToString()
             $persistentBlock = [regex]::Match($functionText, 'if \(\$persistent\) \{(?s).*?\n        \}\r?\n        \r?\n        \$netUseTimeout')
 
             $persistentBlock.Success | Should Be $true
-            $persistentBlock.Value | Should Match 'Invoke-CmdKey'
+            $persistentBlock.Value | Should Match 'Save-WindowsCredential'
 
             $outsidePersistentBlock = $functionText.Remove($persistentBlock.Index, $persistentBlock.Length)
-            $outsidePersistentBlock | Should Not Match 'Invoke-CmdKey'
+            $outsidePersistentBlock | Should Not Match 'Save-WindowsCredential'
             $outsidePersistentBlock | Should Not Match 'cmdkey'
         }
     }
@@ -464,9 +505,49 @@ finally {
         It "hides a dedicated console instead of leaving a minimized taskbar button" {
             $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
             $handoff = $sourceAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Hide-ConsoleWindow' }, $true)
-            $handoff.Extent.Text | Should Match 'GetConsoleProcessList'
-            $handoff.Extent.Text | Should Match 'GetConsoleProcessList\(\$consoleProcesses, \$consoleProcesses.Length\) -ne 1'
-            $handoff.Extent.Text | Should Match 'ShowWindow\(\$hWnd, 0\)'
+            $handoff.Extent.Text | Should Match 'Get-ConsoleWindowInfo'
+            $handoff.Extent.Text | Should Match 'ProcessCount -ne 1'
+            $handoff.Extent.Text | Should Match 'ShowWindow\(\$console\.Handle, 0\)'
+        }
+
+        It "reads the console of the test host without failing" {
+            $info = Get-ConsoleWindowInfo
+            $info.PSObject.Properties.Name -contains 'ClassName' | Should Be $true
+            $info.ProcessCount -ge 0 | Should Be $true
+        }
+
+        It "recognizes a console shown by Windows Terminal only when Share Manager owns it alone" {
+            Mock Get-ConsoleWindowInfo { [PSCustomObject]@{ Handle = [IntPtr]42; ClassName = 'PseudoConsoleWindow'; ProcessCount = 1 } }
+            Test-TerminalHostedConsole | Should Be $true
+            Mock Get-ConsoleWindowInfo { [PSCustomObject]@{ Handle = [IntPtr]42; ClassName = 'PseudoConsoleWindow'; ProcessCount = 2 } }
+            Test-TerminalHostedConsole | Should Be $false
+            Mock Get-ConsoleWindowInfo { [PSCustomObject]@{ Handle = [IntPtr]42; ClassName = 'ConsoleWindowClass'; ProcessCount = 1 } }
+            Test-TerminalHostedConsole | Should Be $false
+            Mock Get-ConsoleWindowInfo { [PSCustomObject]@{ Handle = [IntPtr]::Zero; ClassName = ''; ProcessCount = 0 } }
+            Test-TerminalHostedConsole | Should Be $false
+            Mock Get-ConsoleWindowInfo { throw 'no console' }
+            Test-TerminalHostedConsole | Should Be $false
+        }
+
+        It "opens the GUI in a hidden process when Windows Terminal shows the console" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
+            Mock Test-TerminalHostedConsole { $true }
+            Mock Start-ShareManagerProcess { }
+            Mock Resolve-GuiHost { 'Standard' }
+            Mock Show-GUI { }
+            Mock Start-GuiRunner { }
+            Start-GuiMode -NeedsSetup $false
+            Assert-MockCalled Start-ShareManagerProcess -Times 1 -Exactly -Scope It -ParameterFilter { $Mode -eq 'GUI' -and -not $HostPath -and -not $NoHostSwitch }
+            Assert-MockCalled Show-GUI -Times 0 -Exactly -Scope It
+            Assert-MockCalled Resolve-GuiHost -Times 0 -Exactly -Scope It
+        }
+
+        It "keeps the current PowerShell for the hidden GUI process when asked not to switch" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
+            Mock Test-TerminalHostedConsole { $true }
+            Mock Start-ShareManagerProcess { }
+            Start-GuiMode -NeedsSetup $false -NoHostSwitch
+            Assert-MockCalled Start-ShareManagerProcess -Times 1 -Exactly -Scope It -ParameterFilter { $Mode -eq 'GUI' -and $HostPath -eq (Get-PowerShellHostPath) -and $NoHostSwitch }
         }
     }
 
@@ -496,14 +577,15 @@ finally {
             $scriptText | Should Match 'function Invoke-AutoMapNetUseMap'
             $scriptText | Should Match '\$cfg\.Preferences\.PSObject\.Properties\[''NetUseTimeoutSeconds''\]'
             $scriptText | Should Match 'Wait-Job -Job \$job -Timeout \$TimeoutSeconds'
-            $scriptText | Should Match 'Mapping attempt \$\{i\}: \$drive -> \$share \(\$name, timeout \$\{netUseTimeoutSeconds\}s\)'
+            $scriptText | Should Match 'Mapping attempt \$\{i\}: \$drive \(\$name, timeout \$\{netUseTimeoutSeconds\}s\)'
         }
 
         It "does not map through cmd.exe with interpolated passwords" {
             $scriptText = Get-Content -Path $script:ScriptPath -Raw
 
             $scriptText | Should Not Match 'cmd /c "net use `"\$drive`" `"\$share`" /user:\$user \$plainPW'
-            $scriptText | Should Match 'net use \$drive \$share /USER:\$username \$password /PERSISTENT:YES'
+            $scriptText | Should Not Match 'net use \$drive \$share /USER:'
+            $scriptText | Should Match '& \$map -Drive \$drive -Share \$share -Username \$username -Password \$password -Remember \$true'
         }
 
         It "frees SecureString BSTR memory after plaintext extraction" {
@@ -519,7 +601,7 @@ finally {
             $scriptText | Should Match 'function Get-AutoMapCredentialTargets'
             $scriptText | Should Match 'function Set-AutoMapCredentialTarget'
             $scriptText | Should Not Match 'cmdkey /delete:\$ServerTarget'
-            $scriptText | Should Match "'/add:' \+ \`$ServerTarget"
+            $scriptText | Should Match 'WriteDomainCredential\(\$ServerTarget, \$Username, \$Password\)'
             $scriptText | Should Match 'foreach \(\$credentialTarget in @\(Get-AutoMapCredentialTargets -SharePath \$share\)\)'
             $scriptText | Should Match 'Set-AutoMapCredentialTarget -ServerTarget \$credentialTarget -Username \$user -Password \$plainPW'
         }
@@ -547,9 +629,9 @@ finally {
             (ConvertTo-UncPathInput -Path "  '\\server\share'  ").Path | Should Be '\\server\share'
         }
         It "suggests the malformed server prefix without silently changing it" {
-            $result = ConvertTo-UncPathInput -Path '\\`\192.168.1.2\backup'
-            $result.Path | Should Be '\\`\192.168.1.2\backup'
-            $result.Suggestion | Should Be '\\192.168.1.2\backup'
+            $result = ConvertTo-UncPathInput -Path '\\`\192.168.1.100\share'
+            $result.Path | Should Be '\\`\192.168.1.100\share'
+            $result.Suggestion | Should Be '\\192.168.1.100\share'
         }
         It "preserves backticks inside share and folder names" {
             $result = ConvertTo-UncPathInput -Path '\\server\back`up\folder`name'
@@ -558,6 +640,20 @@ finally {
         }
         It "supports omitted UNC prefixes and leaves empty input invalid" {
             (ConvertTo-UncPathInput -Path 'server\share').Path | Should Be '\\server\share'
+        }
+
+        It "repairs paths typed or pasted in other forms" {
+            foreach ($typed in @('\192.168.1.100\share', '\\\192.168.1.100\share', '\\192.168.1.100\\share', '//192.168.1.100/share',
+                '192.168.1.100/share', 'smb://192.168.1.100/share', 'SMB://192.168.1.100/share/', 'file://192.168.1.100/share', '\\192.168.1.100\share\')) {
+                (ConvertTo-UncPathInput -Path $typed).Path | Should Be '\\192.168.1.100\share'
+            }
+            (ConvertTo-UncPathInput -Path '\\nas\backup\photos 2024\').Path | Should Be '\\nas\backup\photos 2024'
+            (ConvertTo-UncPathInput -Path '\\').Path | Should Be ''
+        }
+
+        It "explains paths that cannot be repaired" {
+            (Get-UncPathValidation -Path (ConvertTo-UncPathInput -Path '\\192.168.1.100').Path).Message | Should Match 'Add the share name after the server, such as \\\\192\.168\.1\.100\\share'
+            (Get-UncPathValidation -Path (ConvertTo-UncPathInput -Path 'C:\Backup').Path).Message | Should Match 'folder on this PC'
             (Test-ValidUncPath -Path (ConvertTo-UncPathInput -Path ' ').Path) | Should Be $false
         }
     }
@@ -1141,7 +1237,6 @@ finally {
             $loop = $autoAst.Find({ param($node) $node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Extent.Text -like 'foreach ($s in $cfg.Shares)*' }, $true)
             $script:AutoLoop = [scriptblock]::Create($loop.Extent.Text)
             $script:NativeCalls = 0
-            $script:FallbackCalls = 0
             $script:DeletedMappings = 0
             $script:MapCalls = 0
             $script:WorkerResult = $null
@@ -1150,7 +1245,8 @@ finally {
             function Receive-Job { [CmdletBinding()] param($Job) return $script:WorkerResult }
             function Stop-Job { [CmdletBinding()] param($Job) }
             function Remove-Job { [CmdletBinding()] param($Job, [switch]$Force) }
-            function net { $script:FallbackCalls++; $global:LASTEXITCODE = 0 }
+            # Stands in for the Windows API mapping; the job receives it as text.
+            function Invoke-NativeDriveMapping { param($Drive, $Share, $Username, $Password, $Remember, $Source) [PSCustomObject]@{ ExitCode = 0; Output = "drive=$Drive user=$Username password=$Password remember=$Remember" } }
             function New-SmbMapping {
                 [CmdletBinding()] param($LocalPath, $RemotePath, $UserName, $Password, $Persistent, [switch]$SaveCredentials)
                 $script:NativeCalls++
@@ -1169,47 +1265,41 @@ finally {
             $script:NativeCalls | Should Be 1
             $script:NativeSaved | Should Be $true
             $script:NativePassword | Should Be 'synthetic "& password'
-            $script:FallbackCalls | Should Be 0
+            $result.Backend | Should Be 'New-SmbMapping'
         }
 
-        It "uses explicit net use directly when the server credential was prepared" {
-            function net { $script:FallbackArguments = @($args); $script:FallbackCalls++; $global:LASTEXITCODE = 0 }
+        It "maps through the Windows API directly when the server credential was prepared" {
             $result = Invoke-AutoMapNetUseMap -Drive 'Z:' -Share '\\\\srv\docs' -Username test -Password synthetic -TimeoutSeconds 5 -CredentialPrepared $true
             $result.ExitCode | Should Be 0
-            $result.Backend | Should Be 'net use'
+            $result.Backend | Should Be 'WNetAddConnection2'
             $result.SaveErrorCode | Should BeNullOrEmpty
             $script:NativeCalls | Should Be 0
-            $script:FallbackCalls | Should Be 1
-            ($script:FallbackArguments -contains '/USER:test') | Should Be $true
-            ($script:FallbackArguments -contains 'synthetic') | Should Be $true
-            ($script:FallbackArguments -contains '/PERSISTENT:YES') | Should Be $true
+            $result.Output | Should Be 'drive=Z: user=test password=synthetic remember=True'
         }
 
-        It "retains the explicit net use fallback if saving SMB credentials fails" {
+        It "retains the explicit Windows API fallback if saving SMB credentials fails" {
             function New-SmbMapping { [CmdletBinding()] param($LocalPath, $RemotePath, $UserName, $Password, $Persistent, [switch]$SaveCredentials) throw 'Synthetic policy restriction' }
-            function net { $script:FallbackArguments = @($args); $script:FallbackCalls++; $global:LASTEXITCODE = 0 }
             $result = Invoke-AutoMapNetUseMap -Drive 'Z:' -Share '\\srv\docs' -Username test -Password synthetic -TimeoutSeconds 5
             $result.ExitCode | Should Be 0
-            $script:FallbackCalls | Should Be 1
-            ($script:FallbackArguments -contains '/USER:test') | Should Be $true
-            ($script:FallbackArguments -contains 'synthetic') | Should Be $true
+            $result.Backend | Should Be 'WNetAddConnection2'
+            $result.Output | Should Match 'user=test password=synthetic'
         }
 
-        It "does not retry rejected SMB credentials through net use" {
+        It "does not retry rejected SMB credentials through the Windows API" {
             function New-SmbMapping {
                 [CmdletBinding()] param($LocalPath, $RemotePath, $UserName, $Password, $Persistent, [switch]$SaveCredentials)
                 throw (New-Object System.Runtime.InteropServices.COMException('Synthetic logon failure', -2147023570))
             }
             $result = Invoke-AutoMapNetUseMap -Drive 'Z:' -Share '\\srv\docs' -Username test -Password synthetic -TimeoutSeconds 5
             $result.ExitCode | Should Be 1326
-            $script:FallbackCalls | Should Be 0
+            $result.Backend | Should Be 'New-SmbMapping'
         }
 
         It "refuses to switch identities when the configured password is missing" {
             $result = Invoke-AutoMapNetUseMap -Drive 'Z:' -Share '\\srv\docs' -Username test -TimeoutSeconds 5
             $result.ExitCode | Should Be 1326
             $script:NativeCalls | Should Be 0
-            $script:FallbackCalls | Should Be 0
+            $result.Backend | Should BeNullOrEmpty
         }
 
         It "records the SMB fallback reason without exposing the password" {
@@ -1562,6 +1652,7 @@ finally {
             Mock Install-PowerShell7 { }
             Resolve-GuiHost -AllowOffer | Should Be 'Standard'
             Assert-MockCalled Set-PreferenceValue -Times 1 -Exactly -Scope It -ParameterFilter { $Name -eq 'PowerShell7Prompt' -and $Value -eq 'Declined' }
+            Assert-MockCalled Set-PreferenceValue -Times 1 -Exactly -Scope It -ParameterFilter { $Name -eq 'FluentStyle' -and $Value -eq $false }
             Assert-MockCalled Install-PowerShell7 -Times 0 -Exactly -Scope It
         }
 
@@ -1585,6 +1676,10 @@ finally {
         }
 
         It "stops before setup when the GUI moves to PowerShell 7" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
+            Mock Test-TerminalHostedConsole { $false }
+            Mock Start-StartupSplash { }
+            Mock Wait-StartupHandoff { }
             Mock Resolve-GuiHost { return 'Relaunched' }
             Mock Initialize-Config-GUI { return $true }
             Mock Show-GUI { }
@@ -1595,6 +1690,10 @@ finally {
         }
 
         It "runs setup, then the standard GUI, when PowerShell 7 is not used" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
+            Mock Test-TerminalHostedConsole { $false }
+            Mock Start-StartupSplash { }
+            Mock Wait-StartupHandoff { }
             Mock Resolve-GuiHost { return 'Standard' }
             Mock Initialize-Config-GUI { return $true }
             Mock Get-PreferenceValue { return $Default }
@@ -1605,6 +1704,200 @@ finally {
             Assert-MockCalled Resolve-GuiHost -Times 1 -Exactly -Scope It -ParameterFilter { $AllowOffer }
             Assert-MockCalled Show-GUI -Times 1 -Exactly -Scope It
             $script:GuiFlavor | Should Be 'WinForms'
+        }
+    }
+
+    Context "Windows 11 style preference" {
+        It "asks about PowerShell 7 again when the Windows 11 style is turned back on" {
+            $config = New-DefaultSharesConfig
+            $config.Preferences.Theme = 'Modern'
+            $config.Preferences | Add-Member -NotePropertyName FluentStyle -NotePropertyValue $false -Force
+            $config.Preferences | Add-Member -NotePropertyName PowerShell7Prompt -NotePropertyValue 'Declined' -Force
+            Save-AllShares -Config $config | Out-Null
+            Mock Show-PreferencesForm { [PSCustomObject]@{ Theme = 'Modern'; FluentStyle = $true } }
+            Mock Show-GuiMessage { 'No' }
+            Show-PreferencesDialog
+            $saved = Get-CachedConfig -Force
+            $saved.Preferences.FluentStyle | Should Be $true
+            $saved.Preferences.PowerShell7Prompt | Should Be 'Ask'
+        }
+    }
+
+    Context "Startup window" {
+        It "keeps the startup window until a relaunched GUI is ready, and passes the signal name only to it" {
+            $script:SeenSignal = $null
+            Mock Resolve-GuiHost { $script:SeenSignal = $env:SM_STARTUP_SIGNAL; 'Relaunched' }
+            Mock Wait-StartupHandoff { }
+            Resolve-GuiHostWithHandoff -AllowOffer | Should Be 'Relaunched'
+            $script:SeenSignal | Should Match '^Local\\ShareManagerStartup_[0-9a-f]{32}$'
+            $env:SM_STARTUP_SIGNAL | Should BeNullOrEmpty
+            Assert-MockCalled Wait-StartupHandoff -Times 1 -Exactly -Scope It
+        }
+
+        It "does not wait when the GUI stays in this process" {
+            Mock Resolve-GuiHost { 'Standard' }
+            Mock Wait-StartupHandoff { }
+            Resolve-GuiHostWithHandoff | Should Be 'Standard'
+            Assert-MockCalled Wait-StartupHandoff -Times 0 -Exactly -Scope It
+        }
+
+        It "tells the parent process that the GUI is ready, once" {
+            $name = 'Local\ShareManagerTest_' + [guid]::NewGuid().ToString('N')
+            $ready = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $name)
+            try {
+                $script:StartupSignalName = $name
+                Complete-StartupSplash
+                $ready.WaitOne(0) | Should Be $true
+                $script:StartupSignalName | Should BeNullOrEmpty
+                { Complete-StartupSplash } | Should Not Throw
+            } finally { $ready.Dispose(); $script:StartupSignalName = $null }
+        }
+
+        It "shows no own startup window when a parent process shows one" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
+            Mock Test-TerminalHostedConsole { $false }
+            Mock Start-StartupSplash { }
+            Mock Resolve-GuiHost { 'Standard' }
+            Mock Start-GuiRunner { }
+            Mock Get-PreferenceValue { $Default }
+            Mock Show-GUI { }
+            $env:SM_STARTUP_SIGNAL = 'Local\ShareManagerTest_parent'
+            try { Start-GuiMode -NeedsSetup $false } finally { $env:SM_STARTUP_SIGNAL = $null }
+            Assert-MockCalled Start-StartupSplash -Times 0 -Exactly -Scope It
+            $env:SM_STARTUP_SIGNAL | Should BeNullOrEmpty
+        }
+    }
+
+    Context "GUI availability" {
+        It "finds the GUI available in this test session" {
+            $environment = Get-GuiEnvironment
+            $environment.IsWindows | Should Be $true
+            $environment.FormsError | Should BeNullOrEmpty
+        }
+
+        It "names why the GUI cannot open" {
+            Mock Get-GuiEnvironment { [PSCustomObject]@{ IsWindows = $true; Remote = $false; UserInteractive = $true; FormsError = $null } }
+            (Test-GuiAvailability).Available | Should Be $true
+            Mock Get-GuiEnvironment { [PSCustomObject]@{ IsWindows = $true; Remote = $true; UserInteractive = $false; FormsError = $null } }
+            (Test-GuiAvailability).Reason | Should Match 'remote'
+            Mock Get-GuiEnvironment { [PSCustomObject]@{ IsWindows = $true; Remote = $false; UserInteractive = $false; FormsError = $null } }
+            (Test-GuiAvailability).Reason | Should Match 'no desktop'
+            Mock Get-GuiEnvironment { [PSCustomObject]@{ IsWindows = $true; Remote = $false; UserInteractive = $true; FormsError = 'missing' } }
+            $result = Test-GuiAvailability
+            $result.Available | Should Be $false
+            $result.Reason | Should Match 'Windows Forms'
+        }
+    }
+
+    Context "CLI when the GUI cannot open" {
+        It "starts the CLI and saves CLI as the startup mode" {
+            $config = New-DefaultSharesConfig
+            $config.Preferences.PreferredMode = 'GUI'
+            Save-AllShares -Config $config | Out-Null
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $false; Reason = 'this session has no desktop' } }
+            Mock Start-CliMode { }
+            Mock Show-GUI { }
+            Mock Start-StartupSplash { }
+            Mock Write-Host { }
+            Start-GuiMode -NeedsSetup $false
+            Assert-MockCalled Start-CliMode -Times 1 -Exactly -Scope It
+            Assert-MockCalled Show-GUI -Times 0 -Exactly -Scope It
+            Assert-MockCalled Start-StartupSplash -Times 0 -Exactly -Scope It
+            (Get-CachedConfig -Force).Preferences.PreferredMode | Should Be 'CLI'
+            $script:UseGUI | Should Be $false
+        }
+
+        It "runs the CLI setup when setup is still needed" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $false; Reason = 'Windows Forms is not installed' } }
+            Mock Initialize-Config-CLI { $true }
+            Mock Initialize-Config-GUI { $true }
+            Mock Start-CliMode { }
+            Mock Write-Host { }
+            Start-GuiMode -NeedsSetup $true
+            Assert-MockCalled Initialize-Config-CLI -Times 1 -Exactly -Scope It
+            Assert-MockCalled Initialize-Config-GUI -Times 0 -Exactly -Scope It
+            Assert-MockCalled Start-CliMode -Times 1 -Exactly -Scope It
+        }
+    }
+
+    Context "Log privacy" {
+        It "removes network paths, profile folders and the user and computer names" {
+            $text = "Mapped Z to \\192.168.1.100\share\photos; shortcut C:\Users\anna\Desktop\Share Manager.lnk -> D:\Users\anna\Downloads\Share_Manager.ps1"
+            $safe = Protect-LogText -Text $text
+            $safe | Should Be 'Mapped Z to <network path>; shortcut %USERPROFILE%\Desktop\Share Manager.lnk -> %USERPROFILE%\Downloads\Share_Manager.ps1'
+            $previousUser = $env:USERNAME; $previousComputer = $env:COMPUTERNAME
+            try {
+                $env:USERNAME = 'anna'; $env:COMPUTERNAME = 'ANNA-PC'
+                Protect-LogText -Text 'Signed in as anna on ANNA-PC; annabel stays' | Should Be 'Signed in as <user> on <computer>; annabel stays'
+                $env:USERNAME = 'al'
+                Protect-LogText -Text 'al is too short to replace safely' | Should Be 'al is too short to replace safely'
+            } finally { $env:USERNAME = $previousUser; $env:COMPUTERNAME = $previousComputer }
+            Protect-LogText -Text '' | Should Be ''
+        }
+
+        It "writes personal details only when DEBUG logging is on" {
+            $previousLevel = $script:MinLogLevel
+            try {
+                $script:MinLogLevel = $script:LogLevelMap['INFO']
+                Write-ActionLog -Message 'Mapped Q to \\nas\private' -Category 'Test' -Data @{ output = @('System error 53 on \\nas\private') }
+                $line = @(Get-Content -LiteralPath $logPath)[-1]
+                $line | Should Match 'Mapped Q to <network path>'
+                $line | Should Not Match 'nas'
+                (@(Get-Content -LiteralPath $eventsPath)[-1] | ConvertFrom-Json).data.output | Should Be 'System error 53 on <network path>'
+                $script:MinLogLevel = $script:LogLevelMap['DEBUG']
+                Write-ActionLog -Message 'Mapped Q to \\nas\private' -Category 'Test'
+                @(Get-Content -LiteralPath $logPath)[-1] | Should Match ([regex]::Escape('\\nas\private'))
+            } finally { $script:MinLogLevel = $previousLevel }
+        }
+
+        It "throttles repeated messages without a key" {
+            Write-ActionLog -Message 'Throttled once' -Category 'Test' -OncePerSeconds 60
+            Write-ActionLog -Message 'Throttled once' -Category 'Test' -OncePerSeconds 60
+            @(Get-Content -LiteralPath $logPath | Where-Object { $_ -match 'Throttled once' }).Count | Should Be 1
+        }
+    }
+
+    Context "PowerShell 7 MSIX package" {
+        BeforeEach {
+            $script:PackageRoot = 'HKCU:\Software\ShareManagerTests'
+            $script:PackageKey = Join-Path $script:PackageRoot ([guid]::NewGuid().ToString('N'))
+            New-Item -Path $script:PackageKey -Force | Out-Null
+            $script:AliasFolder = Join-Path ([IO.Path]::GetTempPath()) ('smalias_' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path (Join-Path $script:AliasFolder 'Microsoft.PowerShell_8wekyb3d8bbwe') -Force | Out-Null
+            $script:AddPackage = { param($Name) New-Item -Path (Join-Path $script:PackageKey $Name) | Out-Null }
+        }
+        AfterEach {
+            Remove-Item -LiteralPath $script:PackageKey -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Get-ChildItem -LiteralPath $script:PackageRoot -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $script:PackageRoot -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $script:AliasFolder -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        It "finds the newest stable package and starts it through its app alias" {
+            foreach ($name in 'Microsoft.PowerShell_7.6.1.0_x64__8wekyb3d8bbwe', 'Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe',
+                'Microsoft.PowerShellPreview_7.8.0.0_x64__8wekyb3d8bbwe', 'Microsoft.WindowsTerminal_1.25.3131.0_x64__8wekyb3d8bbwe') { & $script:AddPackage $name }
+            $alias = Join-Path $script:AliasFolder 'Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'
+            New-Item -ItemType File -Path $alias | Out-Null
+            $package = Get-PowerShell7Package -PackagesKey $script:PackageKey -AliasFolder $script:AliasFolder
+            $package.Version | Should Be ([version]'7.7.0')
+            $package.Path | Should Be $alias
+        }
+
+        It "reports no package without its alias or without a registered package" {
+            & $script:AddPackage 'Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe'
+            Get-PowerShell7Package -PackagesKey $script:PackageKey -AliasFolder $script:AliasFolder | Should BeNullOrEmpty
+            New-Item -ItemType File -Path (Join-Path $script:AliasFolder 'pwsh.exe') | Out-Null
+            (Get-PowerShell7Package -PackagesKey $script:PackageKey -AliasFolder $script:AliasFolder).Path | Should Be (Join-Path $script:AliasFolder 'pwsh.exe')
+            Remove-Item -LiteralPath (Join-Path $script:PackageKey 'Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe')
+            Get-PowerShell7Package -PackagesKey $script:PackageKey -AliasFolder $script:AliasFolder | Should BeNullOrEmpty
+        }
+
+        It "prefers a newer package and never returns a versioned WindowsApps folder" {
+            Mock Get-PowerShell7RegisteredLocations { @() }
+            Mock Get-Command { @([PSCustomObject]@{ Source = 'C:\Program Files\WindowsApps\Microsoft.PowerShell_99.0.0.0_x64__8wekyb3d8bbwe\pwsh.exe' }) } -ParameterFilter { $Name -eq 'pwsh.exe' }
+            Mock Get-PowerShell7Package { [PSCustomObject]@{ Path = 'C:\Users\anna\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'; Version = [version]'99.0.0' } }
+            $found = Get-PowerShell7Installation
+            $found.Version | Should Be ([version]'99.0.0')
+            $found.Path | Should Match 'Local\\Microsoft\\WindowsApps\\Microsoft\.PowerShell_8wekyb3d8bbwe\\pwsh\.exe$'
         }
     }
 

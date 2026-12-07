@@ -26,13 +26,17 @@ only created when you ask for it.
 - They are never written to a log, a configuration export or a message, at any log level.
 - When you connect, Windows uses them to sign in to the file server. For reconnect at logon they
   are also saved in Windows Credential Manager for that server.
+- They are handed to Windows directly, never on a command line where other programs could read
+  them.
 - Remove them at any time in the [Credential Center](credentials.md#remove-a-password).
 
 ## Logs
 
 At the default level (`INFO`) logs record what happened (startup, adding or connecting a share,
 results and errors) without usernames, share paths or computer names. Each run gets a random
-session ID so events can be grouped without identifying you.
+session ID so events can be grouped without identifying you. Where a message would still contain
+such details, for example in an error from Windows, they are replaced by placeholders such as
+`<network path>`, `%USERPROFILE%`, `<user>` and `<computer>`.
 
 The `DEBUG` level adds usernames, paths, computer names and connection details. It is off unless
 you set `$MANUAL_LOG_LEVEL = 'DEBUG'` in the script; use it only while troubleshooting.

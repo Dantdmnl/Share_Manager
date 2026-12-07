@@ -1,16 +1,28 @@
 #region Network Checks and Mapping
 
 function ConvertTo-UncPathInput {
+    <# .SYNOPSIS
+        Turns what people type or paste into \\server\share form. Repairs only what has one meaning:
+        quotes, smb:// and file:// links, forward slashes, missing or extra backslashes and a trailing
+        backslash. Path is the result; Suggestion is offered for a stray backtick before the server.
+    #>
     param([string]$Path)
-    $value = $Path.Trim()
+    $value = ([string]$Path).Trim()
     if ($value.Length -ge 2 -and (($value[0] -eq '"' -and $value[$value.Length - 1] -eq '"') -or
         ($value[0] -eq "'" -and $value[$value.Length - 1] -eq "'"))) {
         $value = $value.Substring(1, $value.Length - 2).Trim()
     }
+    if ($value) {
+        # smb://nas/share (macOS, Linux, NAS web pages) and file://nas/share (browsers).
+        $value = $value -replace '^(?i)(smb|cifs|file):(?=[\\/])', ''
+        $value = $value.Replace('/', '\')
+        # Exactly two backslashes before the server, single ones between parts, none at the end.
+        $value = '\\' + (($value.TrimStart('\') -replace '\\{2,}', '\').TrimEnd('\'))
+        if ($value -eq '\\') { $value = '' }
+    }
     $suggestion = $null
     # Only repair the accidental backtick/separator before the server, never path components.
     if ($value.StartsWith('\\`\')) { $suggestion = '\\' + $value.Substring(4) }
-    if ($value -and -not $value.StartsWith('\')) { $value = '\\' + $value }
     [PSCustomObject]@{ Path = $value; Suggestion = $suggestion }
 }
 
@@ -137,9 +149,103 @@ function Invoke-NetUseQuery {
     return (net use "$DriveLetter`:" 2>&1 | Out-String)
 }
 
-function Invoke-NetUseWithCredential {
+function Get-NativeNetworkSource {
+    <# .SYNOPSIS
+        C# for mapping drives and saving Windows credentials through the Windows API. Programs such as
+        net use and cmdkey take the password as a command-line argument, which other programs of the
+        same user (and process auditing) can read; these calls keep it in memory. The AutoMap logon
+        script embeds the same source.
+    #>
+    return @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShareManagerNetwork {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private class NetResource {
+        public int Scope; public int Type; public int DisplayType; public int Usage;
+        public string LocalName; public string RemoteName; public string Comment; public string Provider;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct Credential {
+        public int Flags; public int Type; public string TargetName; public string Comment;
+        public int LastWrittenLow; public int LastWrittenHigh; public int CredentialBlobSize; public IntPtr CredentialBlob;
+        public int Persist; public int AttributeCount; public IntPtr Attributes;
+        public string TargetAlias; public string UserName;
+    }
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    private static extern int WNetAddConnection2W(NetResource resource, string password, string userName, int flags);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredWriteW(ref Credential credential, int flags);
+
+    // Maps a disk resource. Empty user name and password use the signed-in identity.
+    // remember: CONNECT_UPDATE_PROFILE, so Windows restores the drive at logon.
+    public static int AddConnection(string localName, string remoteName, string userName, string password, bool remember) {
+        NetResource resource = new NetResource();
+        resource.Type = 1;
+        resource.LocalName = localName;
+        resource.RemoteName = remoteName;
+        return WNetAddConnection2W(resource,
+            String.IsNullOrEmpty(password) ? null : password,
+            String.IsNullOrEmpty(userName) ? null : userName,
+            remember ? 1 : 0);
+    }
+
+    // Saves a domain password credential with enterprise persistence, as cmdkey /add does.
+    public static int WriteDomainCredential(string target, string userName, string password) {
+        IntPtr blob = Marshal.StringToCoTaskMemUni(password);
+        try {
+            Credential credential = new Credential();
+            credential.Type = 2;
+            credential.TargetName = target;
+            credential.UserName = userName;
+            credential.CredentialBlob = blob;
+            credential.CredentialBlobSize = password.Length * 2;
+            credential.Persist = 3;
+            return CredWriteW(ref credential, 0) ? 0 : Marshal.GetLastWin32Error();
+        } finally {
+            Marshal.ZeroFreeCoTaskMemUnicode(blob);
+        }
+    }
+}
+"@
+}
+
+function Invoke-NativeDriveMapping {
+    <# .SYNOPSIS
+        Maps a drive through the Windows API, so the password is not on a command line. Mapping jobs
+        run it in their own process, so it loads the API itself from -Source.
+    #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
-        Justification='Internal net use boundary requires separate string arguments for explicit native credentials.')]
+        Justification='Internal mapping boundary; the password goes to the Windows API in memory.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
+        Justification='Internal mapping boundary; the password goes to the Windows API in memory.')]
+    param([string]$Drive, [string]$Share, [string]$Username, [string]$Password, [bool]$Remember, [string]$Source)
+    try {
+        if (-not ('ShareManagerNetwork' -as [type])) { Add-Type -TypeDefinition $Source -ErrorAction Stop }
+    } catch {
+        # Locked-down PowerShell (Constrained Language Mode, application control) cannot load the API.
+        # Map with net use as before, so drives still connect there.
+        $arguments = @($Drive, $Share)
+        if ($Password) { $arguments += @("/USER:$Username", $Password) }
+        $arguments += $(if ($Remember) { '/PERSISTENT:YES' } else { '/PERSISTENT:NO' })
+        $netOutput = & net.exe use @arguments 2>&1
+        return [PSCustomObject]@{ Output = ($netOutput | Out-String); ExitCode = $LASTEXITCODE; Fallback = $true }
+    }
+    $code = [ShareManagerNetwork]::AddConnection($Drive, $Share, $Username, $Password, $Remember)
+    # The same wording as net use, so error classification keeps working.
+    $output = if ($code -eq 0) { 'The command completed successfully.' } else { "System error $code has occurred. $((New-Object System.ComponentModel.Win32Exception($code)).Message)" }
+    return [PSCustomObject]@{ Output = $output; ExitCode = $code }
+}
+
+function Invoke-NetUseWithCredential {
+    <# .SYNOPSIS
+        Maps a drive with explicit credentials in a separate process, so a hanging server cannot block
+        Share Manager past the timeout.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
+        Justification='Internal mapping boundary requires separate string arguments for explicit native credentials.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
+        Justification='The password crosses into the mapping process as a job argument, not a command line.')]
     param(
         [string]$DriveLetter,
         [string]$SharePath,
@@ -151,15 +257,12 @@ function Invoke-NetUseWithCredential {
 
     $job = $null
     try {
+        # The job receives the mapping function as text: it runs in another process.
         $job = Start-Job -ScriptBlock {
-            param($drive, $share, $username, $password, $flag)
-            $output = net use "$drive`:" $share /USER:$username $password $flag 2>&1
-            $exitCode = $LASTEXITCODE
-            [PSCustomObject]@{
-                Output = ($output | Out-String)
-                ExitCode = $exitCode
-            }
-        } -ArgumentList $DriveLetter, $SharePath, $Username, $Password, $PersistentFlag
+            param($mapText, $source, $drive, $share, $username, $password, $remember)
+            $map = [scriptblock]::Create($mapText)
+            & $map -Drive "$drive`:" -Share $share -Username $username -Password $password -Remember $remember -Source $source
+        } -ArgumentList (Get-Command Invoke-NativeDriveMapping).ScriptBlock.ToString(), (Get-NativeNetworkSource), $DriveLetter, $SharePath, $Username, $Password, ($PersistentFlag -eq '/PERSISTENT:YES')
 
         $completed = Wait-Job -Job $job -Timeout $TimeoutSeconds
         if ($completed) {
@@ -198,29 +301,40 @@ function Invoke-CmdKeyDelete {
     return $LASTEXITCODE
 }
 
-function Invoke-CmdKeyAdd {
+function Save-WindowsCredential {
+    <# .SYNOPSIS
+        Saves a server password in Windows Credential Manager, as cmdkey /add does, without putting
+        the password on a command line. Returns ExitCode (0 or the Windows error) and Output.
+    #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
-        Justification='Internal cmdkey boundary requires separate string arguments to preserve credential argument boundaries.')]
+        Justification='Internal credential boundary; the password goes to the Windows API in memory.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
+        Justification='Internal credential boundary; the password goes to the Windows API in memory.')]
     param(
         [string]$Target,
         [string]$Username,
         [string]$Password
     )
 
-    $cmdkeyArgs = @(('/add:' + $Target), ('/user:' + $Username), ('/pass:' + $Password))
-    $output = & cmdkey $cmdkeyArgs 2>&1
-    return [PSCustomObject]@{
-        Output = ($output | Out-String)
-        ExitCode = $LASTEXITCODE
+    try {
+        if (-not ('ShareManagerNetwork' -as [type])) { Add-Type -TypeDefinition (Get-NativeNetworkSource) }
+        $code = [ShareManagerNetwork]::WriteDomainCredential($Target, $Username, $Password)
+        $output = if ($code -eq 0) { 'Credential saved.' } else { (New-Object System.ComponentModel.Win32Exception($code)).Message }
+        return [PSCustomObject]@{ Output = $output; ExitCode = $code }
+    } catch {
+        return [PSCustomObject]@{ Output = "Credential could not be saved: $($_.Exception.Message)"; ExitCode = 1 }
     }
 }
 
 function Get-CredentialTargetsForSharePath {
+    <# .SYNOPSIS
+        The Credential Manager target for a share: the bare server name, which Windows uses when it
+        reconnects the drive. Windows rejects "\\server" as a target (error 87).
+    #>
     param([string]$SharePath)
 
     if ($SharePath -match '^\\\\([^\\]+)') {
-        $server = $Matches[1]
-        return @($server, "\\$server") | Sort-Object -Unique
+        return @($Matches[1])
     }
     return @($SharePath)
 }
@@ -301,7 +415,7 @@ function Connect-NetworkShare {
 
             foreach ($target in $credentialTargets) {
                 # Matching usernames do not establish that the stored password is current.
-                $cmdkeyResult = Invoke-CmdKeyAdd -Target $target -Username $user -Password $plainPassword
+                $cmdkeyResult = Save-WindowsCredential -Target $target -Username $user -Password $plainPassword
                 if ($cmdkeyResult.ExitCode -ne 0) {
                     Write-ActionLog -Message "Credential Manager update failed (exit code: $($cmdkeyResult.ExitCode)); continuing with supplied mapping credentials" -Level WARN -Category 'Credentials'
                 }
@@ -345,7 +459,7 @@ function Connect-NetworkShare {
                 
                 # Classify error for better diagnostics
                 $errorType = "Unknown"
-                if ($lastError -match "1326|Logon failure") { $errorType = "Authentication" }
+                if ($lastError -match "\b(1326|86)\b|Logon failure|password is not correct") { $errorType = "Authentication" }
                 elseif ($lastError -match "53|network path") { $errorType = "PathNotFound" }
                 elseif ($lastError -match "67|network name") { $errorType = "InvalidPath" }
                 elseif ($lastError -match "1219|multiple connections") { $errorType = "MultipleConnections" }

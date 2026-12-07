@@ -365,6 +365,8 @@ function Show-FirstRunChoiceGUI {
         }
         if (-not $form.Tag) { $form.Tag = [PSCustomObject]@{ Action = 'Cancel' } }
     })
+    # The first window after the startup window: take the front, then close that one.
+    $form.Add_Shown({ [void](Set-GuiForeground -Handle $form.Handle); Complete-StartupSplash })
     Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
     $choice = $form.Tag
@@ -485,7 +487,11 @@ function Get-UncPathValidation {
 
     $message = 'Enter a path such as \\server\share.'
     $suggestion = $null
-    if ($Path -match '^\\\\([^\\]+)\\') {
+    if ($Path -match '^\\\\[A-Za-z]:') {
+        $message = 'That is a folder on this PC. Enter a network path such as \\server\share.'
+    } elseif ($Path -match '^\\\\([^\\]+)$') {
+        $message = "Add the share name after the server, such as \\$($Matches[1])\share."
+    } elseif ($Path -match '^\\\\([^\\]+)\\') {
         $server = $Matches[1]
         if ($server -match '[\s/:*?"<>|]') {
             $message = 'The server name contains a space or an invalid character.'

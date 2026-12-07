@@ -290,7 +290,8 @@ function Invoke-GuiReconnectDropped {
         $cred = $null
         try { $cred = Get-CredentialForShare -Username $share.Username } catch { $cred = $null }
         if (-not $cred) {
-            Write-ActionLog -Message "Reconnect dropped drives: no saved password for $($share.Username), skipping $($share.Name)" -Level WARN -Category 'Connection' -OncePerSeconds 3600
+            Write-ActionLog -Message "Reconnect dropped drives: no saved password, skipping $($share.Name)" -Level WARN -Category 'Connection' -Key "reconnect-nopassword-$letter" -OncePerSeconds 3600
+            Write-ActionLog -Message "Reconnect dropped drives: no saved password for $($share.Username)" -Level DEBUG -Category 'Connection' -Key "reconnect-nopassword-user-$letter" -OncePerSeconds 3600
             continue
         }
         & $OnStatus "Reconnecting $($share.Name) ($letter`:)..." 0
