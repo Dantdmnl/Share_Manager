@@ -18,7 +18,7 @@ the network. To install it, go to [Getting started](getting-started.md).
 | Part | Uses |
 | --- | --- |
 | Windows Forms window and CLI | Windows PowerShell 5.1 or PowerShell 7. |
-| Windows 11 style window | PowerShell 7.5 or later (WPF with Fluent themes, part of .NET 9). With an older PowerShell 7, Share Manager uses the standard window. |
+| Windows 11 style window | PowerShell 7.5 or later (WPF with Fluent themes, part of .NET 9). With an older PowerShell 7, Share Manager uses the standard window. The standard window (**Classic**, and **Modern** without Windows 11 style) always opens in Windows PowerShell 5.1, also when Share Manager was started in PowerShell 7. |
 | Connecting drives | The Windows networking API, as `net use` and Explorer use, for any mapped drive. |
 | Reconnect at logon (AutoMap) | A script in your Startup folder, and the password saved in Windows Credential Manager for each server. |
 | Passwords | Windows Data Protection API (DPAPI) for your account; see [Credentials](credentials.md). |

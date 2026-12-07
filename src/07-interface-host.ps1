@@ -30,6 +30,17 @@ function Get-PowerShellHostPath {
     return (Join-Path $PSHOME $exe)
 }
 
+function Get-WindowsPowerShellPath {
+    <# .SYNOPSIS
+        Windows PowerShell 5.1, where the standard (Classic and Modern) window runs. $null when missing.
+    #>
+    if ($PSVersionTable.PSEdition -ne 'Core') { return (Get-PowerShellHostPath) }
+    $root = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+    $path = Join-Path $root 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    return $null
+}
+
 function ConvertTo-PowerShellReleaseVersion {
     <# .SYNOPSIS
         Parses a stable pwsh ProductVersion such as '7.5.2 SHA: ...'. Previews return $null.
@@ -270,7 +281,8 @@ function Get-ShareManagerLaunchArguments {
 
 function Get-PreferredGuiHostPath {
     <# .SYNOPSIS
-        PowerShell 7.5+ for the Modern theme when available; otherwise the running edition.
+        PowerShell 7.5+ for the Windows 11 style when available; otherwise Windows PowerShell 5.1,
+        where the standard window looks as designed (the running edition if 5.1 is missing).
     #>
     $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
     $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
@@ -278,6 +290,8 @@ function Get-PreferredGuiHostPath {
         $pwsh = Get-PowerShell7Installation
         if ($pwsh -and $pwsh.Version -ge (Get-FluentRequirement).PowerShell) { return $pwsh.Path }
     }
+    $windowsPowerShell = Get-WindowsPowerShellPath
+    if ($windowsPowerShell) { return $windowsPowerShell }
     return (Get-PowerShellHostPath)
 }
 
@@ -301,7 +315,16 @@ function Start-ShareManagerProcess {
     if ($Mode -eq 'CLI') {
         Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c start `"Share Manager CLI`" `"$HostPath`" $argumentLine") -WindowStyle Hidden
     } else {
-        $script:LastStartedProcess = Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden -PassThru
+        # PowerShell 7 hands its module folders to child processes. Windows PowerShell 5.1 then cannot
+        # load ConvertTo-SecureString and no saved password decrypts; without the variable it uses its own.
+        $modulePath = $env:PSModulePath
+        $resetModulePath = $PSVersionTable.PSEdition -eq 'Core' -and (Split-Path -Leaf $HostPath) -ieq 'powershell.exe'
+        try {
+            if ($resetModulePath) { Remove-Item -Path Env:PSModulePath -ErrorAction SilentlyContinue }
+            $script:LastStartedProcess = Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden -PassThru
+        } finally {
+            if ($resetModulePath) { $env:PSModulePath = $modulePath }
+        }
         # The new process opens the window: let it come to the front.
         if ($script:LastStartedProcess) { Grant-ForegroundTo -ProcessId $script:LastStartedProcess.Id }
     }
@@ -408,7 +431,7 @@ function Invoke-GuiBackgroundTask {
         $progress = New-Object System.Windows.Forms.ProgressBar
         $progress.Dock = 'Bottom'
         $progress.Style = 'Marquee'
-        $dialog.Controls.AddRange(@($label, $progress))
+        $dialog.Controls.AddRange([System.Windows.Forms.Control[]]@($label, $progress))
         if ($definitions) { $null = $worker.AddScript($definitions -join "`n") }
         $null = $worker.AddScript($ScriptBlock.ToString())
         foreach ($argument in $ArgumentList) { $null = $worker.AddArgument($argument) }
@@ -471,7 +494,7 @@ function Show-PowerShell7Offer {
     $later.Text = 'No thanks'
     $later.SetBounds(336, 206, 100, 30)
     $later.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $form.Controls.AddRange(@($heading, $body, $note, $install, $later))
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($heading, $body, $note, $install, $later))
     $form.AcceptButton = $install
     $form.CancelButton = $later
     # The first window after the startup window: take the front, then close that one.
@@ -539,6 +562,28 @@ function Invoke-PowerShell7Setup {
 function Resolve-GuiHost {
     <# .SYNOPSIS
         Chooses the GUI host and acts on it. Returns Fluent, Standard or Relaunched.
+    .DESCRIPTION
+        The standard (Classic and Modern) window belongs in Windows PowerShell 5.1, as before 2.7:
+        when PowerShell 7 would show it, for example after switching away from the Windows 11 style,
+        the GUI moves to 5.1. -NoHostSwitch keeps it here, so a process started by a host switch
+        never switches back.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme, [string]$Edition = $PSVersionTable.PSEdition)
+    $choice = Select-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme
+    if ($choice -eq 'Standard' -and $Edition -eq 'Core' -and -not $NoHostSwitch) {
+        $windowsPowerShell = Get-WindowsPowerShellPath
+        if ($windowsPowerShell) {
+            Write-ActionLog -Message 'Opening the standard window in Windows PowerShell 5.1' -Category 'Host'
+            Start-ShareManagerProcess -Mode GUI -HostPath $windowsPowerShell -NoHostSwitch
+            return 'Relaunched'
+        }
+    }
+    return $choice
+}
+
+function Select-GuiHost {
+    <# .SYNOPSIS
+        Resolve-GuiHost without the move to Windows PowerShell 5.1. Returns Fluent, Standard or Relaunched.
     .PARAMETER AllowOffer
         Ask once to install or update PowerShell 7 when it would enable the Fluent interface.
     .PARAMETER Theme
@@ -722,6 +767,15 @@ function Start-GuiMode {
         # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
         $script:GuiFlavor = 'WinForms'
         Show-GUI
+    } catch {
+        # The GUI runs in a hidden console: without this, a window that cannot open fails silently.
+        Write-ActionLog -Message "The GUI could not open: $($_.Exception.Message)" -Level ERROR -Category 'GUI' -Data @{ line = $_.InvocationInfo.ScriptLineNumber }
+        Complete-StartupSplash
+        try {
+            [void](Show-GuiMessage -Message "Share Manager could not open its window:`n`n$($_.Exception.Message)`n`nThe log has the details. You can still use the CLI: start Share Manager with -StartupMode CLI." -Title 'Share Manager' -Icon Error)
+        } catch {
+            Write-ActionLog -Message "Could not show the GUI error message: $_" -Level DEBUG -Category 'GUI'
+        }
     } finally {
         # The main window closes it when shown; this covers setup, errors and early exits.
         Complete-StartupSplash

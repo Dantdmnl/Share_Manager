@@ -199,7 +199,7 @@ public class ListViewItemComparer : IComparer {
     $colEnabled.Width = 65
     $colEnabled.TextAlign = [System.Windows.Forms.HorizontalAlignment]::Center
 
-    $listView.Columns.AddRange(@($colStatus, $colName, $colDrive, $colCategory, $colPath, $colEnabled))
+    $listView.Columns.AddRange([System.Windows.Forms.ColumnHeader[]]@($colStatus, $colName, $colDrive, $colCategory, $colPath, $colEnabled))
     $form.Controls.Add($listView)
 
     # Dynamically fit columns to avoid horizontal scrollbar while using available width
@@ -222,6 +222,9 @@ public class ListViewItemComparer : IComparer {
             $colCategory.Width = $fixedCategory
             $colEnabled.Width = $fixedEnabled
             $colName.Width = [Math]::Max(100, $nameW)
+            # The list keeps a horizontal scrollbar it showed while shrinking (after Restore Down from
+            # a maximized window) until a column width changes: set the last one twice so it re-measures.
+            $colPath.Width = [Math]::Max(150, $pathW) - 1
             $colPath.Width = [Math]::Max(150, $pathW)
         } catch {
             Write-ActionLog -Message "Set-ListViewColumns failed: $_" -Level 'DEBUG' -Category 'UI' -OncePerSeconds 5
@@ -580,11 +583,22 @@ public class ListViewItemComparer : IComparer {
     })
     $form.Controls.Add($btnExit)
 
-    # Status bar
-    $statusBar = New-Object System.Windows.Forms.StatusBar
+    # Status bar. The standard window runs in Windows PowerShell 5.1; the StatusBar control does not
+    # exist in the Windows Forms of PowerShell 7, so there (only when 5.1 is missing) a StatusStrip
+    # with one label stands in. Both have the Text and Tag used below.
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $statusStrip = New-Object System.Windows.Forms.StatusStrip
+        $statusBar = New-Object System.Windows.Forms.ToolStripStatusLabel
+        $statusBar.Spring = $true
+        $statusBar.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+        [void]$statusStrip.Items.Add($statusBar)
+        $form.Controls.Add($statusStrip)
+    } else {
+        $statusBar = New-Object System.Windows.Forms.StatusBar
+        $form.Controls.Add($statusBar)
+    }
     $statusBar.Text = "Ready"
     $statusBar.Tag = $statusBar.Text
-    $form.Controls.Add($statusBar)
     $script:GuiBulkOperationInProgress = $false
 
     $statusResetTimer = New-Object System.Windows.Forms.Timer
@@ -918,7 +932,7 @@ public class ListViewItemComparer : IComparer {
     $miHelpAbout.Add_Click({ $btnAbout.PerformClick() })
     $menuHelp.DropDownItems.Add($miHelpAbout) | Out-Null
 
-    $mainMenu.Items.AddRange(@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
+    $mainMenu.Items.AddRange([System.Windows.Forms.ToolStripItem[]]@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
 
     function Update-SelectedShareActions {
         $selectedIds = @($listView.SelectedItems | ForEach-Object { $_.Tag })

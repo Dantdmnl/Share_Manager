@@ -229,6 +229,8 @@ function Restart-ShareManagerGui {
         Closes every window and starts the GUI again in the preferred host.
     #>
     Write-ActionLog -Message 'Restarting GUI' -Category 'Lifecycle'
+    # A startup window still open when this process exits would end in an error dialog.
+    Stop-StartupSplash
     $forms = @([System.Windows.Forms.Application]::OpenForms)
     foreach ($f in $forms) {
         try { $f.Close() } catch { Write-ActionLog -Message "Failed to close form during restart: $_" -Level DEBUG -Category 'Lifecycle' -OncePerSeconds 5 }

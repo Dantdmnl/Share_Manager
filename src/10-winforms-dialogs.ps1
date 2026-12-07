@@ -119,7 +119,7 @@ function Show-PreferencesForm {
     $chkSync.Text = "Sync share name to drive label (Explorer)"
     $chkSync.AutoSize = $true
     $chkSync.Checked = $prefs.SyncShareNameToDriveLabel
-    $connections.Controls.AddRange(@($chkPersist, $chkKeep, $chk, $chkSync))
+    $connections.Controls.AddRange([System.Windows.Forms.Control[]]@($chkPersist, $chkKeep, $chk, $chkSync))
     $layout.Controls.Add((New-GuiGroupBox -Text 'Connections' -Content $connections))
 
     # Network timeouts: label and number side by side.
@@ -165,7 +165,7 @@ function Show-PreferencesForm {
         default  { $rdoPrompt.Checked = $true }
     }
     foreach ($radio in @($rdoCLI, $rdoGUI, $rdoPrompt)) { $radio.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
-    $startup.Controls.AddRange(@($rdoCLI, $rdoGUI, $rdoPrompt))
+    $startup.Controls.AddRange([System.Windows.Forms.Control[]]@($rdoCLI, $rdoGUI, $rdoPrompt))
     $layout.Controls.Add((New-GuiGroupBox -Text 'Startup mode' -Content $startup))
 
     # Theme (hidden during initial setup)
@@ -187,7 +187,7 @@ function Show-PreferencesForm {
         $chkFluent.Enabled = $rdoModern.Checked
         $tips.SetToolTip($chkFluent, 'Use the Windows 11 (Fluent) design when PowerShell 7.5 or later is available. Clear it to keep Modern in this standard style.')
         foreach ($item in @($rdoClassic, $rdoModern)) { $item.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
-        $themeChoice.Controls.AddRange(@($rdoClassic, $rdoModern, $chkFluent))
+        $themeChoice.Controls.AddRange([System.Windows.Forms.Control[]]@($rdoClassic, $rdoModern, $chkFluent))
 
         # Modern uses the Windows 11 (Fluent) interface when PowerShell 7.5+ is available.
         $requirement = Get-FluentRequirement
@@ -234,7 +234,7 @@ function Show-PreferencesForm {
         $rdoModern.Add_CheckedChanged({ $chkFluent.Enabled = $rdoModern.Checked; & $showFluentChoice })
         $chkFluent.Add_CheckedChanged({ & $showFluentChoice })
         & $showFluentChoice
-        $theme.Controls.AddRange(@($themeChoice, $lblHost, $btnPwsh))
+        $theme.Controls.AddRange([System.Windows.Forms.Control[]]@($themeChoice, $lblHost, $btnPwsh))
         $layout.Controls.Add((New-GuiGroupBox -Text 'Theme' -Content $theme))
     }
 
@@ -442,87 +442,220 @@ function Set-GuiForeground {
     }
 }
 
+function Get-StartupSplashSource {
+    <# .SYNOPSIS
+        C# for the startup window. It draws and animates on its own background thread without running
+        PowerShell, so it cannot fail when PowerShell stops a pipeline, and it ends with the process.
+    #>
+    return @'
+using System;
+using System.Collections;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class ShareManagerSplash
+{
+    private readonly IDictionary sync;
+    private readonly bool dark;
+    private readonly Color accent;
+    private readonly ManualResetEvent closed = new ManualResetEvent(false);
+
+    // sync is shared with PowerShell: Status is the text to show, Close set to true closes the window.
+    public ShareManagerSplash(IDictionary sync, bool dark, int accentRgb)
+    {
+        this.sync = sync;
+        this.dark = dark;
+        this.accent = Color.FromArgb(255, (accentRgb >> 16) & 255, (accentRgb >> 8) & 255, accentRgb & 255);
+    }
+
+    public void Start()
+    {
+        Thread thread = new Thread(Run);
+        thread.IsBackground = true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    public bool WaitClosed(int timeoutMilliseconds)
+    {
+        return closed.WaitOne(timeoutMilliseconds);
+    }
+
+    internal bool CloseRequested
+    {
+        get { object value = sync["Close"]; return value is bool && (bool)value; }
+    }
+
+    internal string Status
+    {
+        get { return Convert.ToString(sync["Status"]); }
+    }
+
+    private void Run()
+    {
+        try
+        {
+            if (!CloseRequested)
+            {
+                using (SplashForm form = new SplashForm(this, dark, accent))
+                {
+                    Application.Run(form);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            // The startup window is a courtesy: it never stops Share Manager. The reason goes to the log.
+            sync["Error"] = exception.Message;
+        }
+        finally
+        {
+            closed.Set();
+        }
+    }
+
+    private sealed class SplashForm : Form
+    {
+        private readonly ShareManagerSplash owner;
+        private readonly Color textColor;
+        private readonly Color mutedColor;
+        private readonly Color trackColor;
+        private readonly Color borderColor;
+        private readonly Color accentColor;
+        private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
+        private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        private int position;
+
+        public SplashForm(ShareManagerSplash owner, bool dark, Color accent)
+        {
+            this.owner = owner;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            Text = "Share Manager";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(360, 132);
+            ShowInTaskbar = true;
+            Icon = SystemIcons.Application;
+            BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
+            textColor = dark ? Color.White : Color.FromArgb(27, 27, 27);
+            mutedColor = dark ? Color.FromArgb(200, 200, 200) : Color.FromArgb(96, 96, 96);
+            trackColor = dark ? Color.FromArgb(64, 64, 64) : Color.FromArgb(218, 218, 218);
+            borderColor = dark ? Color.FromArgb(60, 60, 60) : Color.FromArgb(205, 205, 205);
+            accentColor = accent;
+            timer.Interval = 16;
+            timer.Tick += OnTick;
+            Shown += delegate { timer.Start(); };
+        }
+
+        private void OnTick(object sender, EventArgs e)
+        {
+            if (owner.CloseRequested)
+            {
+                timer.Stop();
+                Close();
+                return;
+            }
+            position += Math.Max(3, ClientSize.Width / 90);
+            Invalidate();
+        }
+
+        private float GetScale(Graphics graphics)
+        {
+            // DeviceDpi needs .NET Framework 4.7; older Windows PowerShell 5.1 setups use the drawing DPI.
+            System.Reflection.PropertyInfo property = typeof(Control).GetProperty("DeviceDpi");
+            if (property != null)
+            {
+                object value = property.GetValue(this, null);
+                if (value is int && (int)value > 0) { return (int)value / 96F; }
+            }
+            return graphics.DpiX / 96F;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            float scale = GetScale(g);
+            int width = ClientSize.Width;
+            int height = ClientSize.Height;
+            using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
+            // TextRenderer draws with GDI and follows the Windows ClearType setting.
+            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            // An indeterminate bar: a segment that slides along a thin track.
+            int barX = (int)(24 * scale);
+            int barY = height - (int)(30 * scale);
+            int barWidth = width - 2 * barX;
+            int barHeight = Math.Max(2, (int)(3 * scale));
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            int segment = (int)(barWidth * 0.3);
+            int x = barX - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
+            g.ResetClip();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                timer.Dispose();
+                titleFont.Dispose();
+                textFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
+'@
+}
+
 function Start-StartupSplash {
     <# .SYNOPSIS
         Shows a small "Share Manager - Starting" window while the GUI loads, so slower PCs show
         something at once. It runs on its own thread and keeps animating while this one works.
-        Complete-StartupSplash closes it.
+        Complete-StartupSplash closes it. Where Add-Type is not allowed there is no startup window.
     #>
     param([string]$Status = 'Starting...')
     if ($script:StartupSplash) { return }
-    $splash = {
-        param($sync)
-        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-        [System.Windows.Forms.Application]::EnableVisualStyles()
+    # Compiling the window takes a moment; another thread does it, so this one keeps loading.
+    $starter = {
+        param($sync, $source)
+        if (-not ('ShareManagerSplash' -as [type])) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $references = if ($PSVersionTable.PSEdition -eq 'Core') {
+                # The Windows Forms of PowerShell 7 spans several files; take them from PowerShell's own folder.
+                @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+            } else {
+                @('System.Windows.Forms', 'System.Drawing')
+            }
+            Add-Type -TypeDefinition $source -ReferencedAssemblies $references -ErrorAction Stop
+        }
         # Follow the Windows app mode and accent color, as the Windows 11 style does.
         $dark = $false
         try { $dark = (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme') -eq 0 } catch { $dark = $false }
-        $accent = [System.Drawing.Color]::FromArgb(0, 103, 192)
+        $accent = 0x0067C0
         try {
             $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
-            $accent = [System.Drawing.Color]::FromArgb([int]($abgr -band 255), [int](($abgr -shr 8) -band 255), [int](($abgr -shr 16) -band 255))
-        } catch { $accent = [System.Drawing.Color]::FromArgb(0, 103, 192) }
-        $back = if ($dark) { [System.Drawing.Color]::FromArgb(32, 32, 32) } else { [System.Drawing.Color]::FromArgb(243, 243, 243) }
-        $sync.Brushes = @{
-            Text = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::FromArgb(27, 27, 27) }))
-            Muted = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::FromArgb(200, 200, 200) } else { [System.Drawing.Color]::FromArgb(96, 96, 96) }))
-            Track = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::FromArgb(64, 64, 64) } else { [System.Drawing.Color]::FromArgb(218, 218, 218) }))
-            Accent = New-Object System.Drawing.SolidBrush($accent)
+            $accent = [int]((($abgr -band 255) -shl 16) -bor ((($abgr -shr 8) -band 255) -shl 8) -bor (($abgr -shr 16) -band 255))
+        } catch { $accent = 0x0067C0 }
+        $window = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
+        if (-not $sync.Close) {
+            $window.Start()
+            $sync.Window = $window
         }
-        $sync.Border = New-Object System.Drawing.Pen($(if ($dark) { [System.Drawing.Color]::FromArgb(60, 60, 60) } else { [System.Drawing.Color]::FromArgb(205, 205, 205) }))
-        $sync.TitleFont = New-Object System.Drawing.Font('Segoe UI Semibold', 15)
-        $sync.TextFont = New-Object System.Drawing.Font('Segoe UI', 9.5)
-        $sync.Position = 0
-
-        $form = New-Object System.Windows.Forms.Form
-        $form.Text = 'Share Manager'
-        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-        $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-        $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
-        $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-        $form.ClientSize = New-Object System.Drawing.Size(360, 132)
-        $form.BackColor = $back
-        $form.ShowInTaskbar = $true
-        $form.Icon = [System.Drawing.SystemIcons]::Application
-        [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic,Instance').SetValue($form, $true, $null)
-        $form.Add_Paint({
-            param($formSender, $e)
-            $g = $e.Graphics
-            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
-            $scale = $formSender.DeviceDpi / 96.0
-            $width = $formSender.ClientSize.Width; $height = $formSender.ClientSize.Height
-            $g.DrawRectangle($sync.Border, 0, 0, $width - 1, $height - 1)
-            $g.DrawString('Share Manager', $sync.TitleFont, $sync.Brushes.Text, [float](24 * $scale), [float](22 * $scale))
-            $g.DrawString([string]$sync.Status, $sync.TextFont, $sync.Brushes.Muted, [float](25 * $scale), [float](58 * $scale))
-            # An indeterminate bar: a segment that slides along a thin track.
-            $barX = [int](24 * $scale); $barY = $height - [int](30 * $scale); $barWidth = $width - 2 * $barX; $barHeight = [Math]::Max(2, [int](3 * $scale))
-            $g.FillRectangle($sync.Brushes.Track, $barX, $barY, $barWidth, $barHeight)
-            $segment = [int]($barWidth * 0.3)
-            $x = $barX - $segment + ($sync.Position % ($barWidth + $segment))
-            $g.SetClip((New-Object System.Drawing.Rectangle($barX, $barY, $barWidth, $barHeight)))
-            $g.FillRectangle($sync.Brushes.Accent, $x, $barY, $segment, $barHeight)
-            $g.ResetClip()
-        })
-        $timer = New-Object System.Windows.Forms.Timer
-        $timer.Interval = 16
-        $timer.Add_Tick({
-            if ($sync.Close) { $timer.Stop(); $form.Close(); return }
-            $sync.Position += [Math]::Max(3, [int]($form.ClientSize.Width / 90))
-            $form.Invalidate()
-        })
-        $form.Add_Shown({ $timer.Start() })
-        if (-not $sync.Close) { [System.Windows.Forms.Application]::Run($form) }
-        $timer.Dispose(); $form.Dispose()
     }
     try {
-        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false })
+        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
         $runspace = [runspacefactory]::CreateRunspace()
-        $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
-        $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
         $runspace.Open()
         $shell = [powershell]::Create()
         $shell.Runspace = $runspace
-        [void]$shell.AddScript($splash.ToString()).AddArgument($sync)
+        [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
         $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
     } catch {
         Write-ActionLog -Message "Startup window unavailable: $_" -Level DEBUG -Category 'Startup'
@@ -541,15 +674,24 @@ function Stop-StartupSplash {
     $script:StartupSplash = $null
     $splash.Sync.Close = $true
     try {
-        if ($splash.Async.AsyncWaitHandle.WaitOne(3000)) {
+        # The starter finishes once the window runs (or could not be made); then the window closes itself.
+        if ($splash.Async.AsyncWaitHandle.WaitOne(5000)) {
+            if ($splash.Shell.HadErrors) {
+                Write-ActionLog -Message "Startup window unavailable: $($splash.Shell.Streams.Error[0])" -Level DEBUG -Category 'Startup'
+            }
             $splash.Shell.Dispose()
             $splash.Runspace.Dispose()
+        }
+        if ($splash.Sync.Window -and -not $splash.Sync.Window.WaitClosed(3000)) {
+            Write-ActionLog -Message 'Startup window did not close in time' -Level DEBUG -Category 'Startup'
+        }
+        if ($splash.Sync.Error) {
+            Write-ActionLog -Message "Startup window failed: $($splash.Sync.Error)" -Level DEBUG -Category 'Startup'
         }
     } catch {
         Write-ActionLog -Message "Startup window cleanup failed: $_" -Level DEBUG -Category 'Startup'
     }
 }
-
 function Complete-StartupSplash {
     <# .SYNOPSIS
         The GUI is ready: closes this process's startup window, and tells the process that started

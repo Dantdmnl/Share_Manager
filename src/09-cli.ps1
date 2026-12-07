@@ -2405,7 +2405,23 @@ function Set-CliPreferences {
         $netUseTimeout = Get-PreferenceValue -Name 'NetUseTimeoutSeconds' -Default 15 -AsInteger
         $mode = [string](Get-PreferenceValue -Name 'PreferredMode' -Default 'Prompt')
         if (-not $mode) { $mode = 'Prompt' }
-        $shortcutView = Get-DesktopShortcutView -Status (Get-DesktopShortcutStatus)
+        $modeText = if ($mode -eq 'Prompt') { 'Ask each time' } else { $mode }
+        $shortcutStatus = Get-DesktopShortcutStatus
+        $shortcutView = Get-DesktopShortcutView -Status $shortcutStatus
+        # The state as the value, what key 8 does as the note.
+        $shortcutState = switch ([string]$shortcutStatus.State) {
+            'Current' { @('Opens this copy', '(8 removes it)') }
+            'Other' { @('Another copy', '(8 points it here)') }
+            'Broken' { @('Broken', '(8 repairs it)') }
+            'Unreadable' { @('Unreadable', '(8 replaces it)') }
+            default { @('None', '(8 creates it)') }
+        }
+        # GUI style: Classic, Modern, or Modern with the Windows 11 style (PowerShell 7.5+).
+        $theme = [string](Get-PreferenceValue -Name 'Theme' -Default 'Classic')
+        $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
+        $styles = @('Classic', 'Modern')
+        if ((Get-WindowsBuildNumber) -ge (Get-FluentRequirement).WindowsBuild) { $styles += 'Windows 11' }
+        $style = if ($theme -ne 'Modern') { 'Classic' } elseif ($fluentStyle -and $styles -contains 'Windows 11') { 'Windows 11' } else { 'Modern' }
 
         Clear-Host
         Write-Host ''
@@ -2422,9 +2438,15 @@ function Set-CliPreferences {
         Write-CliValueOption -Key '6' -Label 'Connect' -Value "$netUseTimeout s"
         Write-Host ''
         Write-Host '  STARTUP' -ForegroundColor Cyan
-        Write-CliValueOption -Key '7' -Label 'Start in' -Value $mode -Note '(CLI, GUI or Prompt)'
-        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutView.ButtonText
-        Write-Host "      $($shortcutView.Text)" -ForegroundColor DarkGray
+        Write-CliValueOption -Key '7' -Label 'Start in' -Value $modeText -Note '(CLI, GUI or Ask each time)'
+        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutState[0] -Note $shortcutState[1]
+        if ($shortcutStatus.State -in @('Other', 'Broken') -and $shortcutStatus.TargetScript) {
+            # Under the value column, so the path reads as part of the setting.
+            Write-Host ((' ' * 32) + $shortcutStatus.TargetScript) -ForegroundColor DarkGray
+        }
+        Write-Host ''
+        Write-Host '  WINDOW' -ForegroundColor Cyan
+        Write-CliValueOption -Key '9' -Label 'Style' -Value $style -Note "($($styles -join ', ' -replace ', ([^,]+)$', ' or $1'))"
         Write-Host ''
         Write-CliMenuOption -Key 'B' -Label 'Back'
         Write-Host ''
@@ -2455,9 +2477,20 @@ function Set-CliPreferences {
                 $modes = @('CLI', 'GUI', 'Prompt')
                 $next = $modes[([array]::IndexOf($modes, $mode) + 1) % $modes.Count]
                 [void](Set-PreferenceValue -Name 'PreferredMode' -Value $next)
-                $message = "Share Manager now starts in: $next"
+                $message = "Share Manager now starts in: $(if ($next -eq 'Prompt') { 'Ask each time' } else { $next })"
             }
             '8' { $message = Invoke-DesktopShortcutAction -Action $shortcutView.Action }
+            '9' {
+                $next = $styles[([array]::IndexOf($styles, $style) + 1) % $styles.Count]
+                [void](Set-PreferenceValue -Name 'Theme' -Value $(if ($next -eq 'Classic') { 'Classic' } else { 'Modern' }))
+                if ($next -ne 'Classic') {
+                    $wantFluent = $next -eq 'Windows 11'
+                    [void](Set-PreferenceValue -Name 'FluentStyle' -Value $wantFluent)
+                    # As in the GUI: turning the Windows 11 style on offers PowerShell 7 again when it is missing.
+                    if ($wantFluent -and -not $fluentStyle) { [void](Set-PreferenceValue -Name 'PowerShell7Prompt' -Value 'Ask') }
+                }
+                $message = "The GUI opens in the $next style next time."
+            }
             'B' { return }
             'Q' { return }
             '' { }

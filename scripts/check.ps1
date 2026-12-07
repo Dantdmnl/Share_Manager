@@ -54,9 +54,13 @@ foreach ($check in $checks) {
         'gui' {
             Invoke-Check 'First-run GUI' $windowsPowerShell (Get-ScriptArgument 'Debug\test_first_run_gui.ps1' -Sta)
             Invoke-Check 'Updater GUI' $windowsPowerShell (Get-ScriptArgument 'Debug\test_update_gui.ps1' -Sta)
+            Invoke-Check 'Standard GUI (Windows PowerShell 5.1)' $windowsPowerShell (Get-ScriptArgument 'Debug\test_standard_gui.ps1' -Sta)
             $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-            if ($pwsh) { Invoke-Check 'Fluent GUI (PowerShell 7)' $pwsh.Source (Get-ScriptArgument 'Debug\test_fluent_gui.ps1' -Sta) }
-            else { Write-Host ''; Write-Host '== Fluent GUI: skipped, PowerShell 7 is not installed.' -ForegroundColor DarkGray }
+            if ($pwsh) {
+                Invoke-Check 'Standard GUI (PowerShell 7)' $pwsh.Source (Get-ScriptArgument 'Debug\test_standard_gui.ps1' -Sta)
+                Invoke-Check 'Fluent GUI (PowerShell 7)' $pwsh.Source (Get-ScriptArgument 'Debug\test_fluent_gui.ps1' -Sta)
+            }
+            else { Write-Host ''; Write-Host '== Standard and Fluent GUI in PowerShell 7: skipped, PowerShell 7 is not installed.' -ForegroundColor DarkGray }
         }
     }
 }

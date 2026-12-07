@@ -9,8 +9,9 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ## [2.7.1] - 2026-12-07
 
 ### Added
-- A small startup window ("Share Manager - Starting...") appears as soon as the GUI starts and shows progress until the main window is ready, so slower PCs show at once that something is happening. It follows the Windows light or dark mode and accent colour, and stays up while the GUI moves to PowerShell 7.
+- A small startup window appears as soon as the GUI starts and shows progress until the main window is ready, so slower PCs show at once that something is happening. It follows the Windows light or dark mode and accent colour, and stays up while the GUI moves to PowerShell 7 or to Windows PowerShell 5.1.
 - When no window can be shown (a remote PowerShell session, SSH, a scheduled task without a desktop, or Windows Server Core without Windows Forms), Share Manager says why, starts the CLI instead and saves CLI as the startup mode. Change it back under **Preferences > Start in**.
+- CLI Preferences can set the look of the GUI window: **Style** under **Window** cycles through Classic, Modern and the Windows 11 style, as the window's Preferences do.
 
 ### Security
 - Passwords no longer appear on a command line. Connecting a share and reconnecting at logon (AutoMap) used `net use` and `cmdkey` with the password as an argument, where other programs running as you, and Windows process auditing, could read it. Share Manager now hands the password to Windows through its networking and Credential Manager APIs, in memory only. Saved credentials are stored exactly as before. Where PowerShell is locked down and cannot load the Windows API (Constrained Language Mode or application control), connecting falls back to `net use` as before, so drives still connect.
@@ -18,8 +19,11 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Changed
 - Network paths typed or pasted in other forms are corrected instead of refused: a missing or extra backslash (`\192.168.1.100\share`, `\\\nas\share`, `\\nas\\share`), forward slashes (`//nas/share`), `smb://` and `file://` links, and a trailing backslash. A path without a share name, or a folder on this PC, gets a message that says what is missing. Shares saved earlier with such a path are corrected once at startup.
 - Declining the PowerShell 7 offer turns off **Windows 11 style**, so Preferences shows the look you actually get. Turning it back on offers PowerShell 7 again.
+- CLI Preferences show the desktop shortcut's state (for example **Another copy**, with the copy it opens) with what key `8` does, and **Prompt** as **Ask each time**.
 
 ### Fixed
+- Switching from the Windows 11 style to **Modern** without it, or to **Classic**, and choosing **Restart now** closed Share Manager without opening it again, and starting Share Manager from PowerShell 7 with either theme showed an incomplete window or none. The standard window was opened in PowerShell 7, whose Windows Forms lacks a control it uses and draws it differently. Classic and Modern now always open in Windows PowerShell 5.1, as before 2.7, and look as they did there; only the Windows 11 style uses PowerShell 7. A window that cannot open shows an error and writes it to the log instead of closing silently.
+- In the Classic and Modern window, the share list kept a horizontal scrollbar after maximizing the window and restoring it, although all columns fit. The list now re-measures its columns and the scrollbar goes away.
 - The Share Manager window, the first-setup window and the PowerShell 7 offer now open in front of other windows, also after moving to PowerShell 7, instead of sometimes only flashing on the taskbar.
 - Logs at the default level no longer contain share paths, profile folders, usernames or the computer name; these are replaced by placeholders such as `<network path>` and `%USERPROFILE%`. The `DEBUG` level keeps the details for troubleshooting.
 - AutoMap started by hand from a PowerShell 7 terminal could not decrypt any saved password, so no drive was reconnected. PowerShell 7 passes its own module folders on to Windows PowerShell, which then fails to load `ConvertTo-SecureString`. The AutoMap launcher now resets the module path. At a normal logon this did not occur.

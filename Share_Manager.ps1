@@ -402,6 +402,8 @@ function Restart-ShareManagerGui {
         Closes every window and starts the GUI again in the preferred host.
     #>
     Write-ActionLog -Message 'Restarting GUI' -Category 'Lifecycle'
+    # A startup window still open when this process exits would end in an error dialog.
+    Stop-StartupSplash
     $forms = @([System.Windows.Forms.Application]::OpenForms)
     foreach ($f in $forms) {
         try { $f.Close() } catch { Write-ActionLog -Message "Failed to close form during restart: $_" -Level DEBUG -Category 'Lifecycle' -OncePerSeconds 5 }
@@ -4060,6 +4062,17 @@ function Get-PowerShellHostPath {
     return (Join-Path $PSHOME $exe)
 }
 
+function Get-WindowsPowerShellPath {
+    <# .SYNOPSIS
+        Windows PowerShell 5.1, where the standard (Classic and Modern) window runs. $null when missing.
+    #>
+    if ($PSVersionTable.PSEdition -ne 'Core') { return (Get-PowerShellHostPath) }
+    $root = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+    $path = Join-Path $root 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    return $null
+}
+
 function ConvertTo-PowerShellReleaseVersion {
     <# .SYNOPSIS
         Parses a stable pwsh ProductVersion such as '7.5.2 SHA: ...'. Previews return $null.
@@ -4300,7 +4313,8 @@ function Get-ShareManagerLaunchArguments {
 
 function Get-PreferredGuiHostPath {
     <# .SYNOPSIS
-        PowerShell 7.5+ for the Modern theme when available; otherwise the running edition.
+        PowerShell 7.5+ for the Windows 11 style when available; otherwise Windows PowerShell 5.1,
+        where the standard window looks as designed (the running edition if 5.1 is missing).
     #>
     $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
     $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
@@ -4308,6 +4322,8 @@ function Get-PreferredGuiHostPath {
         $pwsh = Get-PowerShell7Installation
         if ($pwsh -and $pwsh.Version -ge (Get-FluentRequirement).PowerShell) { return $pwsh.Path }
     }
+    $windowsPowerShell = Get-WindowsPowerShellPath
+    if ($windowsPowerShell) { return $windowsPowerShell }
     return (Get-PowerShellHostPath)
 }
 
@@ -4331,7 +4347,16 @@ function Start-ShareManagerProcess {
     if ($Mode -eq 'CLI') {
         Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c start `"Share Manager CLI`" `"$HostPath`" $argumentLine") -WindowStyle Hidden
     } else {
-        $script:LastStartedProcess = Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden -PassThru
+        # PowerShell 7 hands its module folders to child processes. Windows PowerShell 5.1 then cannot
+        # load ConvertTo-SecureString and no saved password decrypts; without the variable it uses its own.
+        $modulePath = $env:PSModulePath
+        $resetModulePath = $PSVersionTable.PSEdition -eq 'Core' -and (Split-Path -Leaf $HostPath) -ieq 'powershell.exe'
+        try {
+            if ($resetModulePath) { Remove-Item -Path Env:PSModulePath -ErrorAction SilentlyContinue }
+            $script:LastStartedProcess = Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden -PassThru
+        } finally {
+            if ($resetModulePath) { $env:PSModulePath = $modulePath }
+        }
         # The new process opens the window: let it come to the front.
         if ($script:LastStartedProcess) { Grant-ForegroundTo -ProcessId $script:LastStartedProcess.Id }
     }
@@ -4438,7 +4463,7 @@ function Invoke-GuiBackgroundTask {
         $progress = New-Object System.Windows.Forms.ProgressBar
         $progress.Dock = 'Bottom'
         $progress.Style = 'Marquee'
-        $dialog.Controls.AddRange(@($label, $progress))
+        $dialog.Controls.AddRange([System.Windows.Forms.Control[]]@($label, $progress))
         if ($definitions) { $null = $worker.AddScript($definitions -join "`n") }
         $null = $worker.AddScript($ScriptBlock.ToString())
         foreach ($argument in $ArgumentList) { $null = $worker.AddArgument($argument) }
@@ -4501,7 +4526,7 @@ function Show-PowerShell7Offer {
     $later.Text = 'No thanks'
     $later.SetBounds(336, 206, 100, 30)
     $later.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $form.Controls.AddRange(@($heading, $body, $note, $install, $later))
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($heading, $body, $note, $install, $later))
     $form.AcceptButton = $install
     $form.CancelButton = $later
     # The first window after the startup window: take the front, then close that one.
@@ -4569,6 +4594,28 @@ function Invoke-PowerShell7Setup {
 function Resolve-GuiHost {
     <# .SYNOPSIS
         Chooses the GUI host and acts on it. Returns Fluent, Standard or Relaunched.
+    .DESCRIPTION
+        The standard (Classic and Modern) window belongs in Windows PowerShell 5.1, as before 2.7:
+        when PowerShell 7 would show it, for example after switching away from the Windows 11 style,
+        the GUI moves to 5.1. -NoHostSwitch keeps it here, so a process started by a host switch
+        never switches back.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme, [string]$Edition = $PSVersionTable.PSEdition)
+    $choice = Select-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme
+    if ($choice -eq 'Standard' -and $Edition -eq 'Core' -and -not $NoHostSwitch) {
+        $windowsPowerShell = Get-WindowsPowerShellPath
+        if ($windowsPowerShell) {
+            Write-ActionLog -Message 'Opening the standard window in Windows PowerShell 5.1' -Category 'Host'
+            Start-ShareManagerProcess -Mode GUI -HostPath $windowsPowerShell -NoHostSwitch
+            return 'Relaunched'
+        }
+    }
+    return $choice
+}
+
+function Select-GuiHost {
+    <# .SYNOPSIS
+        Resolve-GuiHost without the move to Windows PowerShell 5.1. Returns Fluent, Standard or Relaunched.
     .PARAMETER AllowOffer
         Ask once to install or update PowerShell 7 when it would enable the Fluent interface.
     .PARAMETER Theme
@@ -4752,6 +4799,15 @@ function Start-GuiMode {
         # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
         $script:GuiFlavor = 'WinForms'
         Show-GUI
+    } catch {
+        # The GUI runs in a hidden console: without this, a window that cannot open fails silently.
+        Write-ActionLog -Message "The GUI could not open: $($_.Exception.Message)" -Level ERROR -Category 'GUI' -Data @{ line = $_.InvocationInfo.ScriptLineNumber }
+        Complete-StartupSplash
+        try {
+            [void](Show-GuiMessage -Message "Share Manager could not open its window:`n`n$($_.Exception.Message)`n`nThe log has the details. You can still use the CLI: start Share Manager with -StartupMode CLI." -Title 'Share Manager' -Icon Error)
+        } catch {
+            Write-ActionLog -Message "Could not show the GUI error message: $_" -Level DEBUG -Category 'GUI'
+        }
     } finally {
         # The main window closes it when shown; this covers setup, errors and early exits.
         Complete-StartupSplash
@@ -7348,7 +7404,23 @@ function Set-CliPreferences {
         $netUseTimeout = Get-PreferenceValue -Name 'NetUseTimeoutSeconds' -Default 15 -AsInteger
         $mode = [string](Get-PreferenceValue -Name 'PreferredMode' -Default 'Prompt')
         if (-not $mode) { $mode = 'Prompt' }
-        $shortcutView = Get-DesktopShortcutView -Status (Get-DesktopShortcutStatus)
+        $modeText = if ($mode -eq 'Prompt') { 'Ask each time' } else { $mode }
+        $shortcutStatus = Get-DesktopShortcutStatus
+        $shortcutView = Get-DesktopShortcutView -Status $shortcutStatus
+        # The state as the value, what key 8 does as the note.
+        $shortcutState = switch ([string]$shortcutStatus.State) {
+            'Current' { @('Opens this copy', '(8 removes it)') }
+            'Other' { @('Another copy', '(8 points it here)') }
+            'Broken' { @('Broken', '(8 repairs it)') }
+            'Unreadable' { @('Unreadable', '(8 replaces it)') }
+            default { @('None', '(8 creates it)') }
+        }
+        # GUI style: Classic, Modern, or Modern with the Windows 11 style (PowerShell 7.5+).
+        $theme = [string](Get-PreferenceValue -Name 'Theme' -Default 'Classic')
+        $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
+        $styles = @('Classic', 'Modern')
+        if ((Get-WindowsBuildNumber) -ge (Get-FluentRequirement).WindowsBuild) { $styles += 'Windows 11' }
+        $style = if ($theme -ne 'Modern') { 'Classic' } elseif ($fluentStyle -and $styles -contains 'Windows 11') { 'Windows 11' } else { 'Modern' }
 
         Clear-Host
         Write-Host ''
@@ -7365,9 +7437,15 @@ function Set-CliPreferences {
         Write-CliValueOption -Key '6' -Label 'Connect' -Value "$netUseTimeout s"
         Write-Host ''
         Write-Host '  STARTUP' -ForegroundColor Cyan
-        Write-CliValueOption -Key '7' -Label 'Start in' -Value $mode -Note '(CLI, GUI or Prompt)'
-        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutView.ButtonText
-        Write-Host "      $($shortcutView.Text)" -ForegroundColor DarkGray
+        Write-CliValueOption -Key '7' -Label 'Start in' -Value $modeText -Note '(CLI, GUI or Ask each time)'
+        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutState[0] -Note $shortcutState[1]
+        if ($shortcutStatus.State -in @('Other', 'Broken') -and $shortcutStatus.TargetScript) {
+            # Under the value column, so the path reads as part of the setting.
+            Write-Host ((' ' * 32) + $shortcutStatus.TargetScript) -ForegroundColor DarkGray
+        }
+        Write-Host ''
+        Write-Host '  WINDOW' -ForegroundColor Cyan
+        Write-CliValueOption -Key '9' -Label 'Style' -Value $style -Note "($($styles -join ', ' -replace ', ([^,]+)$', ' or $1'))"
         Write-Host ''
         Write-CliMenuOption -Key 'B' -Label 'Back'
         Write-Host ''
@@ -7398,9 +7476,20 @@ function Set-CliPreferences {
                 $modes = @('CLI', 'GUI', 'Prompt')
                 $next = $modes[([array]::IndexOf($modes, $mode) + 1) % $modes.Count]
                 [void](Set-PreferenceValue -Name 'PreferredMode' -Value $next)
-                $message = "Share Manager now starts in: $next"
+                $message = "Share Manager now starts in: $(if ($next -eq 'Prompt') { 'Ask each time' } else { $next })"
             }
             '8' { $message = Invoke-DesktopShortcutAction -Action $shortcutView.Action }
+            '9' {
+                $next = $styles[([array]::IndexOf($styles, $style) + 1) % $styles.Count]
+                [void](Set-PreferenceValue -Name 'Theme' -Value $(if ($next -eq 'Classic') { 'Classic' } else { 'Modern' }))
+                if ($next -ne 'Classic') {
+                    $wantFluent = $next -eq 'Windows 11'
+                    [void](Set-PreferenceValue -Name 'FluentStyle' -Value $wantFluent)
+                    # As in the GUI: turning the Windows 11 style on offers PowerShell 7 again when it is missing.
+                    if ($wantFluent -and -not $fluentStyle) { [void](Set-PreferenceValue -Name 'PowerShell7Prompt' -Value 'Ask') }
+                }
+                $message = "The GUI opens in the $next style next time."
+            }
             'B' { return }
             'Q' { return }
             '' { }
@@ -8433,7 +8522,7 @@ function Show-PreferencesForm {
     $chkSync.Text = "Sync share name to drive label (Explorer)"
     $chkSync.AutoSize = $true
     $chkSync.Checked = $prefs.SyncShareNameToDriveLabel
-    $connections.Controls.AddRange(@($chkPersist, $chkKeep, $chk, $chkSync))
+    $connections.Controls.AddRange([System.Windows.Forms.Control[]]@($chkPersist, $chkKeep, $chk, $chkSync))
     $layout.Controls.Add((New-GuiGroupBox -Text 'Connections' -Content $connections))
 
     # Network timeouts: label and number side by side.
@@ -8479,7 +8568,7 @@ function Show-PreferencesForm {
         default  { $rdoPrompt.Checked = $true }
     }
     foreach ($radio in @($rdoCLI, $rdoGUI, $rdoPrompt)) { $radio.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
-    $startup.Controls.AddRange(@($rdoCLI, $rdoGUI, $rdoPrompt))
+    $startup.Controls.AddRange([System.Windows.Forms.Control[]]@($rdoCLI, $rdoGUI, $rdoPrompt))
     $layout.Controls.Add((New-GuiGroupBox -Text 'Startup mode' -Content $startup))
 
     # Theme (hidden during initial setup)
@@ -8501,7 +8590,7 @@ function Show-PreferencesForm {
         $chkFluent.Enabled = $rdoModern.Checked
         $tips.SetToolTip($chkFluent, 'Use the Windows 11 (Fluent) design when PowerShell 7.5 or later is available. Clear it to keep Modern in this standard style.')
         foreach ($item in @($rdoClassic, $rdoModern)) { $item.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
-        $themeChoice.Controls.AddRange(@($rdoClassic, $rdoModern, $chkFluent))
+        $themeChoice.Controls.AddRange([System.Windows.Forms.Control[]]@($rdoClassic, $rdoModern, $chkFluent))
 
         # Modern uses the Windows 11 (Fluent) interface when PowerShell 7.5+ is available.
         $requirement = Get-FluentRequirement
@@ -8548,7 +8637,7 @@ function Show-PreferencesForm {
         $rdoModern.Add_CheckedChanged({ $chkFluent.Enabled = $rdoModern.Checked; & $showFluentChoice })
         $chkFluent.Add_CheckedChanged({ & $showFluentChoice })
         & $showFluentChoice
-        $theme.Controls.AddRange(@($themeChoice, $lblHost, $btnPwsh))
+        $theme.Controls.AddRange([System.Windows.Forms.Control[]]@($themeChoice, $lblHost, $btnPwsh))
         $layout.Controls.Add((New-GuiGroupBox -Text 'Theme' -Content $theme))
     }
 
@@ -8756,87 +8845,220 @@ function Set-GuiForeground {
     }
 }
 
+function Get-StartupSplashSource {
+    <# .SYNOPSIS
+        C# for the startup window. It draws and animates on its own background thread without running
+        PowerShell, so it cannot fail when PowerShell stops a pipeline, and it ends with the process.
+    #>
+    return @'
+using System;
+using System.Collections;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class ShareManagerSplash
+{
+    private readonly IDictionary sync;
+    private readonly bool dark;
+    private readonly Color accent;
+    private readonly ManualResetEvent closed = new ManualResetEvent(false);
+
+    // sync is shared with PowerShell: Status is the text to show, Close set to true closes the window.
+    public ShareManagerSplash(IDictionary sync, bool dark, int accentRgb)
+    {
+        this.sync = sync;
+        this.dark = dark;
+        this.accent = Color.FromArgb(255, (accentRgb >> 16) & 255, (accentRgb >> 8) & 255, accentRgb & 255);
+    }
+
+    public void Start()
+    {
+        Thread thread = new Thread(Run);
+        thread.IsBackground = true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    public bool WaitClosed(int timeoutMilliseconds)
+    {
+        return closed.WaitOne(timeoutMilliseconds);
+    }
+
+    internal bool CloseRequested
+    {
+        get { object value = sync["Close"]; return value is bool && (bool)value; }
+    }
+
+    internal string Status
+    {
+        get { return Convert.ToString(sync["Status"]); }
+    }
+
+    private void Run()
+    {
+        try
+        {
+            if (!CloseRequested)
+            {
+                using (SplashForm form = new SplashForm(this, dark, accent))
+                {
+                    Application.Run(form);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            // The startup window is a courtesy: it never stops Share Manager. The reason goes to the log.
+            sync["Error"] = exception.Message;
+        }
+        finally
+        {
+            closed.Set();
+        }
+    }
+
+    private sealed class SplashForm : Form
+    {
+        private readonly ShareManagerSplash owner;
+        private readonly Color textColor;
+        private readonly Color mutedColor;
+        private readonly Color trackColor;
+        private readonly Color borderColor;
+        private readonly Color accentColor;
+        private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
+        private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        private int position;
+
+        public SplashForm(ShareManagerSplash owner, bool dark, Color accent)
+        {
+            this.owner = owner;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            Text = "Share Manager";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(360, 132);
+            ShowInTaskbar = true;
+            Icon = SystemIcons.Application;
+            BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
+            textColor = dark ? Color.White : Color.FromArgb(27, 27, 27);
+            mutedColor = dark ? Color.FromArgb(200, 200, 200) : Color.FromArgb(96, 96, 96);
+            trackColor = dark ? Color.FromArgb(64, 64, 64) : Color.FromArgb(218, 218, 218);
+            borderColor = dark ? Color.FromArgb(60, 60, 60) : Color.FromArgb(205, 205, 205);
+            accentColor = accent;
+            timer.Interval = 16;
+            timer.Tick += OnTick;
+            Shown += delegate { timer.Start(); };
+        }
+
+        private void OnTick(object sender, EventArgs e)
+        {
+            if (owner.CloseRequested)
+            {
+                timer.Stop();
+                Close();
+                return;
+            }
+            position += Math.Max(3, ClientSize.Width / 90);
+            Invalidate();
+        }
+
+        private float GetScale(Graphics graphics)
+        {
+            // DeviceDpi needs .NET Framework 4.7; older Windows PowerShell 5.1 setups use the drawing DPI.
+            System.Reflection.PropertyInfo property = typeof(Control).GetProperty("DeviceDpi");
+            if (property != null)
+            {
+                object value = property.GetValue(this, null);
+                if (value is int && (int)value > 0) { return (int)value / 96F; }
+            }
+            return graphics.DpiX / 96F;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            float scale = GetScale(g);
+            int width = ClientSize.Width;
+            int height = ClientSize.Height;
+            using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
+            // TextRenderer draws with GDI and follows the Windows ClearType setting.
+            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            // An indeterminate bar: a segment that slides along a thin track.
+            int barX = (int)(24 * scale);
+            int barY = height - (int)(30 * scale);
+            int barWidth = width - 2 * barX;
+            int barHeight = Math.Max(2, (int)(3 * scale));
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            int segment = (int)(barWidth * 0.3);
+            int x = barX - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
+            g.ResetClip();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                timer.Dispose();
+                titleFont.Dispose();
+                textFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
+'@
+}
+
 function Start-StartupSplash {
     <# .SYNOPSIS
         Shows a small "Share Manager - Starting" window while the GUI loads, so slower PCs show
         something at once. It runs on its own thread and keeps animating while this one works.
-        Complete-StartupSplash closes it.
+        Complete-StartupSplash closes it. Where Add-Type is not allowed there is no startup window.
     #>
     param([string]$Status = 'Starting...')
     if ($script:StartupSplash) { return }
-    $splash = {
-        param($sync)
-        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-        [System.Windows.Forms.Application]::EnableVisualStyles()
+    # Compiling the window takes a moment; another thread does it, so this one keeps loading.
+    $starter = {
+        param($sync, $source)
+        if (-not ('ShareManagerSplash' -as [type])) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $references = if ($PSVersionTable.PSEdition -eq 'Core') {
+                # The Windows Forms of PowerShell 7 spans several files; take them from PowerShell's own folder.
+                @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+            } else {
+                @('System.Windows.Forms', 'System.Drawing')
+            }
+            Add-Type -TypeDefinition $source -ReferencedAssemblies $references -ErrorAction Stop
+        }
         # Follow the Windows app mode and accent color, as the Windows 11 style does.
         $dark = $false
         try { $dark = (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme') -eq 0 } catch { $dark = $false }
-        $accent = [System.Drawing.Color]::FromArgb(0, 103, 192)
+        $accent = 0x0067C0
         try {
             $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
-            $accent = [System.Drawing.Color]::FromArgb([int]($abgr -band 255), [int](($abgr -shr 8) -band 255), [int](($abgr -shr 16) -band 255))
-        } catch { $accent = [System.Drawing.Color]::FromArgb(0, 103, 192) }
-        $back = if ($dark) { [System.Drawing.Color]::FromArgb(32, 32, 32) } else { [System.Drawing.Color]::FromArgb(243, 243, 243) }
-        $sync.Brushes = @{
-            Text = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::FromArgb(27, 27, 27) }))
-            Muted = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::FromArgb(200, 200, 200) } else { [System.Drawing.Color]::FromArgb(96, 96, 96) }))
-            Track = New-Object System.Drawing.SolidBrush($(if ($dark) { [System.Drawing.Color]::FromArgb(64, 64, 64) } else { [System.Drawing.Color]::FromArgb(218, 218, 218) }))
-            Accent = New-Object System.Drawing.SolidBrush($accent)
+            $accent = [int]((($abgr -band 255) -shl 16) -bor ((($abgr -shr 8) -band 255) -shl 8) -bor (($abgr -shr 16) -band 255))
+        } catch { $accent = 0x0067C0 }
+        $window = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
+        if (-not $sync.Close) {
+            $window.Start()
+            $sync.Window = $window
         }
-        $sync.Border = New-Object System.Drawing.Pen($(if ($dark) { [System.Drawing.Color]::FromArgb(60, 60, 60) } else { [System.Drawing.Color]::FromArgb(205, 205, 205) }))
-        $sync.TitleFont = New-Object System.Drawing.Font('Segoe UI Semibold', 15)
-        $sync.TextFont = New-Object System.Drawing.Font('Segoe UI', 9.5)
-        $sync.Position = 0
-
-        $form = New-Object System.Windows.Forms.Form
-        $form.Text = 'Share Manager'
-        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-        $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-        $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
-        $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-        $form.ClientSize = New-Object System.Drawing.Size(360, 132)
-        $form.BackColor = $back
-        $form.ShowInTaskbar = $true
-        $form.Icon = [System.Drawing.SystemIcons]::Application
-        [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'NonPublic,Instance').SetValue($form, $true, $null)
-        $form.Add_Paint({
-            param($formSender, $e)
-            $g = $e.Graphics
-            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
-            $scale = $formSender.DeviceDpi / 96.0
-            $width = $formSender.ClientSize.Width; $height = $formSender.ClientSize.Height
-            $g.DrawRectangle($sync.Border, 0, 0, $width - 1, $height - 1)
-            $g.DrawString('Share Manager', $sync.TitleFont, $sync.Brushes.Text, [float](24 * $scale), [float](22 * $scale))
-            $g.DrawString([string]$sync.Status, $sync.TextFont, $sync.Brushes.Muted, [float](25 * $scale), [float](58 * $scale))
-            # An indeterminate bar: a segment that slides along a thin track.
-            $barX = [int](24 * $scale); $barY = $height - [int](30 * $scale); $barWidth = $width - 2 * $barX; $barHeight = [Math]::Max(2, [int](3 * $scale))
-            $g.FillRectangle($sync.Brushes.Track, $barX, $barY, $barWidth, $barHeight)
-            $segment = [int]($barWidth * 0.3)
-            $x = $barX - $segment + ($sync.Position % ($barWidth + $segment))
-            $g.SetClip((New-Object System.Drawing.Rectangle($barX, $barY, $barWidth, $barHeight)))
-            $g.FillRectangle($sync.Brushes.Accent, $x, $barY, $segment, $barHeight)
-            $g.ResetClip()
-        })
-        $timer = New-Object System.Windows.Forms.Timer
-        $timer.Interval = 16
-        $timer.Add_Tick({
-            if ($sync.Close) { $timer.Stop(); $form.Close(); return }
-            $sync.Position += [Math]::Max(3, [int]($form.ClientSize.Width / 90))
-            $form.Invalidate()
-        })
-        $form.Add_Shown({ $timer.Start() })
-        if (-not $sync.Close) { [System.Windows.Forms.Application]::Run($form) }
-        $timer.Dispose(); $form.Dispose()
     }
     try {
-        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false })
+        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
         $runspace = [runspacefactory]::CreateRunspace()
-        $runspace.ApartmentState = [System.Threading.ApartmentState]::STA
-        $runspace.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
         $runspace.Open()
         $shell = [powershell]::Create()
         $shell.Runspace = $runspace
-        [void]$shell.AddScript($splash.ToString()).AddArgument($sync)
+        [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
         $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
     } catch {
         Write-ActionLog -Message "Startup window unavailable: $_" -Level DEBUG -Category 'Startup'
@@ -8855,15 +9077,24 @@ function Stop-StartupSplash {
     $script:StartupSplash = $null
     $splash.Sync.Close = $true
     try {
-        if ($splash.Async.AsyncWaitHandle.WaitOne(3000)) {
+        # The starter finishes once the window runs (or could not be made); then the window closes itself.
+        if ($splash.Async.AsyncWaitHandle.WaitOne(5000)) {
+            if ($splash.Shell.HadErrors) {
+                Write-ActionLog -Message "Startup window unavailable: $($splash.Shell.Streams.Error[0])" -Level DEBUG -Category 'Startup'
+            }
             $splash.Shell.Dispose()
             $splash.Runspace.Dispose()
+        }
+        if ($splash.Sync.Window -and -not $splash.Sync.Window.WaitClosed(3000)) {
+            Write-ActionLog -Message 'Startup window did not close in time' -Level DEBUG -Category 'Startup'
+        }
+        if ($splash.Sync.Error) {
+            Write-ActionLog -Message "Startup window failed: $($splash.Sync.Error)" -Level DEBUG -Category 'Startup'
         }
     } catch {
         Write-ActionLog -Message "Startup window cleanup failed: $_" -Level DEBUG -Category 'Startup'
     }
 }
-
 function Complete-StartupSplash {
     <# .SYNOPSIS
         The GUI is ready: closes this process's startup window, and tells the process that started
@@ -13163,7 +13394,7 @@ public class ListViewItemComparer : IComparer {
     $colEnabled.Width = 65
     $colEnabled.TextAlign = [System.Windows.Forms.HorizontalAlignment]::Center
 
-    $listView.Columns.AddRange(@($colStatus, $colName, $colDrive, $colCategory, $colPath, $colEnabled))
+    $listView.Columns.AddRange([System.Windows.Forms.ColumnHeader[]]@($colStatus, $colName, $colDrive, $colCategory, $colPath, $colEnabled))
     $form.Controls.Add($listView)
 
     # Dynamically fit columns to avoid horizontal scrollbar while using available width
@@ -13186,6 +13417,9 @@ public class ListViewItemComparer : IComparer {
             $colCategory.Width = $fixedCategory
             $colEnabled.Width = $fixedEnabled
             $colName.Width = [Math]::Max(100, $nameW)
+            # The list keeps a horizontal scrollbar it showed while shrinking (after Restore Down from
+            # a maximized window) until a column width changes: set the last one twice so it re-measures.
+            $colPath.Width = [Math]::Max(150, $pathW) - 1
             $colPath.Width = [Math]::Max(150, $pathW)
         } catch {
             Write-ActionLog -Message "Set-ListViewColumns failed: $_" -Level 'DEBUG' -Category 'UI' -OncePerSeconds 5
@@ -13544,11 +13778,22 @@ public class ListViewItemComparer : IComparer {
     })
     $form.Controls.Add($btnExit)
 
-    # Status bar
-    $statusBar = New-Object System.Windows.Forms.StatusBar
+    # Status bar. The standard window runs in Windows PowerShell 5.1; the StatusBar control does not
+    # exist in the Windows Forms of PowerShell 7, so there (only when 5.1 is missing) a StatusStrip
+    # with one label stands in. Both have the Text and Tag used below.
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $statusStrip = New-Object System.Windows.Forms.StatusStrip
+        $statusBar = New-Object System.Windows.Forms.ToolStripStatusLabel
+        $statusBar.Spring = $true
+        $statusBar.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+        [void]$statusStrip.Items.Add($statusBar)
+        $form.Controls.Add($statusStrip)
+    } else {
+        $statusBar = New-Object System.Windows.Forms.StatusBar
+        $form.Controls.Add($statusBar)
+    }
     $statusBar.Text = "Ready"
     $statusBar.Tag = $statusBar.Text
-    $form.Controls.Add($statusBar)
     $script:GuiBulkOperationInProgress = $false
 
     $statusResetTimer = New-Object System.Windows.Forms.Timer
@@ -13882,7 +14127,7 @@ public class ListViewItemComparer : IComparer {
     $miHelpAbout.Add_Click({ $btnAbout.PerformClick() })
     $menuHelp.DropDownItems.Add($miHelpAbout) | Out-Null
 
-    $mainMenu.Items.AddRange(@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
+    $mainMenu.Items.AddRange([System.Windows.Forms.ToolStripItem[]]@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
 
     function Update-SelectedShareActions {
         $selectedIds = @($listView.SelectedItems | ForEach-Object { $_.Tag })

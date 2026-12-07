@@ -1675,6 +1675,34 @@ finally {
             Assert-MockCalled Start-ShareManagerProcess -Times 1 -Exactly -Scope It -ParameterFilter { $Mode -eq 'GUI' -and $HostPath -eq 'C:\pwsh\pwsh.exe' -and $NoHostSwitch }
         }
 
+        It "moves the standard window from PowerShell 7 to Windows PowerShell 5.1" {
+            Mock Select-GuiHost { return 'Standard' }
+            Mock Get-WindowsPowerShellPath { return 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' }
+            Mock Start-ShareManagerProcess { }
+            Resolve-GuiHost -Edition Core | Should Be 'Relaunched'
+            Assert-MockCalled Start-ShareManagerProcess -Times 1 -Exactly -Scope It -ParameterFilter { $Mode -eq 'GUI' -and $HostPath -like '*\WindowsPowerShell\v1.0\powershell.exe' -and $NoHostSwitch }
+        }
+
+        It "keeps the GUI where it is after a host switch, in Windows PowerShell, for Fluent, or without 5.1" {
+            Mock Get-WindowsPowerShellPath { return 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' }
+            Mock Start-ShareManagerProcess { }
+            Mock Select-GuiHost { return 'Standard' }
+            Resolve-GuiHost -Edition Core -NoHostSwitch | Should Be 'Standard'
+            Resolve-GuiHost -Edition Desktop | Should Be 'Standard'
+            Mock Select-GuiHost { return 'Fluent' }
+            Resolve-GuiHost -Edition Core | Should Be 'Fluent'
+            Mock Select-GuiHost { return 'Standard' }
+            Mock Get-WindowsPowerShellPath { return $null }
+            Resolve-GuiHost -Edition Core | Should Be 'Standard'
+            Assert-MockCalled Start-ShareManagerProcess -Times 0 -Exactly -Scope It
+        }
+
+        It "restarts the standard window in Windows PowerShell 5.1" {
+            Mock Get-PreferenceValue { if ($Name -eq 'Theme') { return 'Classic' } return $Default }
+            Mock Get-WindowsPowerShellPath { return 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' }
+            Get-PreferredGuiHostPath | Should Be 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        }
+
         It "stops before setup when the GUI moves to PowerShell 7" {
             Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
             Mock Test-TerminalHostedConsole { $false }
@@ -2048,6 +2076,42 @@ finally {
             $script:MenuKeys.Enqueue('7'); $script:MenuKeys.Enqueue('B')
             Set-CliPreferences
             $script:SavedPrefs['PreferredMode'] | Should Be 'Prompt'
+        }
+
+        It "cycles the GUI style through Classic, Modern and the Windows 11 style" {
+            Mock Get-WindowsBuildNumber { 22631 }
+            $script:SavedPrefs['Theme'] = 'Classic'
+            $script:SavedPrefs['FluentStyle'] = $true
+            $script:MenuKeys.Enqueue('9'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            $script:SavedPrefs['Theme'] | Should Be 'Modern'
+            $script:SavedPrefs['FluentStyle'] | Should Be $false
+
+            $script:MenuKeys.Enqueue('9'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            $script:SavedPrefs['FluentStyle'] | Should Be $true
+            $script:SavedPrefs['PowerShell7Prompt'] | Should Be 'Ask'
+
+            $script:MenuKeys.Enqueue('9'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            $script:SavedPrefs['Theme'] | Should Be 'Classic'
+        }
+
+        It "offers only Classic and Modern on Windows versions without the Windows 11 style" {
+            Mock Get-WindowsBuildNumber { 17134 }
+            $script:SavedPrefs['Theme'] = 'Modern'
+            $script:SavedPrefs['FluentStyle'] = $true
+            $script:MenuKeys.Enqueue('9'); $script:MenuKeys.Enqueue('B')
+            Set-CliPreferences
+            $script:SavedPrefs['Theme'] | Should Be 'Classic'
+            Assert-MockCalled Write-Host -Scope It -ParameterFilter { "$Object" -like '*(Classic or Modern)' }
+        }
+
+        It "shows the shortcut state with what key 8 does" {
+            Mock Get-DesktopShortcutStatus { [PSCustomObject]@{ State = 'Other'; TargetScript = 'C:\Other\Share_Manager.ps1' } }
+            Set-CliPreferences
+            Assert-MockCalled Write-Host -Scope It -ParameterFilter { "$Object" -like '*(8 points it here)' }
+            Assert-MockCalled Write-Host -Scope It -ParameterFilter { "$Object" -like '*C:\Other\Share_Manager.ps1' }
         }
 
         It "keeps a timeout when the number is out of range or empty" {

@@ -117,6 +117,28 @@ jobs:
               Tee-Object -FilePath Debug/test-results/update-gui.log
           exit $LASTEXITCODE
 
+      - name: Run standard GUI smoke test (Windows PowerShell 5.1)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\Debug\test_standard_gui.ps1 2>&1 |
+              Tee-Object -FilePath Debug/test-results/standard-gui.log
+          exit $LASTEXITCODE
+
+      - name: Run standard GUI smoke test (PowerShell 7)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (-not (Get-Command pwsh.exe -ErrorAction SilentlyContinue)) {
+              Write-Host '[SKIP] PowerShell 7 is not installed on this runner.'
+              exit 0
+          }
+          & pwsh.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\Debug\test_standard_gui.ps1 2>&1 |
+              Tee-Object -FilePath Debug/test-results/standard-gui-pwsh.log
+          exit $LASTEXITCODE
+
       - name: Run Fluent GUI smoke test (PowerShell 7.5+)
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         timeout-minutes: 3
