@@ -99,6 +99,22 @@ public static class DocsScreenshot {
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr item);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr item);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect rect, int size);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    // Draws the title bar as active, as it looks in use, without taking the focus (WM_NCACTIVATE).
+    public static void DrawActive(IntPtr window) { SendMessage(window, 0x86, (IntPtr)1, IntPtr.Zero); }
+    // The visible window inside the captured bitmap: without the invisible resize border around it.
+    public static Rect VisibleBounds(IntPtr window) {
+        Rect outer, visible;
+        GetWindowRect(window, out outer);
+        if (DwmGetWindowAttribute(window, 9, out visible, Marshal.SizeOf(typeof(Rect))) != 0) { visible = outer; }
+        Rect result;
+        result.Left = visible.Left - outer.Left; result.Top = visible.Top - outer.Top;
+        result.Right = visible.Right - outer.Left; result.Bottom = visible.Bottom - outer.Top;
+        return result;
+    }
     // Returns an HBITMAP of the whole window, frame included (PW_RENDERFULLCONTENT).
     public static IntPtr Capture(IntPtr window, int width, int height) {
         IntPtr screen = GetDC(IntPtr.Zero);
@@ -249,9 +265,24 @@ try {
                 if (-not $form) { return }
                 $timer.Stop()
                 try {
-                    $image = ConvertFrom-HBitmap ([DocsScreenshot]::Capture($form.Handle, $form.Width, $form.Height))
-                    Save-Screenshot $image
-                    $image.Dispose()
+                    # Off screen, Windows shows a control only after it has been painted and composed:
+                    # capture until two captures in a row are the same, so none is still blank.
+                    $image = $null; $previous = $null
+                    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+                        [DocsScreenshot]::DrawActive($form.Handle); $form.Refresh(); [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 300
+                        $image = ConvertFrom-HBitmap ([DocsScreenshot]::Capture($form.Handle, $form.Width, $form.Height))
+                        $stream = New-Object System.IO.MemoryStream; $image.Save($stream, [System.Drawing.Imaging.ImageFormat]::Bmp)
+                        $current = [Convert]::ToBase64String([System.Security.Cryptography.SHA256]::Create().ComputeHash($stream.ToArray())); $stream.Dispose()
+                        if ($current -eq $previous) { break }
+                        $previous = $current
+                        if ($attempt -lt 9) { $image.Dispose() }
+                    }
+                    # Leave out the invisible resize border that Windows keeps around the window.
+                    $bounds = [DocsScreenshot]::VisibleBounds($form.Handle)
+                    $area = New-Object System.Drawing.Rectangle($bounds.Left, $bounds.Top, ($bounds.Right - $bounds.Left), ($bounds.Bottom - $bounds.Top))
+                    $visible = $image.Clone($area, $image.PixelFormat); $image.Dispose()
+                    Save-Screenshot $visible
+                    $visible.Dispose()
                 } catch {
                     [Console]::WriteLine("ERROR: $_")
                     $script:ScreenshotFailed = $true
