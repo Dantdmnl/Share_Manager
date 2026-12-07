@@ -25,7 +25,7 @@ build joins them in file name order.
 | `02-share-config.ps1` | Shares and preferences (`Get-CachedConfig`, `Get-PreferenceValue`), import and export |
 | `03-credentials.ps1` | DPAPI credential store, legacy migration, `Read-Password` |
 | `04-desktop-shortcut.ps1` | Desktop shortcut status, create, update and remove |
-| `05-network.ps1` | Share checks, `net use`, drive labels |
+| `05-network.ps1` | Share checks, mapping and Credential Manager through the Windows API, drive labels |
 | `06-first-run.ps1` | First setup (CLI and Windows Forms) |
 | `07-interface-host.ps1` | PowerShell 7 detection and install, choosing the GUI host |
 | `08-credential-form.ps1` | Windows Forms password prompt |
@@ -68,7 +68,7 @@ Run everything CI runs:
 | `syntax` | `Debug/test_syntax.ps1`: parser, AST, analyzer with `Debug/PSScriptAnalyzerSettings.psd1`, encoding |
 | `regression` | `Debug/test_regression.ps1`: the Pester suite in Windows PowerShell 5.1, also when started from PowerShell 7 |
 | `automap` | `Debug/test_automap.ps1`: AutoMap and its CMD launcher with test doubles; nothing is mapped and Credential Manager is not changed |
-| `gui` | First-run and updater smoke tests in Windows Forms, and `Debug/test_fluent_gui.ps1` in PowerShell 7.5+ when installed |
+| `gui` | First-run and updater smoke tests in Windows Forms; `Debug/test_standard_gui.ps1` (the standard main window, Classic and Modern) in Windows PowerShell 5.1 and PowerShell 7; and `Debug/test_fluent_gui.ps1` in PowerShell 7.5+ when installed |
 
 CI runs the same checks on every push; see [Releases and CI](releases.md).
 

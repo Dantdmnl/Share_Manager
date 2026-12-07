@@ -3,6 +3,11 @@
 The CLI is a menu in the terminal. It offers the same actions as the window and works well over
 remote sessions and on PCs without PowerShell 7.
 
+When the window cannot open, as in a remote PowerShell session, over SSH, in a scheduled task
+without a desktop or on Windows Server Core, Share Manager says why and starts the CLI instead. It
+also saves CLI as the startup mode; change it back with **Start in** in
+[Preferences](preferences.md#startup).
+
 ![The Share Manager CLI main menu](assets/cli.png){ loading=lazy }
 
 ## Main menu
@@ -50,8 +55,8 @@ numbered menu is used automatically.
 ## Preferences and Credentials
 
 **Preferences** (`P`) lists every option with its current value. Press its number to change it:
-on/off options switch at once, timeouts ask for a number, and **Start in** cycles through CLI,
-GUI and Prompt. `Esc` goes back.
+on/off options switch at once, timeouts ask for a number, **Start in** cycles through CLI,
+GUI and Ask each time, and **Style** sets the look of the GUI window. `Esc` goes back.
 
 **Credentials** (`K`) lists the saved usernames and how many shares use each. Press `A` to add
 or change a password, `R` to remove one (after confirmation), `E` to export a backup and `I` to

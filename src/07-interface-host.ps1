@@ -30,6 +30,17 @@ function Get-PowerShellHostPath {
     return (Join-Path $PSHOME $exe)
 }
 
+function Get-WindowsPowerShellPath {
+    <# .SYNOPSIS
+        Windows PowerShell 5.1, where the standard (Classic and Modern) window runs. $null when missing.
+    #>
+    if ($PSVersionTable.PSEdition -ne 'Core') { return (Get-PowerShellHostPath) }
+    $root = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+    $path = Join-Path $root 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    return $null
+}
+
 function ConvertTo-PowerShellReleaseVersion {
     <# .SYNOPSIS
         Parses a stable pwsh ProductVersion such as '7.5.2 SHA: ...'. Previews return $null.
@@ -110,9 +121,41 @@ function Wait-PowerShell7Installation {
     return (Get-PowerShell7Installation)
 }
 
+function Get-PowerShell7Package {
+    <# .SYNOPSIS
+        PowerShell 7 installed as an MSIX package, as winget installs it since 7.7. Returns Path (its
+        app execution alias, which keeps working after updates) and Version, or $null.
+    .DESCRIPTION
+        The package files live in a versioned folder under WindowsApps, and the alias in WindowsApps
+        is a zero-byte file without version data, so the version comes from the package name in the
+        user's package repository.
+    #>
+    param(
+        [string]$PackagesKey = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages',
+        [string]$AliasFolder = (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps')
+    )
+    $alias = Join-Path $AliasFolder 'Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'
+    if (-not (Test-Path -LiteralPath $alias)) { $alias = Join-Path $AliasFolder 'pwsh.exe' }
+    if (-not (Test-Path -LiteralPath $alias)) { return $null }
+    $best = $null
+    try {
+        foreach ($name in @(Get-ChildItem -LiteralPath $PackagesKey -ErrorAction Stop | ForEach-Object { $_.PSChildName })) {
+            # Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe; the preview is Microsoft.PowerShellPreview.
+            if ($name -notmatch '^Microsoft\.PowerShell_(\d+)\.(\d+)\.(\d+)\.\d+_[^_]+__8wekyb3d8bbwe$') { continue }
+            $packageVersion = [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3])
+            if ($packageVersion.Major -ge 7 -and (-not $best -or $packageVersion -gt $best)) { $best = $packageVersion }
+        }
+    } catch {
+        Write-ActionLog -Message "Could not read installed packages: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
+    }
+    if (-not $best) { return $null }
+    return [PSCustomObject]@{ Path = $alias; Version = $best }
+}
+
 function Get-PowerShell7Installation {
     <# .SYNOPSIS
         Finds the newest stable PowerShell 7 without starting it. Returns Path and Version, or $null.
+        Finds MSI installs (Program Files, PATH, registry) and the MSIX package that winget installs.
     #>
     $paths = New-Object System.Collections.Generic.List[string]
     if ($PSVersionTable.PSEdition -eq 'Core') { $paths.Add((Join-Path $PSHOME 'pwsh.exe')) }
@@ -129,6 +172,8 @@ function Get-PowerShell7Installation {
     $best = $null
     foreach ($path in @($paths | Select-Object -Unique)) {
         try {
+            # MSIX package files and aliases: Get-PowerShell7Package reports those with a stable path.
+            if ($path -like '*\WindowsApps\*') { continue }
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             $item = Get-Item -LiteralPath $path -ErrorAction Stop
             # Store app execution aliases are zero-byte reparse points without version data.
@@ -142,6 +187,8 @@ function Get-PowerShell7Installation {
             Write-ActionLog -Message "Skipped PowerShell candidate: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
         }
     }
+    $package = Get-PowerShell7Package
+    if ($package -and (-not $best -or $package.Version -gt $best.Version)) { $best = $package }
     return $best
 }
 
@@ -234,7 +281,8 @@ function Get-ShareManagerLaunchArguments {
 
 function Get-PreferredGuiHostPath {
     <# .SYNOPSIS
-        PowerShell 7.5+ for the Modern theme when available; otherwise the running edition.
+        PowerShell 7.5+ for the Windows 11 style when available; otherwise Windows PowerShell 5.1,
+        where the standard window looks as designed (the running edition if 5.1 is missing).
     #>
     $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
     $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
@@ -242,6 +290,8 @@ function Get-PreferredGuiHostPath {
         $pwsh = Get-PowerShell7Installation
         if ($pwsh -and $pwsh.Version -ge (Get-FluentRequirement).PowerShell) { return $pwsh.Path }
     }
+    $windowsPowerShell = Get-WindowsPowerShellPath
+    if ($windowsPowerShell) { return $windowsPowerShell }
     return (Get-PowerShellHostPath)
 }
 
@@ -260,11 +310,23 @@ function Start-ShareManagerProcess {
         $HostPath = if ($Mode -eq 'GUI') { Get-PreferredGuiHostPath } else { Get-PowerShellHostPath }
     }
     $argumentLine = Get-ShareManagerLaunchArguments -Mode $Mode -ScriptPath $scriptPath -NoHostSwitch:$NoHostSwitch
-    Write-ActionLog -Message "Starting Share Manager ($Mode) with $HostPath" -Level INFO -Category 'Startup'
+    Write-ActionLog -Message "Starting Share Manager ($Mode) in $(Split-Path -Leaf $HostPath)" -Level INFO -Category 'Startup'
+    Write-ActionLog -Message "Starting Share Manager ($Mode) with $HostPath" -Level DEBUG -Category 'Startup'
     if ($Mode -eq 'CLI') {
         Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c start `"Share Manager CLI`" `"$HostPath`" $argumentLine") -WindowStyle Hidden
     } else {
-        Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden
+        # PowerShell 7 hands its module folders to child processes. Windows PowerShell 5.1 then cannot
+        # load ConvertTo-SecureString and no saved password decrypts; without the variable it uses its own.
+        $modulePath = $env:PSModulePath
+        $resetModulePath = $PSVersionTable.PSEdition -eq 'Core' -and (Split-Path -Leaf $HostPath) -ieq 'powershell.exe'
+        try {
+            if ($resetModulePath) { Remove-Item -Path Env:PSModulePath -ErrorAction SilentlyContinue }
+            $script:LastStartedProcess = Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden -PassThru
+        } finally {
+            if ($resetModulePath) { $env:PSModulePath = $modulePath }
+        }
+        # The new process opens the window: let it come to the front.
+        if ($script:LastStartedProcess) { Grant-ForegroundTo -ProcessId $script:LastStartedProcess.Id }
     }
 }
 
@@ -369,7 +431,7 @@ function Invoke-GuiBackgroundTask {
         $progress = New-Object System.Windows.Forms.ProgressBar
         $progress.Dock = 'Bottom'
         $progress.Style = 'Marquee'
-        $dialog.Controls.AddRange(@($label, $progress))
+        $dialog.Controls.AddRange([System.Windows.Forms.Control[]]@($label, $progress))
         if ($definitions) { $null = $worker.AddScript($definitions -join "`n") }
         $null = $worker.AddScript($ScriptBlock.ToString())
         foreach ($argument in $ArgumentList) { $null = $worker.AddArgument($argument) }
@@ -432,9 +494,11 @@ function Show-PowerShell7Offer {
     $later.Text = 'No thanks'
     $later.SetBounds(336, 206, 100, 30)
     $later.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $form.Controls.AddRange(@($heading, $body, $note, $install, $later))
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($heading, $body, $note, $install, $later))
     $form.AcceptButton = $install
     $form.CancelButton = $later
+    # The first window after the startup window: take the front, then close that one.
+    $form.Add_Shown({ [void](Set-GuiForeground -Handle $form.Handle); Complete-StartupSplash })
     Enable-GuiFormScaling -Form $form
     $answer = $form.ShowDialog()
     $form.Dispose()
@@ -474,6 +538,7 @@ function Install-PowerShell7 {
     $level = if ($success) { 'INFO' } else { 'WARN' }
     $outcome = Get-WingetExitDescription -ExitCode $exitCode
     Write-ActionLog -Message "PowerShell 7 $verb finished (exit code: $exitCode, found: $($installation.Version), registered: $((Get-PowerShell7RegisteredLocations) -join '; '))" -Level $level -Category 'Host'
+    Write-ActionLog -Message "PowerShell 7 found at: $($installation.Path)" -Level DEBUG -Category 'Host'
     $message = if ($success) { "PowerShell $($installation.Version) is installed." }
         elseif ($installation) { "PowerShell $($installation.Version) is installed, but the Windows 11 look needs $($requirement.PowerShell) or later: $outcome" }
         else { "PowerShell 7 could not be found after installing: $outcome" }
@@ -497,6 +562,28 @@ function Invoke-PowerShell7Setup {
 function Resolve-GuiHost {
     <# .SYNOPSIS
         Chooses the GUI host and acts on it. Returns Fluent, Standard or Relaunched.
+    .DESCRIPTION
+        The standard (Classic and Modern) window belongs in Windows PowerShell 5.1, as before 2.7:
+        when PowerShell 7 would show it, for example after switching away from the Windows 11 style,
+        the GUI moves to 5.1. -NoHostSwitch keeps it here, so a process started by a host switch
+        never switches back.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme, [string]$Edition = $PSVersionTable.PSEdition)
+    $choice = Select-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme
+    if ($choice -eq 'Standard' -and $Edition -eq 'Core' -and -not $NoHostSwitch) {
+        $windowsPowerShell = Get-WindowsPowerShellPath
+        if ($windowsPowerShell) {
+            Write-ActionLog -Message 'Opening the standard window in Windows PowerShell 5.1' -Category 'Host'
+            Start-ShareManagerProcess -Mode GUI -HostPath $windowsPowerShell -NoHostSwitch
+            return 'Relaunched'
+        }
+    }
+    return $choice
+}
+
+function Select-GuiHost {
+    <# .SYNOPSIS
+        Resolve-GuiHost without the move to Windows PowerShell 5.1. Returns Fluent, Standard or Relaunched.
     .PARAMETER AllowOffer
         Ask once to install or update PowerShell 7 when it would enable the Fluent interface.
     .PARAMETER Theme
@@ -526,8 +613,11 @@ function Resolve-GuiHost {
             Set-GuiVisualStyle -Theme 'Modern'
             $kind = if ($plan -eq 'OfferUpgrade') { 'Upgrade' } else { 'Install' }
             if ((Show-PowerShell7Offer -Kind $kind -InstalledVersion $(if ($pwsh) { $pwsh.Version })) -ne 'Install') {
+                # Modern stays, in the standard look: Preferences then shows what the user sees, and
+                # turning the Windows 11 style back on there offers PowerShell 7 again.
                 [void](Set-PreferenceValue -Name 'PowerShell7Prompt' -Value 'Declined')
-                Write-ActionLog -Message 'PowerShell 7 offer declined' -Category 'Host'
+                [void](Set-PreferenceValue -Name 'FluentStyle' -Value $false)
+                Write-ActionLog -Message 'PowerShell 7 offer declined; Windows 11 style turned off' -Category 'Host'
                 return 'Standard'
             }
             if (-not (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade'))) { return 'Standard' }
@@ -540,48 +630,156 @@ function Resolve-GuiHost {
     }
 }
 
+function Resolve-GuiHostWithHandoff {
+    <# .SYNOPSIS
+        Resolve-GuiHost, and when it moves the GUI to another process, keeps the startup window until
+        that process shows its window. Returns what Resolve-GuiHost returned.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme)
+    $name = 'Local\ShareManagerStartup_' + [guid]::NewGuid().ToString('N')
+    $ready = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $name)
+    try {
+        $env:SM_STARTUP_SIGNAL = $name
+        try { $choice = Resolve-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme }
+        finally { $env:SM_STARTUP_SIGNAL = $null }
+        if ($choice -eq 'Relaunched') { Wait-StartupHandoff -Ready $ready }
+        return $choice
+    } finally {
+        $ready.Dispose()
+    }
+}
+
+function Get-GuiEnvironment {
+    <# .SYNOPSIS
+        Facts that decide whether a window can be shown: Windows, a remote session, a visible desktop
+        (false over SSH, PowerShell remoting, services and tasks that run without a logon) and Windows Forms.
+    #>
+    $isWindowsHost = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
+    $formsError = $null
+    if ($isWindowsHost) {
+        try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop }
+        catch { $formsError = $_.Exception.Message }
+    }
+    return [PSCustomObject]@{
+        IsWindows = [bool]$isWindowsHost
+        Remote = [bool]$PSSenderInfo
+        UserInteractive = [Environment]::UserInteractive
+        FormsError = $formsError
+    }
+}
+
+function Test-GuiAvailability {
+    <# .SYNOPSIS
+        Whether the GUI can open here. Returns Available and, when it cannot, a Reason for the user.
+    #>
+    $environment = Get-GuiEnvironment
+    $reason = if (-not $environment.IsWindows) { 'the GUI needs Windows' }
+        elseif ($environment.Remote) { 'this is a remote PowerShell session' }
+        elseif (-not $environment.UserInteractive) { 'this session has no desktop (for example SSH or a scheduled task)' }
+        elseif ($environment.FormsError) { 'Windows Forms is not installed (for example Server Core)' }
+        else { $null }
+    if ($environment.FormsError) {
+        Write-ActionLog -Message "Windows Forms could not load: $($environment.FormsError)" -Level DEBUG -Category 'Startup'
+    }
+    return [PSCustomObject]@{ Available = -not $reason; Reason = $reason }
+}
+
+function Start-CliFallback {
+    <# .SYNOPSIS
+        Starts the CLI when the GUI cannot open, and saves CLI as the startup mode so the next start
+        goes there directly.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Reason, [bool]$NeedsSetup)
+    Write-ActionLog -Message "GUI not available ($Reason); starting the CLI" -Level WARN -Category 'Startup'
+    $script:UseGUI = $false
+    Write-Host ''
+    Write-Host "  The GUI is not available: $Reason." -ForegroundColor Yellow
+    Write-Host '  Share Manager starts in CLI mode, now and from now on. Change this under Preferences > Start in.' -ForegroundColor Gray
+    if ($NeedsSetup) {
+        # CLI setup saves CLI as the startup mode.
+        if (-not (Initialize-Config-CLI)) { Write-Host 'Setup cancelled. Exiting...' -ForegroundColor Yellow; return }
+    } elseif ([string](Get-PreferenceValue -Name 'PreferredMode' -Default 'Prompt') -ne 'CLI') {
+        [void](Set-PreferenceValue -Name 'PreferredMode' -Value 'CLI')
+    }
+    Start-CliMode
+}
+
 function Start-GuiMode {
     <# .SYNOPSIS
         Runs setup if needed, then the Fluent interface (PowerShell 7.5+, Modern theme) or the WinForms interface.
+        Starts the CLI instead when no window can be shown here.
     #>
     param([bool]$NeedsSetup, [switch]$NoHostSwitch)
+    $availability = Test-GuiAvailability
+    if (-not $availability.Available) {
+        Start-CliFallback -Reason $availability.Reason -NeedsSetup $NeedsSetup
+        return
+    }
     $script:UseGUI = $true
+    # A process that moved the GUI here keeps its startup window open until this one is ready.
+    $script:StartupSignalName = $env:SM_STARTUP_SIGNAL
+    $env:SM_STARTUP_SIGNAL = $null
+    # Windows Terminal keeps its window when asked to hide the console, so open the GUI in a hidden
+    # process instead. This one then ends and the terminal tab closes.
+    if (Test-TerminalHostedConsole) {
+        Write-ActionLog -Message 'Opening the GUI in a separate process so the terminal window closes' -Category 'Startup'
+        if ($NoHostSwitch) { Start-ShareManagerProcess -Mode GUI -HostPath (Get-PowerShellHostPath) -NoHostSwitch }
+        else { Start-ShareManagerProcess -Mode GUI }
+        return
+    }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
+    if (-not $script:StartupSignalName) { Start-StartupSplash }
 
-    # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
-    $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
-    $hostChoice = Resolve-GuiHost -NoHostSwitch:$NoHostSwitch -Theme $planTheme
-    if ($hostChoice -eq 'Relaunched') { return }
-    if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
-    # Load the background runner while setup or the main window is prepared.
-    Start-GuiRunner
-
-    if ($NeedsSetup) {
-        if (-not (Initialize-Config-GUI)) {
-            Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
-            return
-        }
-    }
-    if ($hostChoice -ne 'Fluent') {
-        $hostChoice = Resolve-GuiHost -NoHostSwitch:$NoHostSwitch -AllowOffer
+    try {
+        # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
+        $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
+        $hostChoice = Resolve-GuiHostWithHandoff -NoHostSwitch:$NoHostSwitch -Theme $planTheme
         if ($hostChoice -eq 'Relaunched') { return }
         if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
-    }
+        # Load the background runner while setup or the main window is prepared.
+        Start-GuiRunner
 
-    # Ensure automap scripts exist and match this version when persistent mapping is enabled.
-    if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
-        Install-LogonScript -Silent
-    }
+        if ($NeedsSetup) {
+            # The setup window closes the startup window once it is shown.
+            if (-not (Initialize-Config-GUI)) {
+                Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
+                return
+            }
+        }
+        if ($hostChoice -ne 'Fluent') {
+            $hostChoice = Resolve-GuiHostWithHandoff -NoHostSwitch:$NoHostSwitch -AllowOffer
+            if ($hostChoice -eq 'Relaunched') { return }
+            if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
+        }
+        Set-StartupSplashStatus -Status 'Loading your shares...'
 
-    $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
-    if ($hostChoice -eq 'Fluent' -and $theme -eq 'Modern') {
-        if (Show-FluentGUI) { return }
-        Write-ActionLog -Message "Using the standard interface because the Fluent interface could not load" -Level WARN -Category 'GUI'
+        # Ensure automap scripts exist and match this version when persistent mapping is enabled.
+        if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
+            Install-LogonScript -Silent
+        }
+
+        $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
+        if ($hostChoice -eq 'Fluent' -and $theme -eq 'Modern') {
+            if (Show-FluentGUI) { return }
+            Write-ActionLog -Message "Using the standard interface because the Fluent interface could not load" -Level WARN -Category 'GUI'
+        }
+        # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
+        $script:GuiFlavor = 'WinForms'
+        Show-GUI
+    } catch {
+        # The GUI runs in a hidden console: without this, a window that cannot open fails silently.
+        Write-ActionLog -Message "The GUI could not open: $($_.Exception.Message)" -Level ERROR -Category 'GUI' -Data @{ line = $_.InvocationInfo.ScriptLineNumber }
+        Complete-StartupSplash
+        try {
+            [void](Show-GuiMessage -Message "Share Manager could not open its window:`n`n$($_.Exception.Message)`n`nThe log has the details. You can still use the CLI: start Share Manager with -StartupMode CLI." -Title 'Share Manager' -Icon Error)
+        } catch {
+            Write-ActionLog -Message "Could not show the GUI error message: $_" -Level DEBUG -Category 'GUI'
+        }
+    } finally {
+        # The main window closes it when shown; this covers setup, errors and early exits.
+        Complete-StartupSplash
     }
-    # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
-    $script:GuiFlavor = 'WinForms'
-    Show-GUI
 }
 
 #endregion

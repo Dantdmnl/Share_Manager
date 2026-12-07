@@ -7,7 +7,7 @@ administrator rights. It is a single PowerShell script.
 ![The Share Manager window](docs/assets/gui.png)
 ![The Share Manager CLI](docs/assets/cli.png)
 
-- **Script version:** 2.7.0
+- **Script version:** 2.7.1
 - **Documentation:** [dantdmnl.github.io/Share_Manager](https://dantdmnl.github.io/Share_Manager/)
   (also readable in [`docs/`](docs/index.md))
 - **Release history:** [CHANGELOG.md](CHANGELOG.md)

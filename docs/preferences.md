@@ -25,13 +25,14 @@ names: **Reconnect at sign-in**, **Reconnect dropped drives**, **Replace an exis
 
 | Option | What it does |
 | --- | --- |
-| Startup mode | **CLI**, **GUI**, or **Prompt** to ask each time. |
-| Desktop shortcut | Creates a `Share Manager` shortcut on your desktop. The button shows what is needed: **Create**, **Update** when the script has moved, **Use this copy** when the shortcut opens another copy, or **Remove**. The shortcut uses PowerShell 7.5+ when it is installed, otherwise Windows PowerShell; after removing PowerShell 7, choose **Update**. |
+| Startup mode | **CLI**, **GUI**, or **Prompt** to ask each time (**Ask each time** in the CLI). |
+| Desktop shortcut | Creates a `Share Manager` shortcut on your desktop. The button shows what is needed: **Create**, **Update** when the script has moved, **Use this copy** when the shortcut opens another copy, or **Remove**. The CLI shows the state instead, such as **Another copy** with the copy it opens, and what key `8` does. The shortcut uses PowerShell 7.5+ when it is installed, otherwise Windows PowerShell; after removing PowerShell 7, choose **Update**. |
 
 ## Theme
 
-Only in the window. **Classic** or **Modern**; with Modern, **Windows 11 style** uses the Fluent
-window when PowerShell 7.5 or later is available. See [Themes](gui.md#themes). A theme change applies
+**Classic** or **Modern**; with Modern, **Windows 11 style** uses the Fluent window when
+PowerShell 7.5 or later is available. In the CLI, **Style** under **Window** cycles through Classic,
+Modern and Windows 11. See [Themes](gui.md#themes). A theme change applies
 after a restart; Share Manager offers to restart straight away.
 
 ## Where preferences are stored

@@ -784,7 +784,12 @@ function Show-FluentFirstRunChoice {
         }
         if (-not $window.Tag) { $window.Tag = [PSCustomObject]@{ Action = 'Cancel'; ShareId = $null } }
     })
-    $window.Add_ContentRendered({ $window.Activate() | Out-Null })
+    $window.Add_ContentRendered({
+        # The first window after the startup window: take the front, then close that one.
+        $window.Activate() | Out-Null
+        [void](Set-GuiForeground -Handle (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle)
+        Complete-StartupSplash
+    })
     [void](Show-FluentWindowDialog -Window $window)
     return $window.Tag
 }

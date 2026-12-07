@@ -123,7 +123,16 @@ function Import-AllShares {
                 
                 # Normalize drive letter to uppercase single char
                 $share.DriveLetter = $share.DriveLetter.ToUpper().Substring(0, 1)
-                
+
+                # Paths saved before 2.7.1 may be in a form that is now corrected on
+                # input (trailing or doubled backslashes, forward slashes). Store the
+                # corrected form, but only when it is valid, so nothing gets worse.
+                $normalizedPath = (ConvertTo-UncPathInput -Path $share.SharePath).Path
+                if ($normalizedPath -and $normalizedPath -cne $share.SharePath -and (Test-ValidUncPath -Path $normalizedPath)) {
+                    $share.SharePath = $normalizedPath
+                    $configModified = $true
+                }
+
                 $validShares += $share
             }
             
@@ -152,10 +161,10 @@ function Import-AllShares {
                 }
             }
             
-            # Save config if we backfilled any categories
+            # Save config if we backfilled categories or corrected paths
             if ($configModified) {
                 Save-AllShares -Config $config | Out-Null
-                Write-ActionLog -Message "Backfilled categories for shares during config import" -Level DEBUG -Category 'Config'
+                Write-ActionLog -Message "Backfilled categories or corrected share paths during config import" -Level DEBUG -Category 'Config'
             }
             
             return $config

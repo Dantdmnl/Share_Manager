@@ -8,6 +8,10 @@ Find your problem below. If it is not listed, the [logs](#logs) usually say what
   [Getting started](getting-started.md#2-run-it).
 - **The window closes straight away**: open PowerShell, go to the script folder and run
   `.\Share_Manager.ps1`. The error then stays visible.
+- **"The GUI is not available" and the CLI opens**: the window cannot be shown in this session
+  (remote PowerShell, SSH, a scheduled task, or Windows Server Core). Share Manager then starts in
+  the CLI from now on; at a normal desktop, set **Start in** back to GUI in
+  [Preferences](preferences.md#startup).
 
 ## A share does not connect
 
@@ -22,8 +26,8 @@ Find your problem below. If it is not listed, the [logs](#logs) usually say what
 
 1. Check that **Map drive persistently (reconnect at logon)** is on in
    [Preferences](preferences.md).
-2. Open `%APPDATA%\Share_Manager\LogonScript.log`. Each logon adds a block that shows each share
-   and the result.
+2. Open `%APPDATA%\Share_Manager\LogonScript.log`. Each logon adds a block that shows each drive
+   and share name with the result. Server names, paths and usernames are left out of this log.
 3. If the network starts late (VPN, Wi-Fi), AutoMap retries three times, 30 seconds apart. A VPN
    that connects later than that is not waited for; turn on **Reconnect dropped drives while
    open** and keep Share Manager open, or connect from Share Manager.
@@ -40,6 +44,11 @@ in a folder that is not yet on your `PATH`. If PowerShell 7 opens normally, star
 again: it finds PowerShell 7 through the registry and switches to the Windows 11 style. If it
 still reports a problem, the log line starting with `PowerShell 7 install finished` shows
 winget's exit code and where Share Manager looked.
+
+winget installs PowerShell 7.7 and later as an app package (MSIX), the way the Microsoft Store
+does. Share Manager 2.7.0 and earlier did not recognize that kind of install: they reported the
+install as failed (also with "no newer version was available" when you tried again) and kept the
+standard window. Update Share Manager; nothing needs to be reinstalled.
 
 ## Logs
 

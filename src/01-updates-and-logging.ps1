@@ -229,6 +229,8 @@ function Restart-ShareManagerGui {
         Closes every window and starts the GUI again in the preferred host.
     #>
     Write-ActionLog -Message 'Restarting GUI' -Category 'Lifecycle'
+    # A startup window still open when this process exits would end in an error dialog.
+    Stop-StartupSplash
     $forms = @([System.Windows.Forms.Application]::OpenForms)
     foreach ($f in $forms) {
         try { $f.Close() } catch { Write-ActionLog -Message "Failed to close form during restart: $_" -Level DEBUG -Category 'Lifecycle' -OncePerSeconds 5 }
@@ -387,6 +389,26 @@ function Invoke-LogRotation {
 
 function Get-LogSource { if ($script:UseGUI) { return 'GUI' } else { return 'CLI' } }
 
+function Protect-LogText {
+    <# .SYNOPSIS
+        Removes personal details from log text: network paths, user profile folders, and the Windows
+        user and computer names. Write-ActionLog applies it unless the log level is DEBUG.
+    #>
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    # \\server\share\folder (stops at whitespace, quotes, ; and ,)
+    $Text = [regex]::Replace($Text, '\\\\[^\\\s"''<>|;,]+(?:\\[^\s"''<>|;,]*)?', '<network path>')
+    # C:\Users\anna\... and other profiles on any drive
+    $Text = [regex]::Replace($Text, '(?i)\b[A-Z]:\\Users\\[^\\\s"'']+', '%USERPROFILE%')
+    foreach ($pair in @(@($env:USERNAME, '<user>'), @($env:COMPUTERNAME, '<computer>'))) {
+        # Short names would also match inside ordinary words.
+        if ($pair[0] -and $pair[0].Length -ge 3) {
+            $Text = [regex]::Replace($Text, '(?i)(?<![\w.-])' + [regex]::Escape($pair[0]) + '(?![\w-])', $pair[1])
+        }
+    }
+    return $Text
+}
+
 function Write-ActionLog {
     <#
     .SYNOPSIS
@@ -432,7 +454,8 @@ function Write-ActionLog {
         if (-not (Test-Path $logPath))     { New-Item -Path $logPath -ItemType File -Force | Out-Null }
         if (-not (Test-Path $eventsPath))  { New-Item -Path $eventsPath -ItemType File -Force | Out-Null }
 
-        # Throttle identical messages by key within a time window
+        # Throttle identical messages by key within a time window; without a key, by the message.
+        if ($OncePerSeconds -gt 0 -and -not $Key) { $Key = "$Category|$Message" }
         if ($OncePerSeconds -gt 0 -and $Key) {
             $now = Get-Date
             $last = $script:LogThrottle[$Key]
@@ -444,6 +467,20 @@ function Write-ActionLog {
         $lvlNum = $script:LogLevelMap[$lvl]
         if (-not $lvlNum) { $lvlNum = 20 }
         if ($lvlNum -lt $script:MinLogLevel) { return }
+
+        # Personal details stay out of the log unless DEBUG logging is on for troubleshooting.
+        if ($script:MinLogLevel -gt $script:LogLevelMap['DEBUG']) {
+            $Message = Protect-LogText -Text $Message
+            if ($Data) {
+                $safeData = @{}
+                foreach ($entry in $Data.GetEnumerator()) {
+                    $safeData[$entry.Key] = if ($entry.Value -is [string]) { Protect-LogText -Text $entry.Value }
+                        elseif ($entry.Value -is [array]) { @($entry.Value | ForEach-Object { if ($_ -is [string]) { Protect-LogText -Text $_ } else { "$_" | ForEach-Object { Protect-LogText -Text $_ } } }) }
+                        else { $entry.Value }
+                }
+                $Data = $safeData
+            }
+        }
 
         $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         $src = if ($Source) { $Source } else { Get-LogSource }

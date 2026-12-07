@@ -23,7 +23,7 @@
     - Secure password handling with memory cleanup (ZeroFreeBSTR)
     - Automatic migration from legacy encryption
     - Credentials stored per-user, per-machine (non-portable)
-    - Special characters in passwords properly handled via cmdkey
+    - Passwords go to Windows through its API, never on a command line
     
     Reliability and usability:
     - Atomic file operations prevent configuration corruption
@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.7.0
+    2.7.1
 
 .NOTES
     - No administrator permissions required
@@ -69,7 +69,7 @@ param(
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.7.0'
+$version        = '2.7.1'
 $author         = 'Dantdmnl'
 $script:ApplicationPath = $PSCommandPath
 
@@ -158,6 +158,10 @@ $script:UseGUI = $false
 # WinForms or Fluent (WPF, PowerShell 7.5+); set when the GUI starts.
 $script:GuiFlavor = 'WinForms'
 $script:PowerShell7InstalledThisSession = $false
+# Startup window while the GUI loads, and the signal from a parent process that shows it.
+$script:StartupSplash = $null
+$script:StartupSignalName = $null
+$script:LastStartedProcess = $null
 # Background runner for GUI network work (see Invoke-GuiRunner). 'Inline' runs work on the GUI thread.
 $script:GuiRunner = $null
 $script:GuiRunnerMode = 'Background'
@@ -398,6 +402,8 @@ function Restart-ShareManagerGui {
         Closes every window and starts the GUI again in the preferred host.
     #>
     Write-ActionLog -Message 'Restarting GUI' -Category 'Lifecycle'
+    # A startup window still open when this process exits would end in an error dialog.
+    Stop-StartupSplash
     $forms = @([System.Windows.Forms.Application]::OpenForms)
     foreach ($f in $forms) {
         try { $f.Close() } catch { Write-ActionLog -Message "Failed to close form during restart: $_" -Level DEBUG -Category 'Lifecycle' -OncePerSeconds 5 }
@@ -556,6 +562,26 @@ function Invoke-LogRotation {
 
 function Get-LogSource { if ($script:UseGUI) { return 'GUI' } else { return 'CLI' } }
 
+function Protect-LogText {
+    <# .SYNOPSIS
+        Removes personal details from log text: network paths, user profile folders, and the Windows
+        user and computer names. Write-ActionLog applies it unless the log level is DEBUG.
+    #>
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    # \\server\share\folder (stops at whitespace, quotes, ; and ,)
+    $Text = [regex]::Replace($Text, '\\\\[^\\\s"''<>|;,]+(?:\\[^\s"''<>|;,]*)?', '<network path>')
+    # C:\Users\anna\... and other profiles on any drive
+    $Text = [regex]::Replace($Text, '(?i)\b[A-Z]:\\Users\\[^\\\s"'']+', '%USERPROFILE%')
+    foreach ($pair in @(@($env:USERNAME, '<user>'), @($env:COMPUTERNAME, '<computer>'))) {
+        # Short names would also match inside ordinary words.
+        if ($pair[0] -and $pair[0].Length -ge 3) {
+            $Text = [regex]::Replace($Text, '(?i)(?<![\w.-])' + [regex]::Escape($pair[0]) + '(?![\w-])', $pair[1])
+        }
+    }
+    return $Text
+}
+
 function Write-ActionLog {
     <#
     .SYNOPSIS
@@ -601,7 +627,8 @@ function Write-ActionLog {
         if (-not (Test-Path $logPath))     { New-Item -Path $logPath -ItemType File -Force | Out-Null }
         if (-not (Test-Path $eventsPath))  { New-Item -Path $eventsPath -ItemType File -Force | Out-Null }
 
-        # Throttle identical messages by key within a time window
+        # Throttle identical messages by key within a time window; without a key, by the message.
+        if ($OncePerSeconds -gt 0 -and -not $Key) { $Key = "$Category|$Message" }
         if ($OncePerSeconds -gt 0 -and $Key) {
             $now = Get-Date
             $last = $script:LogThrottle[$Key]
@@ -613,6 +640,20 @@ function Write-ActionLog {
         $lvlNum = $script:LogLevelMap[$lvl]
         if (-not $lvlNum) { $lvlNum = 20 }
         if ($lvlNum -lt $script:MinLogLevel) { return }
+
+        # Personal details stay out of the log unless DEBUG logging is on for troubleshooting.
+        if ($script:MinLogLevel -gt $script:LogLevelMap['DEBUG']) {
+            $Message = Protect-LogText -Text $Message
+            if ($Data) {
+                $safeData = @{}
+                foreach ($entry in $Data.GetEnumerator()) {
+                    $safeData[$entry.Key] = if ($entry.Value -is [string]) { Protect-LogText -Text $entry.Value }
+                        elseif ($entry.Value -is [array]) { @($entry.Value | ForEach-Object { if ($_ -is [string]) { Protect-LogText -Text $_ } else { "$_" | ForEach-Object { Protect-LogText -Text $_ } } }) }
+                        else { $entry.Value }
+                }
+                $Data = $safeData
+            }
+        }
 
         $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         $src = if ($Source) { $Source } else { Get-LogSource }
@@ -773,7 +814,16 @@ function Import-AllShares {
                 
                 # Normalize drive letter to uppercase single char
                 $share.DriveLetter = $share.DriveLetter.ToUpper().Substring(0, 1)
-                
+
+                # Paths saved before 2.7.1 may be in a form that is now corrected on
+                # input (trailing or doubled backslashes, forward slashes). Store the
+                # corrected form, but only when it is valid, so nothing gets worse.
+                $normalizedPath = (ConvertTo-UncPathInput -Path $share.SharePath).Path
+                if ($normalizedPath -and $normalizedPath -cne $share.SharePath -and (Test-ValidUncPath -Path $normalizedPath)) {
+                    $share.SharePath = $normalizedPath
+                    $configModified = $true
+                }
+
                 $validShares += $share
             }
             
@@ -802,10 +852,10 @@ function Import-AllShares {
                 }
             }
             
-            # Save config if we backfilled any categories
+            # Save config if we backfilled categories or corrected paths
             if ($configModified) {
                 Save-AllShares -Config $config | Out-Null
-                Write-ActionLog -Message "Backfilled categories for shares during config import" -Level DEBUG -Category 'Config'
+                Write-ActionLog -Message "Backfilled categories or corrected share paths during config import" -Level DEBUG -Category 'Config'
             }
             
             return $config
@@ -2554,16 +2604,28 @@ function Get-DesktopShortcutHint {
 #region Network Checks and Mapping
 
 function ConvertTo-UncPathInput {
+    <# .SYNOPSIS
+        Turns what people type or paste into \\server\share form. Repairs only what has one meaning:
+        quotes, smb:// and file:// links, forward slashes, missing or extra backslashes and a trailing
+        backslash. Path is the result; Suggestion is offered for a stray backtick before the server.
+    #>
     param([string]$Path)
-    $value = $Path.Trim()
+    $value = ([string]$Path).Trim()
     if ($value.Length -ge 2 -and (($value[0] -eq '"' -and $value[$value.Length - 1] -eq '"') -or
         ($value[0] -eq "'" -and $value[$value.Length - 1] -eq "'"))) {
         $value = $value.Substring(1, $value.Length - 2).Trim()
     }
+    if ($value) {
+        # smb://nas/share (macOS, Linux, NAS web pages) and file://nas/share (browsers).
+        $value = $value -replace '^(?i)(smb|cifs|file):(?=[\\/])', ''
+        $value = $value.Replace('/', '\')
+        # Exactly two backslashes before the server, single ones between parts, none at the end.
+        $value = '\\' + (($value.TrimStart('\') -replace '\\{2,}', '\').TrimEnd('\'))
+        if ($value -eq '\\') { $value = '' }
+    }
     $suggestion = $null
     # Only repair the accidental backtick/separator before the server, never path components.
     if ($value.StartsWith('\\`\')) { $suggestion = '\\' + $value.Substring(4) }
-    if ($value -and -not $value.StartsWith('\')) { $value = '\\' + $value }
     [PSCustomObject]@{ Path = $value; Suggestion = $suggestion }
 }
 
@@ -2690,9 +2752,103 @@ function Invoke-NetUseQuery {
     return (net use "$DriveLetter`:" 2>&1 | Out-String)
 }
 
-function Invoke-NetUseWithCredential {
+function Get-NativeNetworkSource {
+    <# .SYNOPSIS
+        C# for mapping drives and saving Windows credentials through the Windows API. Programs such as
+        net use and cmdkey take the password as a command-line argument, which other programs of the
+        same user (and process auditing) can read; these calls keep it in memory. The AutoMap logon
+        script embeds the same source.
+    #>
+    return @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShareManagerNetwork {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private class NetResource {
+        public int Scope; public int Type; public int DisplayType; public int Usage;
+        public string LocalName; public string RemoteName; public string Comment; public string Provider;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct Credential {
+        public int Flags; public int Type; public string TargetName; public string Comment;
+        public int LastWrittenLow; public int LastWrittenHigh; public int CredentialBlobSize; public IntPtr CredentialBlob;
+        public int Persist; public int AttributeCount; public IntPtr Attributes;
+        public string TargetAlias; public string UserName;
+    }
+    [DllImport("mpr.dll", CharSet = CharSet.Unicode)]
+    private static extern int WNetAddConnection2W(NetResource resource, string password, string userName, int flags);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredWriteW(ref Credential credential, int flags);
+
+    // Maps a disk resource. Empty user name and password use the signed-in identity.
+    // remember: CONNECT_UPDATE_PROFILE, so Windows restores the drive at logon.
+    public static int AddConnection(string localName, string remoteName, string userName, string password, bool remember) {
+        NetResource resource = new NetResource();
+        resource.Type = 1;
+        resource.LocalName = localName;
+        resource.RemoteName = remoteName;
+        return WNetAddConnection2W(resource,
+            String.IsNullOrEmpty(password) ? null : password,
+            String.IsNullOrEmpty(userName) ? null : userName,
+            remember ? 1 : 0);
+    }
+
+    // Saves a domain password credential with enterprise persistence, as cmdkey /add does.
+    public static int WriteDomainCredential(string target, string userName, string password) {
+        IntPtr blob = Marshal.StringToCoTaskMemUni(password);
+        try {
+            Credential credential = new Credential();
+            credential.Type = 2;
+            credential.TargetName = target;
+            credential.UserName = userName;
+            credential.CredentialBlob = blob;
+            credential.CredentialBlobSize = password.Length * 2;
+            credential.Persist = 3;
+            return CredWriteW(ref credential, 0) ? 0 : Marshal.GetLastWin32Error();
+        } finally {
+            Marshal.ZeroFreeCoTaskMemUnicode(blob);
+        }
+    }
+}
+"@
+}
+
+function Invoke-NativeDriveMapping {
+    <# .SYNOPSIS
+        Maps a drive through the Windows API, so the password is not on a command line. Mapping jobs
+        run it in their own process, so it loads the API itself from -Source.
+    #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
-        Justification='Internal net use boundary requires separate string arguments for explicit native credentials.')]
+        Justification='Internal mapping boundary; the password goes to the Windows API in memory.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
+        Justification='Internal mapping boundary; the password goes to the Windows API in memory.')]
+    param([string]$Drive, [string]$Share, [string]$Username, [string]$Password, [bool]$Remember, [string]$Source)
+    try {
+        if (-not ('ShareManagerNetwork' -as [type])) { Add-Type -TypeDefinition $Source -ErrorAction Stop }
+    } catch {
+        # Locked-down PowerShell (Constrained Language Mode, application control) cannot load the API.
+        # Map with net use as before, so drives still connect there.
+        $arguments = @($Drive, $Share)
+        if ($Password) { $arguments += @("/USER:$Username", $Password) }
+        $arguments += $(if ($Remember) { '/PERSISTENT:YES' } else { '/PERSISTENT:NO' })
+        $netOutput = & net.exe use @arguments 2>&1
+        return [PSCustomObject]@{ Output = ($netOutput | Out-String); ExitCode = $LASTEXITCODE; Fallback = $true }
+    }
+    $code = [ShareManagerNetwork]::AddConnection($Drive, $Share, $Username, $Password, $Remember)
+    # The same wording as net use, so error classification keeps working.
+    $output = if ($code -eq 0) { 'The command completed successfully.' } else { "System error $code has occurred. $((New-Object System.ComponentModel.Win32Exception($code)).Message)" }
+    return [PSCustomObject]@{ Output = $output; ExitCode = $code }
+}
+
+function Invoke-NetUseWithCredential {
+    <# .SYNOPSIS
+        Maps a drive with explicit credentials in a separate process, so a hanging server cannot block
+        Share Manager past the timeout.
+    #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
+        Justification='Internal mapping boundary requires separate string arguments for explicit native credentials.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
+        Justification='The password crosses into the mapping process as a job argument, not a command line.')]
     param(
         [string]$DriveLetter,
         [string]$SharePath,
@@ -2704,15 +2860,12 @@ function Invoke-NetUseWithCredential {
 
     $job = $null
     try {
+        # The job receives the mapping function as text: it runs in another process.
         $job = Start-Job -ScriptBlock {
-            param($drive, $share, $username, $password, $flag)
-            $output = net use "$drive`:" $share /USER:$username $password $flag 2>&1
-            $exitCode = $LASTEXITCODE
-            [PSCustomObject]@{
-                Output = ($output | Out-String)
-                ExitCode = $exitCode
-            }
-        } -ArgumentList $DriveLetter, $SharePath, $Username, $Password, $PersistentFlag
+            param($mapText, $source, $drive, $share, $username, $password, $remember)
+            $map = [scriptblock]::Create($mapText)
+            & $map -Drive "$drive`:" -Share $share -Username $username -Password $password -Remember $remember -Source $source
+        } -ArgumentList (Get-Command Invoke-NativeDriveMapping).ScriptBlock.ToString(), (Get-NativeNetworkSource), $DriveLetter, $SharePath, $Username, $Password, ($PersistentFlag -eq '/PERSISTENT:YES')
 
         $completed = Wait-Job -Job $job -Timeout $TimeoutSeconds
         if ($completed) {
@@ -2751,29 +2904,40 @@ function Invoke-CmdKeyDelete {
     return $LASTEXITCODE
 }
 
-function Invoke-CmdKeyAdd {
+function Save-WindowsCredential {
+    <# .SYNOPSIS
+        Saves a server password in Windows Credential Manager, as cmdkey /add does, without putting
+        the password on a command line. Returns ExitCode (0 or the Windows error) and Output.
+    #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingUsernameAndPasswordParams', '',
-        Justification='Internal cmdkey boundary requires separate string arguments to preserve credential argument boundaries.')]
+        Justification='Internal credential boundary; the password goes to the Windows API in memory.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', '',
+        Justification='Internal credential boundary; the password goes to the Windows API in memory.')]
     param(
         [string]$Target,
         [string]$Username,
         [string]$Password
     )
 
-    $cmdkeyArgs = @(('/add:' + $Target), ('/user:' + $Username), ('/pass:' + $Password))
-    $output = & cmdkey $cmdkeyArgs 2>&1
-    return [PSCustomObject]@{
-        Output = ($output | Out-String)
-        ExitCode = $LASTEXITCODE
+    try {
+        if (-not ('ShareManagerNetwork' -as [type])) { Add-Type -TypeDefinition (Get-NativeNetworkSource) }
+        $code = [ShareManagerNetwork]::WriteDomainCredential($Target, $Username, $Password)
+        $output = if ($code -eq 0) { 'Credential saved.' } else { (New-Object System.ComponentModel.Win32Exception($code)).Message }
+        return [PSCustomObject]@{ Output = $output; ExitCode = $code }
+    } catch {
+        return [PSCustomObject]@{ Output = "Credential could not be saved: $($_.Exception.Message)"; ExitCode = 1 }
     }
 }
 
 function Get-CredentialTargetsForSharePath {
+    <# .SYNOPSIS
+        The Credential Manager target for a share: the bare server name, which Windows uses when it
+        reconnects the drive. Windows rejects "\\server" as a target (error 87).
+    #>
     param([string]$SharePath)
 
     if ($SharePath -match '^\\\\([^\\]+)') {
-        $server = $Matches[1]
-        return @($server, "\\$server") | Sort-Object -Unique
+        return @($Matches[1])
     }
     return @($SharePath)
 }
@@ -2854,7 +3018,7 @@ function Connect-NetworkShare {
 
             foreach ($target in $credentialTargets) {
                 # Matching usernames do not establish that the stored password is current.
-                $cmdkeyResult = Invoke-CmdKeyAdd -Target $target -Username $user -Password $plainPassword
+                $cmdkeyResult = Save-WindowsCredential -Target $target -Username $user -Password $plainPassword
                 if ($cmdkeyResult.ExitCode -ne 0) {
                     Write-ActionLog -Message "Credential Manager update failed (exit code: $($cmdkeyResult.ExitCode)); continuing with supplied mapping credentials" -Level WARN -Category 'Credentials'
                 }
@@ -2898,7 +3062,7 @@ function Connect-NetworkShare {
                 
                 # Classify error for better diagnostics
                 $errorType = "Unknown"
-                if ($lastError -match "1326|Logon failure") { $errorType = "Authentication" }
+                if ($lastError -match "\b(1326|86)\b|Logon failure|password is not correct") { $errorType = "Authentication" }
                 elseif ($lastError -match "53|network path") { $errorType = "PathNotFound" }
                 elseif ($lastError -match "67|network name") { $errorType = "InvalidPath" }
                 elseif ($lastError -match "1219|multiple connections") { $errorType = "MultipleConnections" }
@@ -3721,6 +3885,8 @@ function Show-FirstRunChoiceGUI {
         }
         if (-not $form.Tag) { $form.Tag = [PSCustomObject]@{ Action = 'Cancel' } }
     })
+    # The first window after the startup window: take the front, then close that one.
+    $form.Add_Shown({ [void](Set-GuiForeground -Handle $form.Handle); Complete-StartupSplash })
     Enable-GuiFormScaling -Form $form
     [void]$form.ShowDialog()
     $choice = $form.Tag
@@ -3841,7 +4007,11 @@ function Get-UncPathValidation {
 
     $message = 'Enter a path such as \\server\share.'
     $suggestion = $null
-    if ($Path -match '^\\\\([^\\]+)\\') {
+    if ($Path -match '^\\\\[A-Za-z]:') {
+        $message = 'That is a folder on this PC. Enter a network path such as \\server\share.'
+    } elseif ($Path -match '^\\\\([^\\]+)$') {
+        $message = "Add the share name after the server, such as \\$($Matches[1])\share."
+    } elseif ($Path -match '^\\\\([^\\]+)\\') {
         $server = $Matches[1]
         if ($server -match '[\s/:*?"<>|]') {
             $message = 'The server name contains a space or an invalid character.'
@@ -3890,6 +4060,17 @@ function Get-PowerShellHostPath {
     param([string]$Edition = $PSVersionTable.PSEdition)
     $exe = if ($Edition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
     return (Join-Path $PSHOME $exe)
+}
+
+function Get-WindowsPowerShellPath {
+    <# .SYNOPSIS
+        Windows PowerShell 5.1, where the standard (Classic and Modern) window runs. $null when missing.
+    #>
+    if ($PSVersionTable.PSEdition -ne 'Core') { return (Get-PowerShellHostPath) }
+    $root = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+    $path = Join-Path $root 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    return $null
 }
 
 function ConvertTo-PowerShellReleaseVersion {
@@ -3972,9 +4153,41 @@ function Wait-PowerShell7Installation {
     return (Get-PowerShell7Installation)
 }
 
+function Get-PowerShell7Package {
+    <# .SYNOPSIS
+        PowerShell 7 installed as an MSIX package, as winget installs it since 7.7. Returns Path (its
+        app execution alias, which keeps working after updates) and Version, or $null.
+    .DESCRIPTION
+        The package files live in a versioned folder under WindowsApps, and the alias in WindowsApps
+        is a zero-byte file without version data, so the version comes from the package name in the
+        user's package repository.
+    #>
+    param(
+        [string]$PackagesKey = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages',
+        [string]$AliasFolder = (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps')
+    )
+    $alias = Join-Path $AliasFolder 'Microsoft.PowerShell_8wekyb3d8bbwe\pwsh.exe'
+    if (-not (Test-Path -LiteralPath $alias)) { $alias = Join-Path $AliasFolder 'pwsh.exe' }
+    if (-not (Test-Path -LiteralPath $alias)) { return $null }
+    $best = $null
+    try {
+        foreach ($name in @(Get-ChildItem -LiteralPath $PackagesKey -ErrorAction Stop | ForEach-Object { $_.PSChildName })) {
+            # Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe; the preview is Microsoft.PowerShellPreview.
+            if ($name -notmatch '^Microsoft\.PowerShell_(\d+)\.(\d+)\.(\d+)\.\d+_[^_]+__8wekyb3d8bbwe$') { continue }
+            $packageVersion = [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3])
+            if ($packageVersion.Major -ge 7 -and (-not $best -or $packageVersion -gt $best)) { $best = $packageVersion }
+        }
+    } catch {
+        Write-ActionLog -Message "Could not read installed packages: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
+    }
+    if (-not $best) { return $null }
+    return [PSCustomObject]@{ Path = $alias; Version = $best }
+}
+
 function Get-PowerShell7Installation {
     <# .SYNOPSIS
         Finds the newest stable PowerShell 7 without starting it. Returns Path and Version, or $null.
+        Finds MSI installs (Program Files, PATH, registry) and the MSIX package that winget installs.
     #>
     $paths = New-Object System.Collections.Generic.List[string]
     if ($PSVersionTable.PSEdition -eq 'Core') { $paths.Add((Join-Path $PSHOME 'pwsh.exe')) }
@@ -3991,6 +4204,8 @@ function Get-PowerShell7Installation {
     $best = $null
     foreach ($path in @($paths | Select-Object -Unique)) {
         try {
+            # MSIX package files and aliases: Get-PowerShell7Package reports those with a stable path.
+            if ($path -like '*\WindowsApps\*') { continue }
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             $item = Get-Item -LiteralPath $path -ErrorAction Stop
             # Store app execution aliases are zero-byte reparse points without version data.
@@ -4004,6 +4219,8 @@ function Get-PowerShell7Installation {
             Write-ActionLog -Message "Skipped PowerShell candidate: $_" -Level DEBUG -Category 'Host' -OncePerSeconds 60
         }
     }
+    $package = Get-PowerShell7Package
+    if ($package -and (-not $best -or $package.Version -gt $best.Version)) { $best = $package }
     return $best
 }
 
@@ -4096,7 +4313,8 @@ function Get-ShareManagerLaunchArguments {
 
 function Get-PreferredGuiHostPath {
     <# .SYNOPSIS
-        PowerShell 7.5+ for the Modern theme when available; otherwise the running edition.
+        PowerShell 7.5+ for the Windows 11 style when available; otherwise Windows PowerShell 5.1,
+        where the standard window looks as designed (the running edition if 5.1 is missing).
     #>
     $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
     $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
@@ -4104,6 +4322,8 @@ function Get-PreferredGuiHostPath {
         $pwsh = Get-PowerShell7Installation
         if ($pwsh -and $pwsh.Version -ge (Get-FluentRequirement).PowerShell) { return $pwsh.Path }
     }
+    $windowsPowerShell = Get-WindowsPowerShellPath
+    if ($windowsPowerShell) { return $windowsPowerShell }
     return (Get-PowerShellHostPath)
 }
 
@@ -4122,11 +4342,23 @@ function Start-ShareManagerProcess {
         $HostPath = if ($Mode -eq 'GUI') { Get-PreferredGuiHostPath } else { Get-PowerShellHostPath }
     }
     $argumentLine = Get-ShareManagerLaunchArguments -Mode $Mode -ScriptPath $scriptPath -NoHostSwitch:$NoHostSwitch
-    Write-ActionLog -Message "Starting Share Manager ($Mode) with $HostPath" -Level INFO -Category 'Startup'
+    Write-ActionLog -Message "Starting Share Manager ($Mode) in $(Split-Path -Leaf $HostPath)" -Level INFO -Category 'Startup'
+    Write-ActionLog -Message "Starting Share Manager ($Mode) with $HostPath" -Level DEBUG -Category 'Startup'
     if ($Mode -eq 'CLI') {
         Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c start `"Share Manager CLI`" `"$HostPath`" $argumentLine") -WindowStyle Hidden
     } else {
-        Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden
+        # PowerShell 7 hands its module folders to child processes. Windows PowerShell 5.1 then cannot
+        # load ConvertTo-SecureString and no saved password decrypts; without the variable it uses its own.
+        $modulePath = $env:PSModulePath
+        $resetModulePath = $PSVersionTable.PSEdition -eq 'Core' -and (Split-Path -Leaf $HostPath) -ieq 'powershell.exe'
+        try {
+            if ($resetModulePath) { Remove-Item -Path Env:PSModulePath -ErrorAction SilentlyContinue }
+            $script:LastStartedProcess = Start-Process -FilePath $HostPath -ArgumentList $argumentLine -WindowStyle Hidden -PassThru
+        } finally {
+            if ($resetModulePath) { $env:PSModulePath = $modulePath }
+        }
+        # The new process opens the window: let it come to the front.
+        if ($script:LastStartedProcess) { Grant-ForegroundTo -ProcessId $script:LastStartedProcess.Id }
     }
 }
 
@@ -4231,7 +4463,7 @@ function Invoke-GuiBackgroundTask {
         $progress = New-Object System.Windows.Forms.ProgressBar
         $progress.Dock = 'Bottom'
         $progress.Style = 'Marquee'
-        $dialog.Controls.AddRange(@($label, $progress))
+        $dialog.Controls.AddRange([System.Windows.Forms.Control[]]@($label, $progress))
         if ($definitions) { $null = $worker.AddScript($definitions -join "`n") }
         $null = $worker.AddScript($ScriptBlock.ToString())
         foreach ($argument in $ArgumentList) { $null = $worker.AddArgument($argument) }
@@ -4294,9 +4526,11 @@ function Show-PowerShell7Offer {
     $later.Text = 'No thanks'
     $later.SetBounds(336, 206, 100, 30)
     $later.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $form.Controls.AddRange(@($heading, $body, $note, $install, $later))
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($heading, $body, $note, $install, $later))
     $form.AcceptButton = $install
     $form.CancelButton = $later
+    # The first window after the startup window: take the front, then close that one.
+    $form.Add_Shown({ [void](Set-GuiForeground -Handle $form.Handle); Complete-StartupSplash })
     Enable-GuiFormScaling -Form $form
     $answer = $form.ShowDialog()
     $form.Dispose()
@@ -4336,6 +4570,7 @@ function Install-PowerShell7 {
     $level = if ($success) { 'INFO' } else { 'WARN' }
     $outcome = Get-WingetExitDescription -ExitCode $exitCode
     Write-ActionLog -Message "PowerShell 7 $verb finished (exit code: $exitCode, found: $($installation.Version), registered: $((Get-PowerShell7RegisteredLocations) -join '; '))" -Level $level -Category 'Host'
+    Write-ActionLog -Message "PowerShell 7 found at: $($installation.Path)" -Level DEBUG -Category 'Host'
     $message = if ($success) { "PowerShell $($installation.Version) is installed." }
         elseif ($installation) { "PowerShell $($installation.Version) is installed, but the Windows 11 look needs $($requirement.PowerShell) or later: $outcome" }
         else { "PowerShell 7 could not be found after installing: $outcome" }
@@ -4359,6 +4594,28 @@ function Invoke-PowerShell7Setup {
 function Resolve-GuiHost {
     <# .SYNOPSIS
         Chooses the GUI host and acts on it. Returns Fluent, Standard or Relaunched.
+    .DESCRIPTION
+        The standard (Classic and Modern) window belongs in Windows PowerShell 5.1, as before 2.7:
+        when PowerShell 7 would show it, for example after switching away from the Windows 11 style,
+        the GUI moves to 5.1. -NoHostSwitch keeps it here, so a process started by a host switch
+        never switches back.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme, [string]$Edition = $PSVersionTable.PSEdition)
+    $choice = Select-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme
+    if ($choice -eq 'Standard' -and $Edition -eq 'Core' -and -not $NoHostSwitch) {
+        $windowsPowerShell = Get-WindowsPowerShellPath
+        if ($windowsPowerShell) {
+            Write-ActionLog -Message 'Opening the standard window in Windows PowerShell 5.1' -Category 'Host'
+            Start-ShareManagerProcess -Mode GUI -HostPath $windowsPowerShell -NoHostSwitch
+            return 'Relaunched'
+        }
+    }
+    return $choice
+}
+
+function Select-GuiHost {
+    <# .SYNOPSIS
+        Resolve-GuiHost without the move to Windows PowerShell 5.1. Returns Fluent, Standard or Relaunched.
     .PARAMETER AllowOffer
         Ask once to install or update PowerShell 7 when it would enable the Fluent interface.
     .PARAMETER Theme
@@ -4388,8 +4645,11 @@ function Resolve-GuiHost {
             Set-GuiVisualStyle -Theme 'Modern'
             $kind = if ($plan -eq 'OfferUpgrade') { 'Upgrade' } else { 'Install' }
             if ((Show-PowerShell7Offer -Kind $kind -InstalledVersion $(if ($pwsh) { $pwsh.Version })) -ne 'Install') {
+                # Modern stays, in the standard look: Preferences then shows what the user sees, and
+                # turning the Windows 11 style back on there offers PowerShell 7 again.
                 [void](Set-PreferenceValue -Name 'PowerShell7Prompt' -Value 'Declined')
-                Write-ActionLog -Message 'PowerShell 7 offer declined' -Category 'Host'
+                [void](Set-PreferenceValue -Name 'FluentStyle' -Value $false)
+                Write-ActionLog -Message 'PowerShell 7 offer declined; Windows 11 style turned off' -Category 'Host'
                 return 'Standard'
             }
             if (-not (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade'))) { return 'Standard' }
@@ -4402,48 +4662,156 @@ function Resolve-GuiHost {
     }
 }
 
+function Resolve-GuiHostWithHandoff {
+    <# .SYNOPSIS
+        Resolve-GuiHost, and when it moves the GUI to another process, keeps the startup window until
+        that process shows its window. Returns what Resolve-GuiHost returned.
+    #>
+    param([switch]$AllowOffer, [switch]$NoHostSwitch, [string]$Theme)
+    $name = 'Local\ShareManagerStartup_' + [guid]::NewGuid().ToString('N')
+    $ready = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $name)
+    try {
+        $env:SM_STARTUP_SIGNAL = $name
+        try { $choice = Resolve-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme }
+        finally { $env:SM_STARTUP_SIGNAL = $null }
+        if ($choice -eq 'Relaunched') { Wait-StartupHandoff -Ready $ready }
+        return $choice
+    } finally {
+        $ready.Dispose()
+    }
+}
+
+function Get-GuiEnvironment {
+    <# .SYNOPSIS
+        Facts that decide whether a window can be shown: Windows, a remote session, a visible desktop
+        (false over SSH, PowerShell remoting, services and tasks that run without a logon) and Windows Forms.
+    #>
+    $isWindowsHost = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
+    $formsError = $null
+    if ($isWindowsHost) {
+        try { Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop }
+        catch { $formsError = $_.Exception.Message }
+    }
+    return [PSCustomObject]@{
+        IsWindows = [bool]$isWindowsHost
+        Remote = [bool]$PSSenderInfo
+        UserInteractive = [Environment]::UserInteractive
+        FormsError = $formsError
+    }
+}
+
+function Test-GuiAvailability {
+    <# .SYNOPSIS
+        Whether the GUI can open here. Returns Available and, when it cannot, a Reason for the user.
+    #>
+    $environment = Get-GuiEnvironment
+    $reason = if (-not $environment.IsWindows) { 'the GUI needs Windows' }
+        elseif ($environment.Remote) { 'this is a remote PowerShell session' }
+        elseif (-not $environment.UserInteractive) { 'this session has no desktop (for example SSH or a scheduled task)' }
+        elseif ($environment.FormsError) { 'Windows Forms is not installed (for example Server Core)' }
+        else { $null }
+    if ($environment.FormsError) {
+        Write-ActionLog -Message "Windows Forms could not load: $($environment.FormsError)" -Level DEBUG -Category 'Startup'
+    }
+    return [PSCustomObject]@{ Available = -not $reason; Reason = $reason }
+}
+
+function Start-CliFallback {
+    <# .SYNOPSIS
+        Starts the CLI when the GUI cannot open, and saves CLI as the startup mode so the next start
+        goes there directly.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Reason, [bool]$NeedsSetup)
+    Write-ActionLog -Message "GUI not available ($Reason); starting the CLI" -Level WARN -Category 'Startup'
+    $script:UseGUI = $false
+    Write-Host ''
+    Write-Host "  The GUI is not available: $Reason." -ForegroundColor Yellow
+    Write-Host '  Share Manager starts in CLI mode, now and from now on. Change this under Preferences > Start in.' -ForegroundColor Gray
+    if ($NeedsSetup) {
+        # CLI setup saves CLI as the startup mode.
+        if (-not (Initialize-Config-CLI)) { Write-Host 'Setup cancelled. Exiting...' -ForegroundColor Yellow; return }
+    } elseif ([string](Get-PreferenceValue -Name 'PreferredMode' -Default 'Prompt') -ne 'CLI') {
+        [void](Set-PreferenceValue -Name 'PreferredMode' -Value 'CLI')
+    }
+    Start-CliMode
+}
+
 function Start-GuiMode {
     <# .SYNOPSIS
         Runs setup if needed, then the Fluent interface (PowerShell 7.5+, Modern theme) or the WinForms interface.
+        Starts the CLI instead when no window can be shown here.
     #>
     param([bool]$NeedsSetup, [switch]$NoHostSwitch)
+    $availability = Test-GuiAvailability
+    if (-not $availability.Available) {
+        Start-CliFallback -Reason $availability.Reason -NeedsSetup $NeedsSetup
+        return
+    }
     $script:UseGUI = $true
+    # A process that moved the GUI here keeps its startup window open until this one is ready.
+    $script:StartupSignalName = $env:SM_STARTUP_SIGNAL
+    $env:SM_STARTUP_SIGNAL = $null
+    # Windows Terminal keeps its window when asked to hide the console, so open the GUI in a hidden
+    # process instead. This one then ends and the terminal tab closes.
+    if (Test-TerminalHostedConsole) {
+        Write-ActionLog -Message 'Opening the GUI in a separate process so the terminal window closes' -Category 'Startup'
+        if ($NoHostSwitch) { Start-ShareManagerProcess -Mode GUI -HostPath (Get-PowerShellHostPath) -NoHostSwitch }
+        else { Start-ShareManagerProcess -Mode GUI }
+        return
+    }
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
+    if (-not $script:StartupSignalName) { Start-StartupSplash }
 
-    # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
-    $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
-    $hostChoice = Resolve-GuiHost -NoHostSwitch:$NoHostSwitch -Theme $planTheme
-    if ($hostChoice -eq 'Relaunched') { return }
-    if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
-    # Load the background runner while setup or the main window is prepared.
-    Start-GuiRunner
-
-    if ($NeedsSetup) {
-        if (-not (Initialize-Config-GUI)) {
-            Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
-            return
-        }
-    }
-    if ($hostChoice -ne 'Fluent') {
-        $hostChoice = Resolve-GuiHost -NoHostSwitch:$NoHostSwitch -AllowOffer
+    try {
+        # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
+        $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
+        $hostChoice = Resolve-GuiHostWithHandoff -NoHostSwitch:$NoHostSwitch -Theme $planTheme
         if ($hostChoice -eq 'Relaunched') { return }
         if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
-    }
+        # Load the background runner while setup or the main window is prepared.
+        Start-GuiRunner
 
-    # Ensure automap scripts exist and match this version when persistent mapping is enabled.
-    if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
-        Install-LogonScript -Silent
-    }
+        if ($NeedsSetup) {
+            # The setup window closes the startup window once it is shown.
+            if (-not (Initialize-Config-GUI)) {
+                Write-Host "Setup cancelled. Exiting..." -ForegroundColor Yellow
+                return
+            }
+        }
+        if ($hostChoice -ne 'Fluent') {
+            $hostChoice = Resolve-GuiHostWithHandoff -NoHostSwitch:$NoHostSwitch -AllowOffer
+            if ($hostChoice -eq 'Relaunched') { return }
+            if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
+        }
+        Set-StartupSplashStatus -Status 'Loading your shares...'
 
-    $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
-    if ($hostChoice -eq 'Fluent' -and $theme -eq 'Modern') {
-        if (Show-FluentGUI) { return }
-        Write-ActionLog -Message "Using the standard interface because the Fluent interface could not load" -Level WARN -Category 'GUI'
+        # Ensure automap scripts exist and match this version when persistent mapping is enabled.
+        if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
+            Install-LogonScript -Silent
+        }
+
+        $theme = Get-PreferenceValue -Name 'Theme' -Default 'Classic'
+        if ($hostChoice -eq 'Fluent' -and $theme -eq 'Modern') {
+            if (Show-FluentGUI) { return }
+            Write-ActionLog -Message "Using the standard interface because the Fluent interface could not load" -Level WARN -Category 'GUI'
+        }
+        # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
+        $script:GuiFlavor = 'WinForms'
+        Show-GUI
+    } catch {
+        # The GUI runs in a hidden console: without this, a window that cannot open fails silently.
+        Write-ActionLog -Message "The GUI could not open: $($_.Exception.Message)" -Level ERROR -Category 'GUI' -Data @{ line = $_.InvocationInfo.ScriptLineNumber }
+        Complete-StartupSplash
+        try {
+            [void](Show-GuiMessage -Message "Share Manager could not open its window:`n`n$($_.Exception.Message)`n`nThe log has the details. You can still use the CLI: start Share Manager with -StartupMode CLI." -Title 'Share Manager' -Icon Error)
+        } catch {
+            Write-ActionLog -Message "Could not show the GUI error message: $_" -Level DEBUG -Category 'GUI'
+        }
+    } finally {
+        # The main window closes it when shown; this covers setup, errors and early exits.
+        Complete-StartupSplash
     }
-    # Classic theme or fallback: WinForms dialogs, with Windows message boxes.
-    $script:GuiFlavor = 'WinForms'
-    Show-GUI
 }
 
 #endregion
@@ -7036,7 +7404,23 @@ function Set-CliPreferences {
         $netUseTimeout = Get-PreferenceValue -Name 'NetUseTimeoutSeconds' -Default 15 -AsInteger
         $mode = [string](Get-PreferenceValue -Name 'PreferredMode' -Default 'Prompt')
         if (-not $mode) { $mode = 'Prompt' }
-        $shortcutView = Get-DesktopShortcutView -Status (Get-DesktopShortcutStatus)
+        $modeText = if ($mode -eq 'Prompt') { 'Ask each time' } else { $mode }
+        $shortcutStatus = Get-DesktopShortcutStatus
+        $shortcutView = Get-DesktopShortcutView -Status $shortcutStatus
+        # The state as the value, what key 8 does as the note.
+        $shortcutState = switch ([string]$shortcutStatus.State) {
+            'Current' { @('Opens this copy', '(8 removes it)') }
+            'Other' { @('Another copy', '(8 points it here)') }
+            'Broken' { @('Broken', '(8 repairs it)') }
+            'Unreadable' { @('Unreadable', '(8 replaces it)') }
+            default { @('None', '(8 creates it)') }
+        }
+        # GUI style: Classic, Modern, or Modern with the Windows 11 style (PowerShell 7.5+).
+        $theme = [string](Get-PreferenceValue -Name 'Theme' -Default 'Classic')
+        $fluentStyle = Get-PreferenceValue -Name 'FluentStyle' -Default $true -AsBoolean
+        $styles = @('Classic', 'Modern')
+        if ((Get-WindowsBuildNumber) -ge (Get-FluentRequirement).WindowsBuild) { $styles += 'Windows 11' }
+        $style = if ($theme -ne 'Modern') { 'Classic' } elseif ($fluentStyle -and $styles -contains 'Windows 11') { 'Windows 11' } else { 'Modern' }
 
         Clear-Host
         Write-Host ''
@@ -7053,9 +7437,15 @@ function Set-CliPreferences {
         Write-CliValueOption -Key '6' -Label 'Connect' -Value "$netUseTimeout s"
         Write-Host ''
         Write-Host '  STARTUP' -ForegroundColor Cyan
-        Write-CliValueOption -Key '7' -Label 'Start in' -Value $mode -Note '(CLI, GUI or Prompt)'
-        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutView.ButtonText
-        Write-Host "      $($shortcutView.Text)" -ForegroundColor DarkGray
+        Write-CliValueOption -Key '7' -Label 'Start in' -Value $modeText -Note '(CLI, GUI or Ask each time)'
+        Write-CliValueOption -Key '8' -Label 'Desktop shortcut' -Value $shortcutState[0] -Note $shortcutState[1]
+        if ($shortcutStatus.State -in @('Other', 'Broken') -and $shortcutStatus.TargetScript) {
+            # Under the value column, so the path reads as part of the setting.
+            Write-Host ((' ' * 32) + $shortcutStatus.TargetScript) -ForegroundColor DarkGray
+        }
+        Write-Host ''
+        Write-Host '  WINDOW' -ForegroundColor Cyan
+        Write-CliValueOption -Key '9' -Label 'Style' -Value $style -Note "($($styles -join ', ' -replace ', ([^,]+)$', ' or $1'))"
         Write-Host ''
         Write-CliMenuOption -Key 'B' -Label 'Back'
         Write-Host ''
@@ -7086,9 +7476,20 @@ function Set-CliPreferences {
                 $modes = @('CLI', 'GUI', 'Prompt')
                 $next = $modes[([array]::IndexOf($modes, $mode) + 1) % $modes.Count]
                 [void](Set-PreferenceValue -Name 'PreferredMode' -Value $next)
-                $message = "Share Manager now starts in: $next"
+                $message = "Share Manager now starts in: $(if ($next -eq 'Prompt') { 'Ask each time' } else { $next })"
             }
             '8' { $message = Invoke-DesktopShortcutAction -Action $shortcutView.Action }
+            '9' {
+                $next = $styles[([array]::IndexOf($styles, $style) + 1) % $styles.Count]
+                [void](Set-PreferenceValue -Name 'Theme' -Value $(if ($next -eq 'Classic') { 'Classic' } else { 'Modern' }))
+                if ($next -ne 'Classic') {
+                    $wantFluent = $next -eq 'Windows 11'
+                    [void](Set-PreferenceValue -Name 'FluentStyle' -Value $wantFluent)
+                    # As in the GUI: turning the Windows 11 style on offers PowerShell 7 again when it is missing.
+                    if ($wantFluent -and -not $fluentStyle) { [void](Set-PreferenceValue -Name 'PowerShell7Prompt' -Value 'Ask') }
+                }
+                $message = "The GUI opens in the $next style next time."
+            }
             'B' { return }
             'Q' { return }
             '' { }
@@ -7187,13 +7588,11 @@ function Update-CliCredentialsMenu {
     }
 }
 
-function Install-LogonScript {
-    param([switch]$Silent)
-    
-    $startupFolder = Get-StartupFolder
-    $baseFolder = Join-Path $env:APPDATA "Share_Manager"
-    $ps1Path = Join-Path $baseFolder 'Share_Manager_AutoMap.ps1'
-    $cmdPath = Join-Path $startupFolder 'Share_Manager_AutoMap.cmd'
+function Get-AutoMapScriptContent {
+    <# .SYNOPSIS
+        The AutoMap logon script as Install-LogonScript writes it: the template below with the version,
+        the Windows API source and the functions it shares with Share Manager filled in.
+    #>
     $logonScript = @'
 # Auto-generated by Share Manager v__SM_VERSION__ (multi-share, DPAPI-protected)
 # Per-share retries and access verification
@@ -7207,6 +7606,14 @@ $logPath    = Join-Path $baseFolder "LogonScript.log"
 # Structured events log and session tracking
 $eventsPath = Join-Path $baseFolder "LogonScript.events.jsonl"
 $sessionId  = [guid]::NewGuid().ToString()
+
+# Windows API for mapping and saving credentials: the password never goes on a command line.
+$nativeNetworkSource = @"
+__SM_NATIVE_NETWORK__
+"@
+
+# Shared with Share Manager: log redaction and native mapping.
+__SM_NATIVE_FUNCTIONS__
 
 function Invoke-LogFileRotation {
     param([string]$Path, [string]$Prefix)
@@ -7232,6 +7639,15 @@ function Write-Log {
     if (-not (Test-Path $baseFolder)) { New-Item -Path $baseFolder -ItemType Directory -Force | Out-Null }
     if (-not (Test-Path $logPath))     { New-Item -Path $logPath -ItemType File -Force | Out-Null }
     if (-not (Test-Path $eventsPath))  { New-Item -Path $eventsPath -ItemType File -Force | Out-Null }
+    # No network paths, profile folders, user or computer names in either log.
+    $Message = Protect-LogText -Text $Message
+    if ($Data) {
+        $safeData = @{}
+        foreach ($key in $Data.Keys) {
+            $safeData[$key] = if ($Data[$key] -is [string]) { Protect-LogText -Text $Data[$key] } else { $Data[$key] }
+        }
+        $Data = $safeData
+    }
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     $prefix = if ($Category) { "[$Level][$Category]" } else { "[$Level]" }
     if ($Level -ne 'DEBUG') {
@@ -7331,9 +7747,9 @@ function Get-AutoMapServerTarget {
 function Get-AutoMapCredentialTargets {
     param([string]$SharePath)
 
+    # The bare server name; Windows rejects "\\server" as a credential target (error 87).
     if ($SharePath -match '^\\\\([^\\]+)') {
-        $server = $Matches[1]
-        return @($server, "\\$server") | Sort-Object -Unique
+        return @($Matches[1])
     }
     return @($SharePath)
 }
@@ -7369,11 +7785,19 @@ function Set-AutoMapCredentialTarget {
         }
     }
 
-    $output = & cmdkey @(('/add:' + $ServerTarget), ('/user:' + $Username), ('/pass:' + $Password)) 2>&1
+    # Credential Manager through its API, as cmdkey /add would save it.
+    try {
+        if (-not ('ShareManagerNetwork' -as [type])) { Add-Type -TypeDefinition $nativeNetworkSource }
+        $code = [ShareManagerNetwork]::WriteDomainCredential($ServerTarget, $Username, $Password)
+        $output = if ($code -eq 0) { 'Credential saved.' } else { (New-Object System.ComponentModel.Win32Exception($code)).Message }
+    } catch {
+        $code = 1
+        $output = "Credential could not be saved: $($_.Exception.Message)"
+    }
     return [PSCustomObject]@{
-        Updated = ($LASTEXITCODE -eq 0)
-        ExitCode = $LASTEXITCODE
-        Output = ($output | Out-String)
+        Updated = ($code -eq 0)
+        ExitCode = $code
+        Output = $output
     }
 }
 
@@ -7412,8 +7836,9 @@ function Invoke-AutoMapNetUseMap {
         if ($Username -and [string]::IsNullOrEmpty($Password)) {
             return [PSCustomObject]@{ Output = 'Configured credentials are unavailable; refusing to use a different Windows identity.'; ExitCode = 1326 }
         }
+        # The job receives the mapping function as text: it runs in another process.
         $job = Start-Job -ScriptBlock {
-            param($drive, $share, $username, $password, $credentialPrepared)
+            param($drive, $share, $username, $password, $credentialPrepared, $mapText, $source)
             $smbSaveErrorCode = $null
             $smbSaveErrorType = $null
             $smbSaveErrorMessage = $null
@@ -7433,21 +7858,19 @@ function Invoke-AutoMapNetUseMap {
                     }
                 }
             }
-            if ($password) {
-                $output = net use $drive $share /USER:$username $password /PERSISTENT:YES 2>&1
-            } else {
-                $output = net use $drive $share /PERSISTENT:YES 2>&1
-            }
+            # Without a password the signed-in identity (or a saved Windows credential) is used.
+            $map = [scriptblock]::Create($mapText)
+            $mapping = & $map -Drive $drive -Share $share -Username $username -Password $password -Remember $true -Source $source
             [PSCustomObject]@{
-                Output = ($output | Out-String)
-                ExitCode = $LASTEXITCODE
-                Backend = 'net use'
+                Output = $mapping.Output
+                ExitCode = $mapping.ExitCode
+                Backend = 'WNetAddConnection2'
                 CredentialsSaved = $false
                 SaveErrorCode = $smbSaveErrorCode
                 SaveErrorType = $smbSaveErrorType
                 SaveErrorMessage = $smbSaveErrorMessage
             }
-        } -ArgumentList $Drive, $Share, $Username, $Password, $CredentialPrepared
+        } -ArgumentList $Drive, $Share, $Username, $Password, $CredentialPrepared, (Get-Command Invoke-NativeDriveMapping).ScriptBlock.ToString(), $nativeNetworkSource
 
         $completed = Wait-Job -Job $job -Timeout $TimeoutSeconds
         if ($completed) {
@@ -7567,7 +7990,7 @@ try {
 Write-Log -Message "Checking configured shares directly; mapping attempts use per-share timeouts and retries." -Category 'AutoMap'
 
 if (!(Test-Path $sharesPath)) { 
-    Write-Log "Missing shares.json at $sharesPath" -Level WARN -Category 'AutoMap'
+    Write-Log "Missing shares.json in the Share Manager folder" -Level WARN -Category 'AutoMap'
     Write-Log -Message "AutoMap aborted (no config)" -Category 'AutoMap'
     Write-Log -Message "========================================" -Category 'AutoMap'
     exit 1
@@ -7627,7 +8050,7 @@ foreach ($s in @($cfg.Shares | Where-Object { $_.Enabled })) {
 foreach ($serverKey in $serverUserMap.Keys) {
     $usernames = @($serverUserMap[$serverKey].Keys | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($usernames.Count -gt 1) {
-        Write-Log -Message "Potential Windows credential conflict: multiple usernames configured for $serverKey" -Level WARN -Category 'AutoMap' -Data @{ server = $serverKey; usernames = ($usernames -join ', ') }
+        Write-Log -Message "Potential Windows credential conflict: $($usernames.Count) usernames configured for one server" -Level WARN -Category 'AutoMap' -Data @{ server = $serverKey; usernameCount = $usernames.Count }
     }
 }
 
@@ -7656,7 +8079,7 @@ if (Test-Path $credsPath) {
                     }
                     $credLoadSuccess++
                 } catch { 
-                    Write-Log "Failed to decrypt credential for user: $($e.Username)" -Level WARN -Category 'AutoMap'
+                    Write-Log "A saved password could not be decrypted (saved by another Windows account or PC?)" -Level WARN -Category 'AutoMap'
                     $credLoadFail++
                 }
             }
@@ -7668,7 +8091,7 @@ if (Test-Path $credsPath) {
         Write-Log "Failed to load creds store: $_" -Level ERROR -Category 'AutoMap'
     }
 } else {
-    Write-Log -Message "No credential store found at $credsPath" -Level INFO -Category 'AutoMap'
+    Write-Log -Message "No saved passwords (creds.json not found)" -Level INFO -Category 'AutoMap'
 }
 
 $successCount = 0
@@ -7719,7 +8142,7 @@ foreach ($s in $cfg.Shares) {
         try {
             $plainPW = Convert-SecureStringToPlainText -SecureString $credMap[$user]
         } catch {
-            Write-Log "Failed to decrypt password for $user" -Level ERROR -Category 'AutoMap'
+            Write-Log "Failed to decrypt the saved password for drive $drive" -Level ERROR -Category 'AutoMap'
         }
     }
 
@@ -7735,9 +8158,9 @@ foreach ($s in $cfg.Shares) {
             $cmdKeyResult = Set-AutoMapCredentialTarget -ServerTarget $credentialTarget -Username $user -Password $plainPW
             if ($cmdKeyResult.Updated) {
                 if ($credentialTarget -eq $serverTarget.TrimStart('\')) { $credentialPrepared = $true }
-                Write-Log -Message "Prepared Windows credential target for $credentialTarget" -Level DEBUG -Category 'AutoMap'
+                Write-Log -Message "Prepared a Windows credential target for drive $drive" -Level DEBUG -Category 'AutoMap'
             } elseif ($cmdKeyResult.ExitCode -ne 0) {
-                Write-Log -Message "Could not prepare Windows credential target for $credentialTarget (exit code $($cmdKeyResult.ExitCode)); continuing with explicit credentials" -Level DEBUG -Category 'AutoMap' -Data @{ server = $credentialTarget; output = $cmdKeyResult.Output }
+                Write-Log -Message "Could not prepare a Windows credential target for drive $drive (error $($cmdKeyResult.ExitCode)); continuing with explicit credentials" -Level DEBUG -Category 'AutoMap' -Data @{ output = $cmdKeyResult.Output }
             }
         }
         if (-not $credentialPrepared) {
@@ -7764,7 +8187,7 @@ foreach ($s in $cfg.Shares) {
             Start-Sleep -Seconds $backoff
         }
         
-        Write-Log -Message "Mapping attempt ${i}: $drive -> $share ($name, timeout ${netUseTimeoutSeconds}s)" -Level INFO -Category 'AutoMap'
+        Write-Log -Message "Mapping attempt ${i}: $drive ($name, timeout ${netUseTimeoutSeconds}s)" -Level INFO -Category 'AutoMap'
         $mapResult = Invoke-AutoMapNetUseMap -Drive $drive -Share $share -Username $user -Password $plainPW -TimeoutSeconds $netUseTimeoutSeconds -CredentialPrepared $credentialPrepared
         if ($mapResult.SaveErrorType) {
             $diagnosticLevel = if ($mapResult.ExitCode -eq 0) { 'DEBUG' } else { 'WARN' }
@@ -7840,8 +8263,26 @@ if ($failCount -gt 0) { exit 1 }
     $autoMapMutex.Dispose()
 }
 '@
-    # The template is literal; only the version is filled in.
+    # The template is literal; the version, the Windows API source and the shared functions are filled in.
+    $sharedFunctions = foreach ($name in @('Protect-LogText', 'Invoke-NativeDriveMapping')) {
+        $definition = (Get-Command -Name $name -CommandType Function).ScriptBlock.Ast
+        if ($definition -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $definition = $definition.Parent }
+        $definition.Extent.Text
+    }
     $logonScript = $logonScript.Replace('__SM_VERSION__', $version)
+    $logonScript = $logonScript.Replace('__SM_NATIVE_NETWORK__', (Get-NativeNetworkSource).Trim())
+    $logonScript = $logonScript.Replace('__SM_NATIVE_FUNCTIONS__', ($sharedFunctions -join "`r`n`r`n"))
+    return $logonScript
+}
+
+function Install-LogonScript {
+    param([switch]$Silent)
+
+    $startupFolder = Get-StartupFolder
+    $baseFolder = Join-Path $env:APPDATA "Share_Manager"
+    $ps1Path = Join-Path $baseFolder 'Share_Manager_AutoMap.ps1'
+    $cmdPath = Join-Path $startupFolder 'Share_Manager_AutoMap.cmd'
+    $logonScript = Get-AutoMapScriptContent
     $cmdScript = @"
 @echo off
 setlocal DisableDelayedExpansion
@@ -7860,6 +8301,9 @@ set "SCRIPT=%APPDATA%\Share_Manager\Share_Manager_AutoMap.ps1"
 set "LOG=%APPDATA%\Share_Manager\LogonScript.log"
 set "TEMP_LOG=%TEMP%\ShareManager_AutoMap_%RANDOM%_%RANDOM%.log"
 set "SHELL=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+REM Started from PowerShell 7, PSModulePath lists PowerShell 7 modules that Windows PowerShell
+REM cannot load, and saved passwords could not be decrypted. Windows PowerShell rebuilds the default.
+set "PSModulePath="
 
 if not exist "%SCRIPT%" (
     echo AutoMap script missing. Open Share Manager to regenerate it.
@@ -8078,7 +8522,7 @@ function Show-PreferencesForm {
     $chkSync.Text = "Sync share name to drive label (Explorer)"
     $chkSync.AutoSize = $true
     $chkSync.Checked = $prefs.SyncShareNameToDriveLabel
-    $connections.Controls.AddRange(@($chkPersist, $chkKeep, $chk, $chkSync))
+    $connections.Controls.AddRange([System.Windows.Forms.Control[]]@($chkPersist, $chkKeep, $chk, $chkSync))
     $layout.Controls.Add((New-GuiGroupBox -Text 'Connections' -Content $connections))
 
     # Network timeouts: label and number side by side.
@@ -8124,7 +8568,7 @@ function Show-PreferencesForm {
         default  { $rdoPrompt.Checked = $true }
     }
     foreach ($radio in @($rdoCLI, $rdoGUI, $rdoPrompt)) { $radio.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
-    $startup.Controls.AddRange(@($rdoCLI, $rdoGUI, $rdoPrompt))
+    $startup.Controls.AddRange([System.Windows.Forms.Control[]]@($rdoCLI, $rdoGUI, $rdoPrompt))
     $layout.Controls.Add((New-GuiGroupBox -Text 'Startup mode' -Content $startup))
 
     # Theme (hidden during initial setup)
@@ -8146,7 +8590,7 @@ function Show-PreferencesForm {
         $chkFluent.Enabled = $rdoModern.Checked
         $tips.SetToolTip($chkFluent, 'Use the Windows 11 (Fluent) design when PowerShell 7.5 or later is available. Clear it to keep Modern in this standard style.')
         foreach ($item in @($rdoClassic, $rdoModern)) { $item.Margin = New-Object System.Windows.Forms.Padding(3, 3, 24, 3) }
-        $themeChoice.Controls.AddRange(@($rdoClassic, $rdoModern, $chkFluent))
+        $themeChoice.Controls.AddRange([System.Windows.Forms.Control[]]@($rdoClassic, $rdoModern, $chkFluent))
 
         # Modern uses the Windows 11 (Fluent) interface when PowerShell 7.5+ is available.
         $requirement = Get-FluentRequirement
@@ -8193,7 +8637,7 @@ function Show-PreferencesForm {
         $rdoModern.Add_CheckedChanged({ $chkFluent.Enabled = $rdoModern.Checked; & $showFluentChoice })
         $chkFluent.Add_CheckedChanged({ & $showFluentChoice })
         & $showFluentChoice
-        $theme.Controls.AddRange(@($themeChoice, $lblHost, $btnPwsh))
+        $theme.Controls.AddRange([System.Windows.Forms.Control[]]@($themeChoice, $lblHost, $btnPwsh))
         $layout.Controls.Add((New-GuiGroupBox -Text 'Theme' -Content $theme))
     }
 
@@ -8270,13 +8714,15 @@ function Show-PreferencesForm {
     return $result
 }
 
-function Hide-ConsoleWindow {
-    Write-Host "Share Manager v$version is opening in GUI mode." -ForegroundColor Cyan
-    Write-Host "Continue in the Share Manager window." -ForegroundColor Gray
-
+function Get-ConsoleWindowInfo {
+    <# .SYNOPSIS
+        The console window of this process: Handle, ClassName and ProcessCount (processes sharing the
+        console). Windows Terminal shows a console through a window of class PseudoConsoleWindow.
+    #>
     if (-not ('ShareManagerConsoleWindow' -as [type])) {
         Add-Type @"
 using System;
+using System.Text;
 using System.Runtime.InteropServices;
 public class ShareManagerConsoleWindow {
     [DllImport("kernel32.dll")]
@@ -8285,18 +8731,402 @@ public class ShareManagerConsoleWindow {
     public static extern uint GetConsoleProcessList(uint[] processList, uint processCount);
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
 }
 "@
     }
-    $hWnd = [ShareManagerConsoleWindow]::GetConsoleWindow()
-    if ($hWnd -ne [IntPtr]::Zero) {
+    $info = [PSCustomObject]@{ Handle = [ShareManagerConsoleWindow]::GetConsoleWindow(); ClassName = ''; ProcessCount = 0 }
+    if ($info.Handle -ne [IntPtr]::Zero) {
+        $className = New-Object System.Text.StringBuilder 256
+        [void][ShareManagerConsoleWindow]::GetClassName($info.Handle, $className, $className.Capacity)
+        $info.ClassName = $className.ToString()
         $consoleProcesses = New-Object 'uint32[]' 16
-        if ([ShareManagerConsoleWindow]::GetConsoleProcessList($consoleProcesses, $consoleProcesses.Length) -ne 1) {
+        $info.ProcessCount = [int][ShareManagerConsoleWindow]::GetConsoleProcessList($consoleProcesses, $consoleProcesses.Length)
+    }
+    return $info
+}
+
+function Test-TerminalHostedConsole {
+    <# .SYNOPSIS
+        True when Share Manager alone owns a console shown by Windows Terminal, as when a shortcut or
+        Explorer starts it while Windows Terminal is the default terminal. Windows Terminal ignores
+        requests to hide that console. When the terminal also runs a shell, it stays.
+    #>
+    try {
+        $info = Get-ConsoleWindowInfo
+        return ($info.Handle -ne [IntPtr]::Zero -and $info.ProcessCount -eq 1 -and $info.ClassName -eq 'PseudoConsoleWindow')
+    } catch {
+        Write-ActionLog -Message "Console check failed: $_" -Level DEBUG -Category 'Startup'
+        return $false
+    }
+}
+
+function Hide-ConsoleWindow {
+    Write-Host "Share Manager v$version is opening in GUI mode." -ForegroundColor Cyan
+    Write-Host "Continue in the Share Manager window." -ForegroundColor Gray
+
+    $console = Get-ConsoleWindowInfo
+    if ($console.Handle -ne [IntPtr]::Zero) {
+        # Another process, such as the shell the user typed in, shares this console: leave it.
+        if ($console.ProcessCount -ne 1) {
             Write-Host 'This terminal will remain visible while the GUI is open.' -ForegroundColor Gray
             return
         }
-        [void][ShareManagerConsoleWindow]::ShowWindow($hWnd, 0)
+        [void][ShareManagerConsoleWindow]::ShowWindow($console.Handle, 0)
     }
+}
+
+function Initialize-ForegroundApi {
+    if (-not ('ShareManagerForeground' -as [type])) {
+        Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ShareManagerForeground {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+}
+"@
+    }
+}
+
+function Grant-ForegroundTo {
+    <# .SYNOPSIS
+        Lets another process (the PowerShell the GUI moves to) bring its window to the front. Windows
+        only allows this while this process may still set the foreground itself.
+    #>
+    param([Parameter(Mandatory = $true)][int]$ProcessId)
+    try {
+        Initialize-ForegroundApi
+        [void][ShareManagerForeground]::AllowSetForegroundWindow($ProcessId)
+    } catch {
+        Write-ActionLog -Message "Could not pass on the foreground: $_" -Level DEBUG -Category 'Startup'
+    }
+}
+
+function Set-GuiForeground {
+    <# .SYNOPSIS
+        Brings a window to the front, so the user does not have to find it on the taskbar. When
+        Windows refuses (another app has the focus), joins that app's input queue for a moment,
+        which Windows accepts.
+    #>
+    param([Parameter(Mandatory = $true)][IntPtr]$Handle)
+    if ($Handle -eq [IntPtr]::Zero) { return $false }
+    try {
+        Initialize-ForegroundApi
+        if ([ShareManagerForeground]::IsIconic($Handle)) { [void][ShareManagerForeground]::ShowWindow($Handle, 9) }
+        if ([ShareManagerForeground]::SetForegroundWindow($Handle) -and [ShareManagerForeground]::GetForegroundWindow() -eq $Handle) { return $true }
+        $foreground = [ShareManagerForeground]::GetForegroundWindow()
+        $foregroundThread = [ShareManagerForeground]::GetWindowThreadProcessId($foreground, [IntPtr]::Zero)
+        $thisThread = [ShareManagerForeground]::GetCurrentThreadId()
+        $attached = $false
+        if ($foregroundThread -ne 0 -and $foregroundThread -ne $thisThread) {
+            $attached = [ShareManagerForeground]::AttachThreadInput($thisThread, $foregroundThread, $true)
+        }
+        try {
+            [void][ShareManagerForeground]::BringWindowToTop($Handle)
+            [void][ShareManagerForeground]::SetForegroundWindow($Handle)
+        } finally {
+            if ($attached) { [void][ShareManagerForeground]::AttachThreadInput($thisThread, $foregroundThread, $false) }
+        }
+        $result = [ShareManagerForeground]::GetForegroundWindow() -eq $Handle
+        if (-not $result) { Write-ActionLog -Message 'Windows kept another window in front' -Level DEBUG -Category 'GUI' }
+        return $result
+    } catch {
+        Write-ActionLog -Message "Could not bring the window to the front: $_" -Level DEBUG -Category 'GUI'
+        return $false
+    }
+}
+
+function Get-StartupSplashSource {
+    <# .SYNOPSIS
+        C# for the startup window. It draws and animates on its own background thread without running
+        PowerShell, so it cannot fail when PowerShell stops a pipeline, and it ends with the process.
+    #>
+    return @'
+using System;
+using System.Collections;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class ShareManagerSplash
+{
+    private readonly IDictionary sync;
+    private readonly bool dark;
+    private readonly Color accent;
+    private readonly ManualResetEvent closed = new ManualResetEvent(false);
+
+    // sync is shared with PowerShell: Status is the text to show, Close set to true closes the window.
+    public ShareManagerSplash(IDictionary sync, bool dark, int accentRgb)
+    {
+        this.sync = sync;
+        this.dark = dark;
+        this.accent = Color.FromArgb(255, (accentRgb >> 16) & 255, (accentRgb >> 8) & 255, accentRgb & 255);
+    }
+
+    public void Start()
+    {
+        Thread thread = new Thread(Run);
+        thread.IsBackground = true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    public bool WaitClosed(int timeoutMilliseconds)
+    {
+        return closed.WaitOne(timeoutMilliseconds);
+    }
+
+    internal bool CloseRequested
+    {
+        get { object value = sync["Close"]; return value is bool && (bool)value; }
+    }
+
+    internal string Status
+    {
+        get { return Convert.ToString(sync["Status"]); }
+    }
+
+    private void Run()
+    {
+        try
+        {
+            if (!CloseRequested)
+            {
+                using (SplashForm form = new SplashForm(this, dark, accent))
+                {
+                    Application.Run(form);
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            // The startup window is a courtesy: it never stops Share Manager. The reason goes to the log.
+            sync["Error"] = exception.Message;
+        }
+        finally
+        {
+            closed.Set();
+        }
+    }
+
+    private sealed class SplashForm : Form
+    {
+        private readonly ShareManagerSplash owner;
+        private readonly Color textColor;
+        private readonly Color mutedColor;
+        private readonly Color trackColor;
+        private readonly Color borderColor;
+        private readonly Color accentColor;
+        private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
+        private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        private int position;
+
+        public SplashForm(ShareManagerSplash owner, bool dark, Color accent)
+        {
+            this.owner = owner;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            Text = "Share Manager";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(360, 132);
+            ShowInTaskbar = true;
+            Icon = SystemIcons.Application;
+            BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
+            textColor = dark ? Color.White : Color.FromArgb(27, 27, 27);
+            mutedColor = dark ? Color.FromArgb(200, 200, 200) : Color.FromArgb(96, 96, 96);
+            trackColor = dark ? Color.FromArgb(64, 64, 64) : Color.FromArgb(218, 218, 218);
+            borderColor = dark ? Color.FromArgb(60, 60, 60) : Color.FromArgb(205, 205, 205);
+            accentColor = accent;
+            timer.Interval = 16;
+            timer.Tick += OnTick;
+            Shown += delegate { timer.Start(); };
+        }
+
+        private void OnTick(object sender, EventArgs e)
+        {
+            if (owner.CloseRequested)
+            {
+                timer.Stop();
+                Close();
+                return;
+            }
+            position += Math.Max(3, ClientSize.Width / 90);
+            Invalidate();
+        }
+
+        private float GetScale(Graphics graphics)
+        {
+            // DeviceDpi needs .NET Framework 4.7; older Windows PowerShell 5.1 setups use the drawing DPI.
+            System.Reflection.PropertyInfo property = typeof(Control).GetProperty("DeviceDpi");
+            if (property != null)
+            {
+                object value = property.GetValue(this, null);
+                if (value is int && (int)value > 0) { return (int)value / 96F; }
+            }
+            return graphics.DpiX / 96F;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            float scale = GetScale(g);
+            int width = ClientSize.Width;
+            int height = ClientSize.Height;
+            using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
+            // TextRenderer draws with GDI and follows the Windows ClearType setting.
+            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            // An indeterminate bar: a segment that slides along a thin track.
+            int barX = (int)(24 * scale);
+            int barY = height - (int)(30 * scale);
+            int barWidth = width - 2 * barX;
+            int barHeight = Math.Max(2, (int)(3 * scale));
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            int segment = (int)(barWidth * 0.3);
+            int x = barX - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
+            g.ResetClip();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                timer.Dispose();
+                titleFont.Dispose();
+                textFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
+'@
+}
+
+function Start-StartupSplash {
+    <# .SYNOPSIS
+        Shows a small "Share Manager - Starting" window while the GUI loads, so slower PCs show
+        something at once. It runs on its own thread and keeps animating while this one works.
+        Complete-StartupSplash closes it. Where Add-Type is not allowed there is no startup window.
+    #>
+    param([string]$Status = 'Starting...')
+    if ($script:StartupSplash) { return }
+    # Compiling the window takes a moment; another thread does it, so this one keeps loading.
+    $starter = {
+        param($sync, $source)
+        if (-not ('ShareManagerSplash' -as [type])) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $references = if ($PSVersionTable.PSEdition -eq 'Core') {
+                # The Windows Forms of PowerShell 7 spans several files; take them from PowerShell's own folder.
+                @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+            } else {
+                @('System.Windows.Forms', 'System.Drawing')
+            }
+            Add-Type -TypeDefinition $source -ReferencedAssemblies $references -ErrorAction Stop
+        }
+        # Follow the Windows app mode and accent color, as the Windows 11 style does.
+        $dark = $false
+        try { $dark = (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme') -eq 0 } catch { $dark = $false }
+        $accent = 0x0067C0
+        try {
+            $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
+            $accent = [int]((($abgr -band 255) -shl 16) -bor ((($abgr -shr 8) -band 255) -shl 8) -bor (($abgr -shr 16) -band 255))
+        } catch { $accent = 0x0067C0 }
+        $window = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
+        if (-not $sync.Close) {
+            $window.Start()
+            $sync.Window = $window
+        }
+    }
+    try {
+        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
+        $runspace = [runspacefactory]::CreateRunspace()
+        $runspace.Open()
+        $shell = [powershell]::Create()
+        $shell.Runspace = $runspace
+        [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
+        $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
+    } catch {
+        Write-ActionLog -Message "Startup window unavailable: $_" -Level DEBUG -Category 'Startup'
+        $script:StartupSplash = $null
+    }
+}
+
+function Set-StartupSplashStatus {
+    param([string]$Status)
+    if ($script:StartupSplash) { $script:StartupSplash.Sync.Status = $Status }
+}
+
+function Stop-StartupSplash {
+    if (-not $script:StartupSplash) { return }
+    $splash = $script:StartupSplash
+    $script:StartupSplash = $null
+    $splash.Sync.Close = $true
+    try {
+        # The starter finishes once the window runs (or could not be made); then the window closes itself.
+        if ($splash.Async.AsyncWaitHandle.WaitOne(5000)) {
+            if ($splash.Shell.HadErrors) {
+                Write-ActionLog -Message "Startup window unavailable: $($splash.Shell.Streams.Error[0])" -Level DEBUG -Category 'Startup'
+            }
+            $splash.Shell.Dispose()
+            $splash.Runspace.Dispose()
+        }
+        if ($splash.Sync.Window -and -not $splash.Sync.Window.WaitClosed(3000)) {
+            Write-ActionLog -Message 'Startup window did not close in time' -Level DEBUG -Category 'Startup'
+        }
+        if ($splash.Sync.Error) {
+            Write-ActionLog -Message "Startup window failed: $($splash.Sync.Error)" -Level DEBUG -Category 'Startup'
+        }
+    } catch {
+        Write-ActionLog -Message "Startup window cleanup failed: $_" -Level DEBUG -Category 'Startup'
+    }
+}
+function Complete-StartupSplash {
+    <# .SYNOPSIS
+        The GUI is ready: closes this process's startup window, and tells the process that started
+        this one (when it moved to another PowerShell) to close its startup window too.
+    #>
+    Stop-StartupSplash
+    if ($script:StartupSignalName) {
+        try {
+            $signal = [System.Threading.EventWaitHandle]::OpenExisting($script:StartupSignalName)
+            [void]$signal.Set()
+            $signal.Dispose()
+        } catch {
+            Write-ActionLog -Message "Startup signal unavailable: $_" -Level DEBUG -Category 'Startup'
+        }
+        $script:StartupSignalName = $null
+    }
+}
+
+function Wait-StartupHandoff {
+    <# .SYNOPSIS
+        After moving the GUI to another process, keeps the startup window until that process is
+        ready, ends, or the timeout passes.
+    #>
+    param([Parameter(Mandatory = $true)][System.Threading.EventWaitHandle]$Ready, [int]$TimeoutSeconds = 30)
+    if (-not $script:StartupSplash) { Start-StartupSplash -Status 'Opening Share Manager...' }
+    else { Set-StartupSplashStatus -Status 'Opening Share Manager...' }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($Ready.WaitOne(200)) { break }
+        if ($script:LastStartedProcess -and $script:LastStartedProcess.HasExited) { break }
+    }
+    Stop-StartupSplash
 }
 
 function Show-AddShareDialog {
@@ -9724,6 +10554,10 @@ function Show-PreferencesDialog {
                 $config.Preferences | Add-Member -MemberType NoteProperty -Name $p.Name -Value $p.Value
             }
         }
+        # Turning the Windows 11 style on again asks again for PowerShell 7 when it is missing.
+        if ($newPrefs.PSObject.Properties['FluentStyle'] -and [bool]$newPrefs.FluentStyle -and -not $oldFluentStyle) {
+            $config.Preferences | Add-Member -MemberType NoteProperty -Name 'PowerShell7Prompt' -Value 'Ask' -Force
+        }
         Save-AllShares -Config $config | Out-Null
         
         # Immediately update logon script if persistent mapping changed
@@ -10052,7 +10886,8 @@ function Invoke-GuiReconnectDropped {
         $cred = $null
         try { $cred = Get-CredentialForShare -Username $share.Username } catch { $cred = $null }
         if (-not $cred) {
-            Write-ActionLog -Message "Reconnect dropped drives: no saved password for $($share.Username), skipping $($share.Name)" -Level WARN -Category 'Connection' -OncePerSeconds 3600
+            Write-ActionLog -Message "Reconnect dropped drives: no saved password, skipping $($share.Name)" -Level WARN -Category 'Connection' -Key "reconnect-nopassword-$letter" -OncePerSeconds 3600
+            Write-ActionLog -Message "Reconnect dropped drives: no saved password for $($share.Username)" -Level DEBUG -Category 'Connection' -Key "reconnect-nopassword-user-$letter" -OncePerSeconds 3600
             continue
         }
         & $OnStatus "Reconnecting $($share.Name) ($letter`:)..." 0
@@ -11235,7 +12070,10 @@ function Show-FluentGUI {
         $keepConnectedTimer.Start()
         # Open at once with "Checking..." rows, then check connections on the background runner.
         $window.Add_ContentRendered({
+            # Take the front before the startup window closes, while Windows still allows it.
             $window.Activate() | Out-Null
+            [void](Set-GuiForeground -Handle (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle)
+            Complete-StartupSplash
             [void]$ui.ShareList.Focus()
             if ($script:FluentRows.Count -gt 0) {
                 Show-FluentStatus -Message 'Checking connections...' -DurationMs 0
@@ -12055,7 +12893,12 @@ function Show-FluentFirstRunChoice {
         }
         if (-not $window.Tag) { $window.Tag = [PSCustomObject]@{ Action = 'Cancel'; ShareId = $null } }
     })
-    $window.Add_ContentRendered({ $window.Activate() | Out-Null })
+    $window.Add_ContentRendered({
+        # The first window after the startup window: take the front, then close that one.
+        $window.Activate() | Out-Null
+        [void](Set-GuiForeground -Handle (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle)
+        Complete-StartupSplash
+    })
     [void](Show-FluentWindowDialog -Window $window)
     return $window.Tag
 }
@@ -12551,7 +13394,7 @@ public class ListViewItemComparer : IComparer {
     $colEnabled.Width = 65
     $colEnabled.TextAlign = [System.Windows.Forms.HorizontalAlignment]::Center
 
-    $listView.Columns.AddRange(@($colStatus, $colName, $colDrive, $colCategory, $colPath, $colEnabled))
+    $listView.Columns.AddRange([System.Windows.Forms.ColumnHeader[]]@($colStatus, $colName, $colDrive, $colCategory, $colPath, $colEnabled))
     $form.Controls.Add($listView)
 
     # Dynamically fit columns to avoid horizontal scrollbar while using available width
@@ -12574,6 +13417,9 @@ public class ListViewItemComparer : IComparer {
             $colCategory.Width = $fixedCategory
             $colEnabled.Width = $fixedEnabled
             $colName.Width = [Math]::Max(100, $nameW)
+            # The list keeps a horizontal scrollbar it showed while shrinking (after Restore Down from
+            # a maximized window) until a column width changes: set the last one twice so it re-measures.
+            $colPath.Width = [Math]::Max(150, $pathW) - 1
             $colPath.Width = [Math]::Max(150, $pathW)
         } catch {
             Write-ActionLog -Message "Set-ListViewColumns failed: $_" -Level 'DEBUG' -Category 'UI' -OncePerSeconds 5
@@ -12932,11 +13778,22 @@ public class ListViewItemComparer : IComparer {
     })
     $form.Controls.Add($btnExit)
 
-    # Status bar
-    $statusBar = New-Object System.Windows.Forms.StatusBar
+    # Status bar. The standard window runs in Windows PowerShell 5.1; the StatusBar control does not
+    # exist in the Windows Forms of PowerShell 7, so there (only when 5.1 is missing) a StatusStrip
+    # with one label stands in. Both have the Text and Tag used below.
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $statusStrip = New-Object System.Windows.Forms.StatusStrip
+        $statusBar = New-Object System.Windows.Forms.ToolStripStatusLabel
+        $statusBar.Spring = $true
+        $statusBar.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+        [void]$statusStrip.Items.Add($statusBar)
+        $form.Controls.Add($statusStrip)
+    } else {
+        $statusBar = New-Object System.Windows.Forms.StatusBar
+        $form.Controls.Add($statusBar)
+    }
     $statusBar.Text = "Ready"
     $statusBar.Tag = $statusBar.Text
-    $form.Controls.Add($statusBar)
     $script:GuiBulkOperationInProgress = $false
 
     $statusResetTimer = New-Object System.Windows.Forms.Timer
@@ -13270,7 +14127,7 @@ public class ListViewItemComparer : IComparer {
     $miHelpAbout.Add_Click({ $btnAbout.PerformClick() })
     $menuHelp.DropDownItems.Add($miHelpAbout) | Out-Null
 
-    $mainMenu.Items.AddRange(@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
+    $mainMenu.Items.AddRange([System.Windows.Forms.ToolStripItem[]]@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
 
     function Update-SelectedShareActions {
         $selectedIds = @($listView.SelectedItems | ForEach-Object { $_.Tag })
@@ -13717,10 +14574,13 @@ public class ListViewItemComparer : IComparer {
 
     # Bring window to front on launch
     $form.Add_Shown({
+        # Take the front before the startup window closes, while Windows still allows it.
         $form.TopMost = $true
         $form.Activate()
         $form.BringToFront()
+        [void](Set-GuiForeground -Handle $form.Handle)
         $form.TopMost = $false
+        Complete-StartupSplash
         if ($listView.Items.Count -gt 0) {
             Show-GuiStatusMessage -Message 'Checking connections...' -DurationMs 0
             Update-ShareList
@@ -13811,7 +14671,12 @@ if (-not $needsSetup) {
     }
 }
 
-# If no saved config or preference is "Prompt", ask user
+# If no saved config or preference is "Prompt", ask user, unless only the CLI can run here.
+$guiAvailability = Test-GuiAvailability
+if (-not $guiAvailability.Available) {
+    Start-CliFallback -Reason $guiAvailability.Reason -NeedsSetup $needsSetup
+    return
+}
 Set-TerminalBlackBackground
 Write-Host ""
 Write-Host "Choose startup mode for Share Manager v${version}:" -ForegroundColor Cyan

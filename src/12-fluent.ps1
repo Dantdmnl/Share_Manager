@@ -895,7 +895,10 @@ function Show-FluentGUI {
         $keepConnectedTimer.Start()
         # Open at once with "Checking..." rows, then check connections on the background runner.
         $window.Add_ContentRendered({
+            # Take the front before the startup window closes, while Windows still allows it.
             $window.Activate() | Out-Null
+            [void](Set-GuiForeground -Handle (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle)
+            Complete-StartupSplash
             [void]$ui.ShareList.Focus()
             if ($script:FluentRows.Count -gt 0) {
                 Show-FluentStatus -Message 'Checking connections...' -DurationMs 0
