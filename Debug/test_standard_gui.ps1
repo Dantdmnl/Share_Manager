@@ -61,16 +61,21 @@ public static class StandardGuiTest {
     # The startup window runs no PowerShell code on its own thread: after the runspace that started it
     # is gone, it still animates and closes on request, without an "unhandled exception" dialog.
     Start-StartupSplash
-    Start-Sleep -Milliseconds 1000
     $stoppedSplash = $script:StartupSplash
     $script:StartupSplash = $null
+    # The first start compiles the window; on a cold build server that can take several seconds.
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not $stoppedSplash.Sync.Window -and -not $stoppedSplash.Async.IsCompleted -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    Start-Sleep -Milliseconds 300
     Assert-That ([bool]$stoppedSplash.Sync.Window) 'The startup window opens'
     [void]$stoppedSplash.Shell.Stop()
     $stoppedSplash.Shell.Dispose()
-    Start-Sleep -Milliseconds 300
-    Assert-That (-not $stoppedSplash.Sync.Window.WaitClosed(0)) 'The startup window outlives the runspace that started it'
-    $stoppedSplash.Sync.Close = $true
-    Assert-That ($stoppedSplash.Sync.Window.WaitClosed(3000)) 'The startup window closes on request'
+    if ($stoppedSplash.Sync.Window) {
+        Start-Sleep -Milliseconds 300
+        Assert-That (-not $stoppedSplash.Sync.Window.WaitClosed(0)) 'The startup window outlives the runspace that started it'
+        $stoppedSplash.Sync.Close = $true
+        Assert-That ($stoppedSplash.Sync.Window.WaitClosed(3000)) 'The startup window closes on request'
+    }
     Assert-That (-not $stoppedSplash.Sync.Error) 'The startup window ends without an error'
 
     foreach ($theme in @($Theme)) {
