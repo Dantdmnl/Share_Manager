@@ -260,22 +260,35 @@ public class ListViewItemComparer : IComparer {
         $listView.Sort()
     })
 
-    # Context menu for right-click on shares
+    # Context menu for right-click on shares. Every action works on all selected shares.
     $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
+    $getSelectedIds = { @($listView.SelectedItems | ForEach-Object { [string]$_.Tag }) }
+    $getSelectedRows = {
+        @(Get-GuiSelectedShares -ShareIds (& $getSelectedIds) | ForEach-Object {
+            [PSCustomObject]@{
+                Id = [string]$_.Id
+                Enabled = if ($_.PSObject.Properties['Enabled']) { [bool]$_.Enabled } else { $true }
+                IsConnected = [bool]($script:WinFormsConnectionStates -and $script:WinFormsConnectionStates[[string]$_.DriveLetter])
+                IsFavorite = [bool]($_.PSObject.Properties['IsFavorite'] -and $_.IsFavorite)
+            }
+        })
+    }
     
     $menuConnect = New-Object System.Windows.Forms.ToolStripMenuItem
     $menuConnect.Text = "Connect"
     $menuConnect.Add_Click({
-        if ($listView.SelectedItems.Count -eq 0) { return }
-        Invoke-WinFormsCommand { Invoke-GuiConnectShare -ShareId $listView.SelectedItems[0].Tag -OnStatus $guiStatus; Update-ShareList }
+        $ids = & $getSelectedIds
+        if ($ids.Count -eq 0) { return }
+        Invoke-WinFormsCommand { Invoke-GuiConnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-ShareList }
     })
     [void]$contextMenu.Items.Add($menuConnect)
     
     $menuDisconnect = New-Object System.Windows.Forms.ToolStripMenuItem
     $menuDisconnect.Text = "Disconnect"
     $menuDisconnect.Add_Click({
-        if ($listView.SelectedItems.Count -eq 0) { return }
-        Invoke-WinFormsCommand { Invoke-GuiDisconnectShare -ShareId $listView.SelectedItems[0].Tag -OnStatus $guiStatus; Update-ShareList }
+        $ids = & $getSelectedIds
+        if ($ids.Count -eq 0) { return }
+        Invoke-WinFormsCommand { Invoke-GuiDisconnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-ShareList }
     })
     [void]$contextMenu.Items.Add($menuDisconnect)
     
@@ -291,18 +304,26 @@ public class ListViewItemComparer : IComparer {
     [void]$contextMenu.Items.Add($menuEdit)
     
     $menuToggle = New-Object System.Windows.Forms.ToolStripMenuItem
-    $menuToggle.Text = "Toggle Enabled/Disabled"
+    $menuToggle.Text = "Disable"
     $menuToggle.Add_Click({
-        if ($listView.SelectedItems.Count -eq 0) { return }
-        Invoke-WinFormsCommand { Invoke-GuiToggleShareEnabled -ShareId $listView.SelectedItems[0].Tag; Update-ShareList -Cached }
+        $ids = & $getSelectedIds
+        if ($ids.Count -eq 0) { return }
+        $enable = (Get-GuiSelectionActions -Rows (& $getSelectedRows)).Enable
+        Invoke-WinFormsCommand {
+            $changed = Set-GuiSharesEnabled -ShareIds $ids -Enabled $enable
+            if ($ids.Count -gt 1) { Show-GuiStatusMessage -Message "$(if ($enable) { 'Enabled' } else { 'Disabled' }) $changed share(s)" -DurationMs 2500 }
+            Update-ShareList -Cached
+        }
     })
     [void]$contextMenu.Items.Add($menuToggle)
     
     $menuFavorite = New-Object System.Windows.Forms.ToolStripMenuItem
-    $menuFavorite.Text = "* Toggle Favorite"
+    $menuFavorite.Text = "* Add to Favorites"
     $menuFavorite.Add_Click({
-        if ($listView.SelectedItems.Count -eq 0) { return }
-        Invoke-WinFormsCommand { Invoke-GuiToggleShareFavorite -ShareId $listView.SelectedItems[0].Tag; Update-ShareList -Cached }
+        $ids = & $getSelectedIds
+        if ($ids.Count -eq 0) { return }
+        $favorite = (Get-GuiSelectionActions -Rows (& $getSelectedRows)).Favorite
+        Invoke-WinFormsCommand { [void](Set-GuiSharesFavorite -ShareIds $ids -IsFavorite $favorite); Update-ShareList -Cached }
     })
     [void]$contextMenu.Items.Add($menuFavorite)
     
@@ -321,8 +342,9 @@ public class ListViewItemComparer : IComparer {
     
     # Double-click to toggle connection
     $listView.Add_DoubleClick({
-        if ($listView.SelectedItems.Count -eq 0) { return }
-        Invoke-WinFormsCommand { Invoke-GuiToggleShareConnection -ShareId $listView.SelectedItems[0].Tag -OnStatus $guiStatus; Update-ShareList }
+        $ids = & $getSelectedIds
+        if ($ids.Count -eq 0) { return }
+        Invoke-WinFormsCommand { Invoke-GuiToggleSelectedConnections -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-ShareList }
     })
 
     # Toolbar panel (below ListView)
@@ -546,12 +568,22 @@ public class ListViewItemComparer : IComparer {
     # About button
     $btnAbout = New-Object System.Windows.Forms.Button
     $btnAbout.Text = "About"
-    $btnAbout.Width = 195
+    $btnAbout.Width = 95
     $btnAbout.Height = 35
     $btnAbout.Top = 70
     $btnAbout.Left = 10
     $btnAbout.Add_Click({ Show-GuiAbout })
     $grpSystem.Controls.Add($btnAbout)
+
+    # Documentation button: opens the online docs in the browser.
+    $btnDocs = New-Object System.Windows.Forms.Button
+    $btnDocs.Text = "Open Docs"
+    $btnDocs.Width = 95
+    $btnDocs.Height = 35
+    $btnDocs.Top = 70
+    $btnDocs.Left = 110
+    $btnDocs.Add_Click({ Invoke-GuiOpenDocumentation })
+    $grpSystem.Controls.Add($btnDocs)
     
     # Bottom buttons (CLI/Exit) - position below the taller of the two groups
     $bottomY = $toolbarY + ([Math]::Max($grpShares.Height, $grpSystem.Height)) + 2
@@ -917,6 +949,10 @@ public class ListViewItemComparer : IComparer {
     # Help menu
     $menuHelp = New-Object System.Windows.Forms.ToolStripMenuItem("&Help")
 
+    $miHelpDocs = New-Object System.Windows.Forms.ToolStripMenuItem("&Documentation")
+    $miHelpDocs.Add_Click({ Invoke-GuiOpenDocumentation })
+    $menuHelp.DropDownItems.Add($miHelpDocs) | Out-Null
+
     $miHelpShortcuts = New-Object System.Windows.Forms.ToolStripMenuItem("Keyboard &Shortcuts")
     $miHelpShortcuts.ShortcutKeys = [System.Windows.Forms.Keys]::F1
     $miHelpShortcuts.Add_Click({
@@ -935,52 +971,26 @@ public class ListViewItemComparer : IComparer {
     $mainMenu.Items.AddRange([System.Windows.Forms.ToolStripItem[]]@($menuFile, $menuShares, $menuCreds, $menuTools, $menuHelp))
 
     function Update-SelectedShareActions {
-        $selectedIds = @($listView.SelectedItems | ForEach-Object { $_.Tag })
-        $selectedCount = $selectedIds.Count
-        $singleSelection = ($selectedCount -eq 1)
+        $actions = Get-GuiSelectionActions -Rows (& $getSelectedRows)
+        $hasSelection = $actions.Count -gt 0
+        $suffix = if ($actions.Count -gt 1) { " $($actions.Count) Shares" } else { '' }
 
-        $menuEdit.Enabled = $singleSelection
-        $menuToggle.Enabled = $singleSelection
-        $menuFavorite.Enabled = $singleSelection
-        $miShareEdit.Enabled = $singleSelection
-
-        $hasSelection = $selectedCount -gt 0
+        $menuEdit.Enabled = $actions.Count -eq 1
+        $miShareEdit.Enabled = $actions.Count -eq 1
         $menuDelete.Enabled = $hasSelection
         $miShareDelete.Enabled = $hasSelection
+        $menuToggle.Enabled = $hasSelection
+        $menuFavorite.Enabled = $hasSelection
+        $menuConnect.Enabled = $actions.CanConnect
+        $miShareConnect.Enabled = $actions.CanConnect
+        $menuDisconnect.Enabled = $actions.CanDisconnect
+        $miShareDisconnect.Enabled = $actions.CanDisconnect
 
-        if (-not $hasSelection) {
-            $menuConnect.Enabled = $false
-            $menuDisconnect.Enabled = $false
-            $miShareConnect.Enabled = $false
-            $miShareDisconnect.Enabled = $false
-            return
-        }
-
-        # Connect/Disconnect actions operate on the primary selected item.
-        $primaryShareId = $listView.SelectedItems[0].Tag
-        $primaryShare = Get-ShareConfiguration -ShareId $primaryShareId
-        if (-not $primaryShare) {
-            $menuConnect.Enabled = $false
-            $menuDisconnect.Enabled = $false
-            $miShareConnect.Enabled = $false
-            $miShareDisconnect.Enabled = $false
-            return
-        }
-
-        $isPrimaryEnabled = if ($primaryShare.PSObject.Properties['Enabled']) { [bool]$primaryShare.Enabled } else { $true }
-        if (-not $isPrimaryEnabled) {
-            $menuConnect.Enabled = $false
-            $menuDisconnect.Enabled = $false
-            $miShareConnect.Enabled = $false
-            $miShareDisconnect.Enabled = $false
-            return
-        }
-
-        $isPrimaryConnected = [bool]($script:WinFormsConnectionStates -and $script:WinFormsConnectionStates[[string]$primaryShare.DriveLetter])
-        $menuConnect.Enabled = -not $isPrimaryConnected
-        $miShareConnect.Enabled = -not $isPrimaryConnected
-        $menuDisconnect.Enabled = $isPrimaryConnected
-        $miShareDisconnect.Enabled = $isPrimaryConnected
+        $menuConnect.Text = "Connect$suffix"
+        $menuDisconnect.Text = "Disconnect$suffix"
+        $menuDelete.Text = "Delete$suffix..."
+        $menuToggle.Text = "$(if ($actions.Enable) { 'Enable' } else { 'Disable' })$suffix"
+        $menuFavorite.Text = if ($actions.Favorite) { "* Add$suffix to Favorites" } else { "* Remove$suffix from Favorites" }
     }
 
     # Keep toolbar and top filters readable across different window sizes.
@@ -1036,7 +1046,9 @@ public class ListViewItemComparer : IComparer {
             $btnSettings.Left = $btnCredentials.Left + $btnCredentials.Width + $sysGap
             $btnSettings.Width = [Math]::Max(80, $grpSystem.ClientSize.Width - $sysPad - $btnSettings.Left)
             $btnAbout.Left = $sysPad
-            $btnAbout.Width = [Math]::Max(100, $grpSystem.ClientSize.Width - ($sysPad * 2))
+            $btnAbout.Width = $topButtonWidth
+            $btnDocs.Left = $btnAbout.Left + $btnAbout.Width + $sysGap
+            $btnDocs.Width = [Math]::Max(80, $grpSystem.ClientSize.Width - $sysPad - $btnDocs.Left)
 
             # Keep bottom action buttons balanced.
             $bottomGap = 10
@@ -1320,6 +1332,13 @@ public class ListViewItemComparer : IComparer {
         # Ctrl+D: Disconnect All
         elseif ($e.Control -and $e.KeyCode -eq 'D') {
             $btnDisconnectAll.PerformClick()
+            $e.Handled = $true
+        }
+        # Enter in the list: connect or disconnect the selected share(s), like double-click.
+        elseif ($e.KeyCode -eq 'Enter' -and $form.ActiveControl -eq $listView -and $listView.SelectedItems.Count -gt 0) {
+            $ids = & $getSelectedIds
+            Invoke-WinFormsCommand { Invoke-GuiToggleSelectedConnections -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-ShareList }
+            $e.SuppressKeyPress = $true
             $e.Handled = $true
         }
         # Delete: Remove selected share(s)

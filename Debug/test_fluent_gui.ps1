@@ -102,6 +102,13 @@ try {
         $row = @($list.Items | Where-Object { $_.Name -eq 'Projects' })[0]
         Assert-That ($row.IsFavorite) 'Add to favorites saves and refreshes the row'
 
+        # Several shares: every action applies to all of them, and the menu says so.
+        $list.SelectedItems.Clear()
+        foreach ($name in 'Media', 'Projects') { [void]$list.SelectedItems.Add(@($list.Items | Where-Object { $_.Name -eq $name })[0]) }
+        $menu.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.ContextMenu]::OpenedEvent)))
+        Assert-That ($w.FindName('CtxConnect').IsEnabled -and $w.FindName('CtxDisconnect').IsEnabled -and $w.FindName('CtxConnect').Header -eq 'Connect 2 shares') 'Context menu offers Connect and Disconnect for a mixed selection'
+        Assert-That ($w.FindName('CtxToggleEnabled').IsEnabled -and $w.FindName('CtxFavorite').IsEnabled -and -not $w.FindName('CtxEdit').IsEnabled) 'Enable and favorites work on several shares; Edit needs one'
+
         $search = $w.FindName('SearchBox')
         $list.SelectedItem = @($list.Items | Where-Object { $_.Name -eq 'Old archive' })[0]
         [void]$search.Focus()
@@ -111,6 +118,22 @@ try {
         Send-Key $w ([System.Windows.Input.Key]::Delete) $list
         Assert-That (((Get-RowNames $w) -join ',') -notmatch 'Old archive' -and $list.Items.Count -eq 3) 'Delete key removes the selected share after confirmation'
         Assert-That (@(Get-ShareConfiguration).Count -eq 3) 'Deletion is saved to the configuration'
+        # A portrait screen: the narrowest window.
+        $w.Width = 480
+    })
+    $script:Steps.Enqueue({
+        param($w)
+        $box = { param($name) $e = $w.FindName($name); $e.TransformToAncestor($w).TransformBounds((New-Object System.Windows.Rect(0, 0, $e.ActualWidth, $e.ActualHeight))) }
+        $inside = { param($rect) $rect.Right -le ($w.FindName('HeaderGrid').TransformToAncestor($w).TransformBounds((New-Object System.Windows.Rect(0, 0, $w.FindName('HeaderGrid').ActualWidth, 1))).Right + 1) }
+        Assert-That (-not (& $box 'TitlePanel').IntersectsWith((& $box 'FilterPanel')) -and (& $inside (& $box 'FilterPanel'))) 'Narrow window: filters move below the title, without overlap'
+        $left = & $box 'CommandPanel'; $right = & $box 'CommandRightPanel'
+        Assert-That ($left.Right -le $right.Left -and (& $inside $right)) 'Narrow window: command buttons fit without overlap'
+        Assert-That ($w.FindName('ConnectAllLabel').Visibility -ne 'Visible') 'Narrow window: command buttons show icons only'
+        $w.Width = 980
+    })
+    $script:Steps.Enqueue({
+        param($w)
+        Assert-That ([System.Windows.Controls.Grid]::GetRow($w.FindName('FilterPanel')) -eq 0 -and $w.FindName('ConnectAllLabel').Visibility -eq 'Visible') 'Wide window: filters beside the title and labelled buttons again'
     })
 
     [System.Windows.EventManager]::RegisterClassHandler([System.Windows.Window], [System.Windows.FrameworkElement]::LoadedEvent, [System.Windows.RoutedEventHandler]{

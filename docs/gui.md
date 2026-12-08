@@ -48,13 +48,27 @@ Press `F1` in the window for this list.
 | `Ctrl+F` | Search (`Esc` clears it in the Windows 11 style) |
 | `F5` or `Ctrl+R` | Refresh connection states |
 | `Ctrl+Shift+F` | Reset filters |
-| `Enter` or double-click | Connect or disconnect the selected share |
+| `Enter` or double-click | Connect or disconnect the selected shares |
 | `Ctrl+A` | Select all visible shares |
 | `Ctrl+Shift+A` | Connect all |
 | `Ctrl+D` | Disconnect all |
 | `Delete` | Remove the selected shares (after confirmation) |
 | `Ctrl+Shift+K` | Credential Center |
 | `Ctrl+L` | Switch to the CLI |
+
+## Several shares at once
+
+Select several shares with `Ctrl` or `Shift` and a click, or `Ctrl+A`. Right-click, or use the
+**Shares** menu in the standard look, to connect, disconnect, enable, disable, add to or remove
+from the favorites, or delete all of them at once. The menu shows how many shares an action
+affects. Connect and disconnect skip disabled shares and end with a summary. `Enter` connects
+the selected shares, or disconnects them when all of them are connected already.
+
+## Help and documentation
+
+To open this documentation in your web browser, choose **Documentation** in the **More options**
+menu of the Windows 11 style, or **Open Docs** (also **Help > Documentation**) in the standard
+look. If no browser opens, Share Manager shows the address.
 
 ## Switching to the CLI
 

@@ -41,6 +41,8 @@ $root = Split-Path -Parent $PSScriptRoot
 
 if (-not $Mode) {
     if (-not $OutputFolder) { $OutputFolder = Join-Path $root 'docs\assets' }
+    if (-not (Test-Path -LiteralPath $OutputFolder)) { New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null }
+    $OutputFolder = (Resolve-Path -LiteralPath $OutputFolder).Path
     $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
     $shots = @(

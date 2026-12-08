@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.7.1
+    2.7.2
 
 .NOTES
     - No administrator permissions required
@@ -64,13 +64,16 @@ param(
     # Internal: run by the updater with the new script to refresh generated files.
     [switch]$PostUpdate,
     # Internal: stay in this PowerShell host instead of moving the GUI to PowerShell 7.
-    [switch]$NoHostSwitch
+    [switch]$NoHostSwitch,
+    # Internal: started by the desktop shortcut without a console window (conhost --headless).
+    [switch]$NoConsole
 )
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.7.1'
+$version        = '2.7.2'
 $author         = 'Dantdmnl'
+$script:DocumentationUrl = 'https://dantdmnl.github.io/Share_Manager/'
 $script:ApplicationPath = $PSCommandPath
 
 # Configuration constants

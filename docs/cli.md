@@ -27,11 +27,12 @@ Press the key shown next to an action, then `Enter`. `Esc` at the main menu quit
 | `U` | [Check for updates](updates.md) |
 | `G` | Switch to the window |
 | `H` | Help |
+| `O` | Open this documentation in your web browser |
 | `Q` | Quit |
 
 You can also type command names, or the start of one: `status`, `stat`, `pref`. Commands that
 act on all shares need the word `all`, such as `connect-all`, `disconnect-all`,
-`reconnect-all`, or short forms like `con a`. Type `help` to list them.
+`reconnect-all`, or short forms like `con a`. Type `help` to list them, or `docs` to open this documentation.
 
 ## Manage shares
 

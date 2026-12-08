@@ -339,6 +339,39 @@ function Get-CredentialTargetsForSharePath {
     return @($SharePath)
 }
 
+function Get-MappingFailure {
+    <# .SYNOPSIS
+        What a failed mapping means, from the Windows error code (or the code in net use output):
+        ErrorType, a message for the user, and whether another attempt can help. A wrong password is
+        not tried again: repeated failed sign-ins can lock the account.
+    #>
+    param([int]$ExitCode, [string]$Output)
+    $code = $ExitCode
+    if ($Output -match '(?:System error|error)\s+(\d+)') { $code = [int]$Matches[1] }
+    switch ($code) {
+        { $_ -in @(86, 1326) } { return [PSCustomObject]@{ ErrorType = 'Authentication'; Retry = $false; Message = 'Authentication failed. Verify username and password are correct.' } }
+        { $_ -in @(1330, 1331, 1793, 1907, 1909) } {
+            $reason = switch ($code) {
+                1330 { 'its password has expired' }
+                1331 { 'the account is disabled' }
+                1793 { 'the account has expired' }
+                1907 { 'its password must be changed first' }
+                1909 { 'the account is locked out' }
+            }
+            return [PSCustomObject]@{ ErrorType = 'AccountProblem'; Retry = $false; Message = "The server refused this account: $reason. Check the account on the server, then try again." }
+        }
+        5 { return [PSCustomObject]@{ ErrorType = 'AccessDenied'; Retry = $false; Message = 'Access denied. This account has no permission for the share.' } }
+        53 { return [PSCustomObject]@{ ErrorType = 'PathNotFound'; Retry = $true; Message = 'Network path not found. Verify the share path is correct and accessible.' } }
+        67 { return [PSCustomObject]@{ ErrorType = 'InvalidPath'; Retry = $false; Message = 'The share was not found on the server. Check the share name in the path.' } }
+        1219 { return [PSCustomObject]@{ ErrorType = 'MultipleConnections'; Retry = $false; Message = 'Multiple connections to server not allowed with different credentials. Disconnect other shares from this server first.' } }
+        { $_ -in @(85, 1202) } { return [PSCustomObject]@{ ErrorType = 'DriveInUse'; Retry = $false; Message = 'Drive letter already in use by another resource.' } }
+        { $_ -in @(121, 1203, 1231, 1460) } { return [PSCustomObject]@{ ErrorType = 'NetworkTimeout'; Retry = $true; Message = 'Network timeout or server busy. Verify server is online and try again.' } }
+    }
+    if ($Output -match 'Logon failure|password is not correct') { return [PSCustomObject]@{ ErrorType = 'Authentication'; Retry = $false; Message = 'Authentication failed. Verify username and password are correct.' } }
+    if ($Output -match 'timed out') { return [PSCustomObject]@{ ErrorType = 'NetworkTimeout'; Retry = $true; Message = 'Network timeout or server busy. Verify server is online and try again.' } }
+    return [PSCustomObject]@{ ErrorType = 'Unknown'; Retry = $true; Message = $null }
+}
+
 function Connect-NetworkShare {
     param (
         [string]$SharePath,
@@ -456,21 +489,16 @@ function Connect-NetworkShare {
                 break
             } else {
                 $lastError = $netResult | Out-String
-                
-                # Classify error for better diagnostics
-                $errorType = "Unknown"
-                if ($lastError -match "\b(1326|86)\b|Logon failure|password is not correct") { $errorType = "Authentication" }
-                elseif ($lastError -match "53|network path") { $errorType = "PathNotFound" }
-                elseif ($lastError -match "67|network name") { $errorType = "InvalidPath" }
-                elseif ($lastError -match "1219|multiple connections") { $errorType = "MultipleConnections" }
-                elseif ($lastError -match "85|local device.*in use") { $errorType = "DriveInUse" }
-                elseif ($lastError -match "1203|1231|network busy|timeout") { $errorType = "NetworkTimeout" }
-                
+                $failure = Get-MappingFailure -ExitCode $netExitCode -Output $lastError
+                $errorType = $failure.ErrorType
+
                 Write-ActionLog -Message "Mapping attempt $attempt failed: $errorType" -Level WARN -Category 'Mapping' -Data @{ 
                     attempt = $attempt
                     errorType = $errorType
                     exitCode = $netExitCode
                 }
+                # Another attempt cannot fix these, and failed sign-ins can lock the account.
+                if (-not $failure.Retry) { break }
             }
         }
 
@@ -544,43 +572,19 @@ function Connect-NetworkShare {
         }
         else {
             # Classify final error for user message
-            $errorMsg = "Connection failed after $maxAttempts attempts. Check path and credentials."
-            $errorType = "Unknown"
-            if ($lastError -match "1326|Logon failure") { 
-                $errorMsg = "Authentication failed. Verify username and password are correct." 
-                $errorType = "Authentication"
-            }
-            elseif ($lastError -match "53|network path") { 
-                $errorMsg = "Network path not found. Verify the share path is correct and accessible." 
-                $errorType = "PathNotFound"
-            }
-            elseif ($lastError -match "67|network name") { 
-                $errorMsg = "Invalid network path format. Check UNC path syntax." 
-                $errorType = "InvalidPath"
-            }
-            elseif ($lastError -match "1219|multiple connections") { 
-                $errorMsg = "Multiple connections to server not allowed with different credentials. Disconnect other shares from this server first." 
-                $errorType = "MultipleConnections"
-            }
-            elseif ($lastError -match "85|local device.*in use") { 
-                $errorMsg = "Drive letter already in use by another resource." 
-                $errorType = "DriveInUse"
-            }
-            elseif ($lastError -match "1203|1231|network busy|timeout") {
-                $errorMsg = "Network timeout or server busy. Verify server is online and try again."
-                $errorType = "NetworkTimeout"
-            }
-            
+            $errorType = $failure.ErrorType
+            $errorMsg = if ($failure.Message) { $failure.Message } else { "Connection failed after $([Math]::Min($attempt, $maxAttempts)) attempts. Check path and credentials." }
+
             if ($UseGUI -and -not $Silent) {
                 [void](Show-GuiMessage -Message ($errorMsg) -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Error')
             }
             elseif (-not $UseGUI -and -not $Silent) {
                 Write-Host "Failed to map drive: $errorMsg" -ForegroundColor Red
             }
-            Write-ActionLog -Message "Failed mapping $DriveLetter -> $SharePath after $maxAttempts attempts" -Level ERROR -Category 'Mapping' -Data @{ 
+            Write-ActionLog -Message "Failed mapping $DriveLetter -> $SharePath after $([Math]::Min($attempt, $maxAttempts)) attempt(s)" -Level ERROR -Category 'Mapping' -Data @{ 
                 drive = $DriveLetter
                 share = $SharePath
-                attempts = $maxAttempts
+                attempts = [Math]::Min($attempt, $maxAttempts)
                 lastError = $lastError
                 netUseOutput = $lastError
             }
@@ -658,9 +662,18 @@ function Disconnect-NetworkShare {
         $netUseOutput = if ($netUseResult.PSObject.Properties['Output']) { [string]$netUseResult.Output } else { "" }
 
         if ($netUseExitCode -eq 0) {
-            # If persistent, remove credentials from Credential Manager
-                if ($persistent -and $sharePath) {
+            # If persistent, remove the server's credential from Credential Manager, unless another
+            # share on the same server still needs it to reconnect at logon.
+            if ($persistent -and $sharePath) {
                 foreach ($target in @(Get-CredentialTargetsForSharePath -SharePath $sharePath)) {
+                    $sharedWith = @($multiCfg.Shares | Where-Object {
+                        $_.DriveLetter -ne $DriveLetter -and $_.SharePath -and
+                        @(Get-CredentialTargetsForSharePath -SharePath $_.SharePath) -contains $target
+                    })
+                    if ($sharedWith.Count -gt 0) {
+                        Write-ActionLog -Message "Kept the server credential: $($sharedWith.Count) other share(s) use the same server" -Level DEBUG -Category 'Credentials'
+                        continue
+                    }
                     Invoke-CmdKeyDelete -Target $target | Out-Null
                 }
             }

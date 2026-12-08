@@ -17,10 +17,25 @@ Find your problem below. If it is not listed, the [logs](#logs) usually say what
 
 | Message or symptom | What to do |
 | --- | --- |
-| Wrong username or password | Change the password (edit the share, **Change password...**). Check the username format the server expects, such as `nas\anna`. |
+| Wrong username or password | Change the password (edit the share, **Change password...**). Check the username format the server expects, such as `nas\anna`. Share Manager tries a wrong password only once, so repeated attempts do not lock the account. |
+| The server refused this account (locked out, disabled, password expired) | Sign in to the server or ask its administrator to unlock or renew the account, then connect again. |
+| Access denied | The username and password are right, but this account has no permission for the share. Ask the server's administrator. |
 | Server unreachable | Check that you are on the right network or VPN, and that `\\server` opens in Explorer. On a slow VPN, raise the [network timeouts](preferences.md#network-timeouts). |
 | Drive letter already in use | Turn on **Auto-unmap on letter change** to replace the existing mapping, or pick another letter. |
 | Multiple connections to a server with different usernames | Windows allows one username per server. Use the same username for all shares on that server, or use the server's IP address for one of them. |
+
+## My shares are gone and first setup starts
+
+Share Manager could not read `shares.json`, for example after a typing error while editing it by
+hand. It says so when it starts, and keeps your file as `shares.json.unreadable-<date>-<time>` in
+`%APPDATA%\Share_Manager`; it does not overwrite it. To get your shares back:
+
+- Restore a [backup](backup-and-restore.md), or
+- close Share Manager, repair the kept file in a text editor (a JSON checker helps find the
+  error), and rename it to `shares.json`.
+
+If another program (antivirus, a sync client) holds the file, Share Manager does not save
+changes until it can read the file again. Close Share Manager and start it again.
 
 ## Drives do not come back after a restart
 

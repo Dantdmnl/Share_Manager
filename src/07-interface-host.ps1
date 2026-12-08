@@ -330,6 +330,34 @@ function Start-ShareManagerProcess {
     }
 }
 
+function Get-NoConsoleStartMode {
+    <# .SYNOPSIS
+        For a start without a console window: $null when the GUI opens (no console needed), else
+        the -StartupMode for a console window: 'CLI', or '' to ask CLI or GUI there.
+    #>
+    param($Config, [bool]$NeedsSetup, [string]$StartupMode)
+    $plannedMode = if ($StartupMode -in @('CLI', 'GUI')) { $StartupMode }
+        elseif (-not $NeedsSetup -and $Config -and $Config.Preferences) { [string]$Config.Preferences.PreferredMode }
+        else { 'Prompt' }
+    if ($plannedMode -eq 'GUI' -and (Test-GuiAvailability).Available) { return $null }
+    if ($plannedMode -eq 'CLI') { return 'CLI' }
+    # The GUI cannot open here, or the user chooses each time: ask in a console window.
+    return ''
+}
+
+function Start-ShareManagerConsole {
+    <# .SYNOPSIS
+        Starts Share Manager again in a visible console window, for the CLI or the startup question,
+        when this process has none (the desktop shortcut starts it without one).
+    #>
+    param([ValidateSet('', 'CLI')][string]$StartupMode = '')
+    $hostPath = Get-PowerShellHostPath
+    $argumentLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $script:ApplicationPath
+    if ($StartupMode) { $argumentLine += " -StartupMode $StartupMode" }
+    Write-ActionLog -Message 'Opening a console window for the CLI' -Category 'Startup'
+    Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c start `"Share Manager`" `"$hostPath`" $argumentLine") -WindowStyle Hidden
+}
+
 function Set-PreferenceValue {
     param([Parameter(Mandatory = $true)][string]$Name, $Value)
     $config = Get-CachedConfig -Force
@@ -779,6 +807,21 @@ function Start-GuiMode {
     } finally {
         # The main window closes it when shown; this covers setup, errors and early exits.
         Complete-StartupSplash
+    }
+}
+
+function Open-ShareManagerDocumentation {
+    <# .SYNOPSIS
+        Opens the online documentation in the default browser. Returns $true when it was handed to
+        the browser, $false otherwise (no browser, blocked by policy); the caller then shows the URL.
+    #>
+    try {
+        Start-Process -FilePath $script:DocumentationUrl -ErrorAction Stop
+        Write-ActionLog -Message 'Opened the documentation' -Level DEBUG -Category 'Help'
+        return $true
+    } catch {
+        Write-ActionLog -Message "Could not open the documentation: $($_.Exception.Message)" -Level WARN -Category 'Help'
+        return $false
     }
 }
 
