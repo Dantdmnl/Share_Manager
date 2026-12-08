@@ -207,7 +207,9 @@ try {
                     $window = @([System.Windows.Application]::Current.Windows | Where-Object { $_.Title -eq 'Share Manager' -and $_.IsLoaded })[0]
                     if ($script:Ticks -gt 60) { throw 'The window did not open.' }
                     # Give the list time to fill before capturing.
-                    if (-not $window -or $script:Ticks -lt 6) { return }
+                    if (-not $window -or $script:Ticks -lt 5) { return }
+                    # No keyboard focus rectangle on the first row: it would show in some captures only.
+                    if ($script:Ticks -eq 5) { [System.Windows.Input.Keyboard]::ClearFocus(); return }
                     $scale = [System.Windows.PresentationSource]::FromVisual($window).CompositionTarget.TransformToDevice.M11
                     if (-not $script:Capture) {
                         $handle = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
