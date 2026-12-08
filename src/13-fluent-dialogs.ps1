@@ -31,6 +31,7 @@ function Show-FluentWindowDialog {
     } else {
         $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
     }
+    $Window.Add_Loaded({ param($loadedWindow) Set-FluentWindowFit -Window $loadedWindow })
     return $Window.ShowDialog()
 }
 
@@ -64,6 +65,13 @@ function New-FluentDialog {
       <Setter Property="Margin" Value="0,4,0,0"/>
       <Setter Property="TextWrapping" Value="Wrap"/>
       <Setter Property="Foreground" Value="{DynamicResource TextFillColorSecondaryBrush}"/>
+    </Style>
+    <Style x:Key="FieldError" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Margin" Value="0,4,0,0"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Visibility" Value="Collapsed"/>
+      <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}"/>
     </Style>
     <Style x:Key="Section" TargetType="TextBlock">
       <Setter Property="FontWeight" Value="SemiBold"/>
@@ -124,6 +132,22 @@ function Set-FluentDialogError {
     if ($Focus) { [void]$Focus.Focus() }
 }
 
+function Set-FluentFieldError {
+    <# .SYNOPSIS
+        Marks a field as invalid: a red border and the message under it, in the TextBlock named after
+        the field plus "Error" (NameBox -> NameBoxError). With no message it clears the mark.
+    #>
+    param([Parameter(Mandatory = $true)]$Window, [Parameter(Mandatory = $true)]$Field, [string]$Message)
+    $label = $Window.FindName("$($Field.Name)Error")
+    if ([string]::IsNullOrWhiteSpace($Message)) {
+        $Field.ClearValue([System.Windows.Controls.Control]::BorderBrushProperty)
+        if ($label) { $label.Visibility = 'Collapsed' }
+        return
+    }
+    $Field.SetResourceReference([System.Windows.Controls.Control]::BorderBrushProperty, 'SystemFillColorCriticalBrush')
+    if ($label) { $label.Text = $Message; $label.Visibility = 'Visible' }
+}
+
 function ConvertTo-XmlText {
     param([string]$Text)
     return [System.Security.SecurityElement]::Escape([string]$Text)
@@ -165,8 +189,12 @@ function Test-GuiShareInput {
         $pathConflict = @($shares | Where-Object { $_.SharePath -eq $resolved })[0]
         if ($pathConflict) { return (& $fail "This path is already set up as '$($pathConflict.Name)' (drive $($pathConflict.DriveLetter):)." 'Path') }
     } else {
-        $conflict = @($shares | Where-Object { $_.Id -ne $ShareId -and $_.Enabled -and $_.DriveLetter -eq $letter })[0]
-        if ($conflict) { return (& $fail "Drive ${letter}: is already assigned to '$($conflict.Name)'." 'Drive') }
+        # A new letter must be free among all other shares, enabled or not, as Update-ShareConfiguration requires.
+        $current = @($shares | Where-Object { $_.Id -eq $ShareId })[0]
+        if (-not $current -or [string]$current.DriveLetter -ne $letter) {
+            $conflict = @($shares | Where-Object { $_.Id -ne $ShareId -and $_.DriveLetter -eq $letter })[0]
+            if ($conflict) { return (& $fail "Drive ${letter}: is already assigned to '$($conflict.Name)'." 'Drive') }
+        }
     }
     return [PSCustomObject]@{ Error = $null; Field = $null; Cancelled = $false; Path = $resolved }
 }
@@ -308,11 +336,13 @@ function Show-FluentShareEditor {
 <StackPanel Style="{StaticResource Field}">
   <TextBlock Text="Name" Style="{StaticResource FieldLabel}"/>
   <TextBox x:Name="NameBox"/>
+  <TextBlock x:Name="NameBoxError" Style="{StaticResource FieldError}"/>
   <TextBlock Text="A friendly name, such as Office files or Photos." Style="{StaticResource Hint}"/>
 </StackPanel>
 <StackPanel Style="{StaticResource Field}">
   <TextBlock Text="Network path" Style="{StaticResource FieldLabel}"/>
   <TextBox x:Name="PathBox"/>
+  <TextBlock x:Name="PathBoxError" Style="{StaticResource FieldError}"/>
   <TextBlock Text="For example \\server\share or \\192.168.1.100\backup" Style="{StaticResource Hint}"/>
 </StackPanel>
 <Grid Margin="0,0,0,16">
@@ -320,6 +350,7 @@ function Show-FluentShareEditor {
   <StackPanel>
     <TextBlock Text="Drive letter" Style="{StaticResource FieldLabel}"/>
     <ComboBox x:Name="DriveBox" DisplayMemberPath="Label" MaxDropDownHeight="320"/>
+    <TextBlock x:Name="DriveBoxError" Style="{StaticResource FieldError}"/>
   </StackPanel>
   <StackPanel Grid.Column="2">
     <TextBlock Text="Category" Style="{StaticResource FieldLabel}"/>
@@ -333,6 +364,7 @@ function Show-FluentShareEditor {
     <ComboBox x:Name="UserBox" IsEditable="True"/>
     <Button x:Name="PasswordButton" Grid.Column="1" Content="Change password..." Margin="8,0,0,0" Visibility="Collapsed"/>
   </Grid>
+  <TextBlock x:Name="UserBoxError" Style="{StaticResource FieldError}"/>
   <TextBlock Text="For example john, DOMAIN\john or john@example.com. Shares with the same username share one saved password." Style="{StaticResource Hint}"/>
 </StackPanel>
 <StackPanel Style="{StaticResource Field}">
@@ -405,17 +437,38 @@ function Show-FluentShareEditor {
         $window.Tag = [PSCustomObject]@{ Action = 'Deleted'; ShareId = $ShareId }
         $window.Close()
     })
+    # A field's mark clears as soon as it is changed.
+    $clearMark = [System.Windows.Controls.TextChangedEventHandler]{ param($source) Set-FluentFieldError -Window $window -Field $source }
+    foreach ($box in $f.NameBox, $f.PathBox, $f.UserBox) { $box.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent, $clearMark) }
+    $f.DriveBox.Add_SelectionChanged({ param($source) Set-FluentFieldError -Window $window -Field $source })
     $f.SaveButton.Add_Click({
         $drive = if ($f.DriveBox.SelectedItem) { [string]$f.DriveBox.SelectedItem.Letter } else { '' }
-        $mode = if ($editing) { 'Edit' } else { 'Add' }
-        $check = Test-GuiShareInput -Mode $mode -ShareId $ShareId -Name $f.NameBox.Text -Path $f.PathBox.Text -DriveLetter $drive -Username $f.UserBox.Text
-        if ($check.Cancelled) { [void]$f.PathBox.Focus(); return }
-        if ($check.Error) {
-            $target = switch ($check.Field) { 'Name' { $f.NameBox } 'Path' { $f.PathBox } 'Drive' { $f.DriveBox } default { $f.UserBox } }
-            Set-FluentDialogError -Window $window -Message $check.Error -Focus $target
+        Set-FluentDialogError -Window $window -Message $null
+        # Mark every empty required field at once, then the first problem found by the full check.
+        $marked = New-Object System.Collections.Generic.List[object]
+        foreach ($required in @(
+                @{ Box = $f.NameBox; Empty = [string]::IsNullOrWhiteSpace($f.NameBox.Text); Message = 'Enter a name for the share.' },
+                @{ Box = $f.PathBox; Empty = [string]::IsNullOrWhiteSpace($f.PathBox.Text); Message = 'Enter the network path, for example \\server\share.' },
+                @{ Box = $f.DriveBox; Empty = -not $drive; Message = 'Choose a drive letter.' },
+                @{ Box = $f.UserBox; Empty = [string]::IsNullOrWhiteSpace($f.UserBox.Text); Message = 'Enter the username for this share.' })) {
+            if ($required.Empty) { Set-FluentFieldError -Window $window -Field $required.Box -Message $required.Message; $marked.Add($required.Box) }
+            else { Set-FluentFieldError -Window $window -Field $required.Box }
+        }
+        if ($marked.Count -eq 0) {
+            $mode = if ($editing) { 'Edit' } else { 'Add' }
+            $check = Test-GuiShareInput -Mode $mode -ShareId $ShareId -Name $f.NameBox.Text -Path $f.PathBox.Text -DriveLetter $drive -Username $f.UserBox.Text
+            if ($check.Cancelled) { [void]$f.PathBox.Focus(); return }
+            if ($check.Error) {
+                $target = switch ($check.Field) { 'Name' { $f.NameBox } 'Path' { $f.PathBox } 'Drive' { $f.DriveBox } default { $f.UserBox } }
+                Set-FluentFieldError -Window $window -Field $target -Message $check.Error
+                $marked.Add($target)
+            }
+        }
+        if ($marked.Count -gt 0) {
+            $marked[0].BringIntoView()
+            [void]$marked[0].Focus()
             return
         }
-        Set-FluentDialogError -Window $window -Message $null
         $f.PathBox.Text = $check.Path
         $username = $f.UserBox.Text.Trim()
         $category = $f.CategoryBox.Text.Trim()
@@ -803,7 +856,7 @@ function Show-FluentCredentialCenter {
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Credential Center" Width="780" Height="580" MinWidth="620" MinHeight="460"
+        Title="Credential Center" Width="820" Height="580" MinWidth="420" MinHeight="460"
         ShowInTaskbar="False" ThemeMode="System" FontSize="14">
   <Window.Resources>
     <Style x:Key="Icon" TargetType="TextBlock">
@@ -827,9 +880,10 @@ function Show-FluentCredentialCenter {
       <TabItem x:Name="CredentialsTab" Header="Saved credentials">
         <Grid Margin="0,12,0,0">
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <Grid Margin="0,0,0,8">
+          <Grid x:Name="ToolbarGrid" Margin="0,0,0,8">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <StackPanel Orientation="Horizontal">
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+            <StackPanel x:Name="ToolbarButtons" Orientation="Horizontal">
               <Button x:Name="AddButton" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,0">
                 <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE710;" Margin="0,0,8,0"/><TextBlock Text="Add"/></StackPanel>
               </Button>
@@ -843,7 +897,7 @@ function Show-FluentCredentialCenter {
                 <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE894;" Margin="0,0,8,0"/><TextBlock Text="Remove unused"/></StackPanel>
               </Button>
             </StackPanel>
-            <Grid Grid.Column="1" Width="220">
+            <Grid x:Name="SearchGrid" Grid.Column="1" Width="220" Margin="16,0,0,0">
               <TextBox x:Name="SearchBox" Padding="34,6,10,6" VerticalContentAlignment="Center" ToolTip="Search usernames"/>
               <TextBlock Style="{StaticResource Icon}" Text="&#xE721;" Margin="12,0,0,0" HorizontalAlignment="Left" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
               <TextBlock x:Name="SearchHint" Text="Search usernames" Margin="36,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
@@ -925,6 +979,41 @@ function Show-FluentCredentialCenter {
             'EmptyText', 'DetailText', 'ExportButton', 'MergeButton', 'ReplaceButton', 'FolderButton', 'SummaryText', 'CloseButton') {
         $c[$name] = $window.FindName($name)
     }
+
+    # Narrow windows (portrait screens): the search box moves below the buttons, the buttons drop
+    # their labels when even they do not fit, and the columns share the width that is there.
+    $toolbar = @{ Grid = $window.FindName('ToolbarGrid'); Buttons = $window.FindName('ToolbarButtons'); Search = $window.FindName('SearchGrid'); Width = 0 }
+    foreach ($button in $toolbar.Buttons.Children) { if (-not $button.ToolTip) { $button.ToolTip = $button.Content.Children[1].Text } }
+    $toolbar.Grid.Add_SizeChanged({
+        if ($toolbar.Width -le 0) {
+            $toolbar.Buttons.Measure((New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
+            $toolbar.Width = $toolbar.Buttons.DesiredSize.Width
+        }
+        $available = $toolbar.Grid.ActualWidth
+        if ($available -lt $toolbar.Width + 236) {
+            [System.Windows.Controls.Grid]::SetRow($toolbar.Search, 1); [System.Windows.Controls.Grid]::SetColumn($toolbar.Search, 0)
+            [System.Windows.Controls.Grid]::SetColumnSpan($toolbar.Search, 2)
+            $toolbar.Search.Width = [double]::NaN; $toolbar.Search.Margin = '0,8,0,0'
+        } else {
+            [System.Windows.Controls.Grid]::SetRow($toolbar.Search, 0); [System.Windows.Controls.Grid]::SetColumn($toolbar.Search, 1)
+            [System.Windows.Controls.Grid]::SetColumnSpan($toolbar.Search, 1)
+            $toolbar.Search.Width = 220; $toolbar.Search.Margin = '16,0,0,0'
+        }
+        $compact = $available -lt $toolbar.Width
+        foreach ($button in $toolbar.Buttons.Children) {
+            $button.Content.Children[1].Visibility = if ($compact) { 'Collapsed' } else { 'Visible' }
+            $button.Content.Children[0].Margin = if ($compact) { '0' } else { '0,0,8,0' }
+        }
+    })
+    $c.CredentialList.Add_SizeChanged({
+        $columns = $c.CredentialList.View.Columns
+        $available = [Math]::Max(0, $c.CredentialList.ActualWidth - 32)
+        $encryption = if ($available -ge 520) { 110 } else { 0 }
+        $user = [Math]::Max(120, [Math]::Min(240, ($available - $encryption) * 0.4))
+        $columns[0].Width = $user
+        $columns[1].Width = [Math]::Max(80, $available - $encryption - $user)
+        $columns[2].Width = $encryption
+    })
 
     function Get-FluentCredentialRows {
         $usage = @{}

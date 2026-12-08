@@ -78,6 +78,8 @@ finally {
         if (Test-Path $eventsPath) { Remove-Item -Path $eventsPath -Force -ErrorAction SilentlyContinue }
         $script:CachedConfig = $null
         $script:ConfigCacheTime = $null
+        $script:ConfigRecoveryCopy = $null
+        $script:ConfigWriteBlocked = $false
     }
 
     AfterAll {
@@ -199,6 +201,39 @@ finally {
 
             $second = Import-AllShares
             $second.Shares.Count | Should Be 0
+        }
+
+        It "keeps an unreadable configuration instead of letting the next save replace it" {
+            $script:ConfigRecoveryCopy = $null; $script:ConfigWriteBlocked = $false
+            $broken = '{ "Shares": [ { "Name": "Photos" "SharePath": "\\\\nas\\photos" } ] }'
+            Set-Content -Path $sharesPath -Value $broken -Encoding UTF8
+
+            $config = Import-AllShares
+            $config.Shares.Count | Should Be 0
+            $script:ConfigRecoveryCopy | Should Match '^shares\.json\.unreadable-\d{8}-\d{6}(-\d+)?$'
+            $copy = Join-Path (Split-Path -Parent $sharesPath) $script:ConfigRecoveryCopy
+            (Get-Content -LiteralPath $copy -Raw).Trim() | Should Be $broken
+
+            (Save-AllShares -Config $config) | Should Be $true
+            (Get-Content -LiteralPath $copy -Raw).Trim() | Should Be $broken
+            Remove-Item -LiteralPath $copy -Force
+            $script:ConfigRecoveryCopy = $null
+        }
+
+        It "refuses to save over an unreadable configuration it could not set aside" {
+            $script:ConfigRecoveryCopy = $null; $script:ConfigWriteBlocked = $false
+            Set-Content -Path $sharesPath -Value '{ invalid json' -Encoding UTF8
+            # Another program holds the file open: it can be read, not moved or replaced.
+            $holder = [System.IO.File]::Open($sharesPath, 'Open', 'Read', 'Read')
+            try {
+                $config = Import-AllShares
+                $script:ConfigWriteBlocked | Should Be $true
+                (Save-AllShares -Config $config) | Should Be $false
+            } finally {
+                $holder.Dispose()
+            }
+            (Get-Content -LiteralPath $sharesPath -Raw).Trim() | Should Be '{ invalid json'
+            $script:ConfigWriteBlocked = $false
         }
 
         It "backfills missing preferences without sharing the default object" {
@@ -346,6 +381,74 @@ finally {
             Assert-MockCalled Invoke-CmdKeyDelete -Times 0 -Exactly -Scope It
         }
 
+        It "does not retry a failure another attempt cannot fix, such as a wrong password (error <Code>)" -TestCases @(
+            @{ Code = 86; Text = 'System error 86 has occurred. The specified network password is not correct.'; Type = 'Authentication' }
+            @{ Code = 1326; Text = 'System error 1326 has occurred. The user name or password is incorrect.'; Type = 'Authentication' }
+            @{ Code = 1909; Text = 'System error 1909 has occurred. The referenced account is currently locked out.'; Type = 'AccountProblem' }
+            @{ Code = 1219; Text = 'System error 1219 has occurred. Multiple connections to a server are not allowed.'; Type = 'MultipleConnections' }
+        ) {
+            param($Code, $Text, $Type)
+            Mock Get-PreferenceValue { return $Default }
+            Mock Test-DrivePath { return $false }
+            Mock Test-ShareOnline { return $true }
+            Mock Start-Sleep { }
+            Mock Write-ActionLog { }
+            $script:MappingFailure = [PSCustomObject]@{ ExitCode = $Code; Output = $Text }
+            Mock Invoke-NetUseWithCredential { return $script:MappingFailure }
+            $credential = New-Object System.Management.Automation.PSCredential('test-user', (ConvertTo-SecureString 'synthetic-wrong' -AsPlainText -Force))
+
+            $result = Connect-NetworkShare -DriveLetter Z -SharePath '\\srv\docs' -Credential $credential -Silent -ReturnStatus
+
+            $result.Success | Should Be $false
+            $result.ErrorType | Should Be $Type
+            Assert-MockCalled Invoke-NetUseWithCredential -Times 1 -Exactly -Scope It
+        }
+
+        It "retries a network timeout" {
+            Mock Get-PreferenceValue { return $Default }
+            Mock Test-DrivePath { return $false }
+            Mock Test-ShareOnline { return $true }
+            Mock Start-Sleep { }
+            Mock Write-ActionLog { }
+            Mock Invoke-NetUseWithCredential { return [PSCustomObject]@{ ExitCode = 1460; Output = 'net use timed out after 15s' } }
+            $credential = New-Object System.Management.Automation.PSCredential('test-user', (ConvertTo-SecureString 'synthetic' -AsPlainText -Force))
+
+            $result = Connect-NetworkShare -DriveLetter Z -SharePath '\\srv\docs' -Credential $credential -Silent -ReturnStatus
+
+            $result.ErrorType | Should Be 'NetworkTimeout'
+            Assert-MockCalled Invoke-NetUseWithCredential -Times $script:MAX_CONNECTION_RETRIES -Exactly -Scope It
+        }
+
+        It "keeps the server credential on disconnect while another share uses the same server" {
+            Mock Get-PreferenceValue { if ($Name -eq 'PersistentMapping') { return $true }; return $Default }
+            Mock Get-CachedConfig { [PSCustomObject]@{ Shares = @(
+                [PSCustomObject]@{ DriveLetter = 'Z'; SharePath = '\\srv\docs' }
+                [PSCustomObject]@{ DriveLetter = 'Y'; SharePath = '\\SRV\media' }
+            ) } }
+            Mock Invoke-NetUseDelete { return [PSCustomObject]@{ ExitCode = 0; Output = '' } }
+            Mock Invoke-CmdKeyDelete { }
+            Mock Install-LogonScript { }
+            Mock Write-ActionLog { }
+
+            (Disconnect-NetworkShare -DriveLetter 'Z' -Silent -ReturnStatus).Success | Should Be $true
+            Assert-MockCalled Invoke-CmdKeyDelete -Times 0 -Exactly -Scope It
+        }
+
+        It "removes the server credential on disconnect when no other share uses the server" {
+            Mock Get-PreferenceValue { if ($Name -eq 'PersistentMapping') { return $true }; return $Default }
+            Mock Get-CachedConfig { [PSCustomObject]@{ Shares = @(
+                [PSCustomObject]@{ DriveLetter = 'Z'; SharePath = '\\srv\docs' }
+                [PSCustomObject]@{ DriveLetter = 'Y'; SharePath = '\\nas\media' }
+            ) } }
+            Mock Invoke-NetUseDelete { return [PSCustomObject]@{ ExitCode = 0; Output = '' } }
+            Mock Invoke-CmdKeyDelete { }
+            Mock Install-LogonScript { }
+            Mock Write-ActionLog { }
+
+            (Disconnect-NetworkShare -DriveLetter 'Z' -Silent -ReturnStatus).Success | Should Be $true
+            Assert-MockCalled Invoke-CmdKeyDelete -Times 1 -Exactly -Scope It -ParameterFilter { $Target -eq 'srv' }
+        }
+
         It "saves the credential for the bare server name, which Windows accepts" {
             $targets = @(Get-CredentialTargetsForSharePath -SharePath '\\srv\docs')
 
@@ -431,6 +534,90 @@ finally {
 
             $result.Success | Should Be $false
             $result.ErrorType | Should Be "NotMapped"
+        }
+    }
+
+    Context "GUI actions on selected shares" {
+        BeforeEach {
+            $script:StatusLog = New-Object System.Collections.Generic.List[string]
+            $script:OnStatus = { param([string]$Message, [int]$DurationMs) $null = $DurationMs; $script:StatusLog.Add($Message) }
+            $script:OnBusy = { param([bool]$InProgress, [string]$Message) $null = $InProgress, $Message }
+            $script:SelShares = @(
+                [PSCustomObject]@{ Id = '1'; Name = 'Alpha'; DriveLetter = 'G'; SharePath = '\\nas\alpha'; Username = 'user'; Enabled = $true },
+                [PSCustomObject]@{ Id = '2'; Name = 'Beta'; DriveLetter = 'H'; SharePath = '\\nas\beta'; Username = 'user'; Enabled = $true },
+                [PSCustomObject]@{ Id = '3'; Name = 'Gamma'; DriveLetter = 'I'; SharePath = '\\nas\gamma'; Username = 'user'; Enabled = $true },
+                [PSCustomObject]@{ Id = '4'; Name = 'Delta'; DriveLetter = 'J'; SharePath = '\\nas\delta'; Username = 'user'; Enabled = $false })
+            Mock Get-ShareConfiguration { return $script:SelShares }
+            Mock Invoke-GuiPump { }
+            Mock Get-CredentialForShare { return (New-Object System.Management.Automation.PSCredential('user', (ConvertTo-SecureString 'x' -AsPlainText -Force))) }
+            Mock Get-CachedConfig { return [PSCustomObject]@{ Shares = @() } }
+            Mock Show-GuiMessage { return 'OK' }
+        }
+
+        It "connects every selected share, not only the first, and skips disabled ones" {
+            Mock Test-ShareConnection { return $false }
+            Mock Connect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Invoke-GuiConnectSelectedShares -ShareIds @('2', '3', '4') -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            Assert-MockCalled Connect-NetworkShare -Times 2 -Exactly -Scope It
+            Assert-MockCalled Connect-NetworkShare -Times 0 -Exactly -Scope It -ParameterFilter { $DriveLetter -in @('G', 'J') }
+            Assert-MockCalled Show-GuiMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Title -eq 'Connect selected' -and $Message -match 'Connected: 2' -and $Message -match '\(disabled\)\s+Delta' }
+        }
+
+        It "disconnects every selected share and leaves the others" {
+            Mock Disconnect-NetworkShare { return [PSCustomObject]@{ Success = $true } }
+            Invoke-GuiDisconnectSelectedShares -ShareIds @('1', '2') -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            Assert-MockCalled Disconnect-NetworkShare -Times 2 -Exactly -Scope It
+            Assert-MockCalled Disconnect-NetworkShare -Times 0 -Exactly -Scope It -ParameterFilter { $DriveLetter -eq 'I' }
+        }
+
+        It "makes Enter connect a selection unless all of it is connected" {
+            Mock Invoke-GuiConnectSelectedShares { }
+            Mock Invoke-GuiDisconnectSelectedShares { }
+            Mock Test-ShareConnection { return ($DriveLetter -eq 'G') }
+            Invoke-GuiToggleSelectedConnections -ShareIds @('1', '2') -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            Assert-MockCalled Invoke-GuiConnectSelectedShares -Times 1 -Exactly -Scope It
+            Mock Test-ShareConnection { return $true }
+            Invoke-GuiToggleSelectedConnections -ShareIds @('1', '2', '4') -OnStatus $script:OnStatus -OnBusy $script:OnBusy
+            Assert-MockCalled Invoke-GuiDisconnectSelectedShares -Times 1 -Exactly -Scope It
+        }
+
+        It "offers the actions that apply to a selection" {
+            $rows = @(
+                [PSCustomObject]@{ Id = '1'; Enabled = $true; IsConnected = $true; IsFavorite = $true },
+                [PSCustomObject]@{ Id = '2'; Enabled = $false; IsConnected = $false; IsFavorite = $true })
+            $actions = Get-GuiSelectionActions -Rows $rows
+            $actions.Count | Should Be 2
+            $actions.CanConnect | Should Be $false
+            $actions.CanDisconnect | Should Be $true
+            $actions.Enable | Should Be $true
+            $actions.Favorite | Should Be $false
+            $none = Get-GuiSelectionActions -Rows @()
+            ($none.CanConnect -or $none.CanDisconnect -or $none.Enable) | Should Be $false
+        }
+    }
+
+    Context "GUI enable and favorite for several shares" {
+        BeforeEach {
+            $config = New-DefaultSharesConfig
+            $config.SetupCompleted = $true
+            $script:BulkA = New-ShareEntry -Name 'Alpha' -SharePath '\\srv\alpha' -DriveLetter 'P' -Username 'user'
+            $script:BulkB = New-ShareEntry -Name 'Beta' -SharePath '\\srv\beta' -DriveLetter 'Q' -Username 'user' -Enabled $false
+            $script:BulkC = New-ShareEntry -Name 'Gamma' -SharePath '\\srv\gamma' -DriveLetter 'R' -Username 'user'
+            $config.Shares = @($script:BulkA, $script:BulkB, $script:BulkC)
+            Save-AllShares -Config $config | Out-Null
+            Clear-ConfigCache
+            Mock Write-ActionLog { }
+        }
+        It "enables or disables all selected shares with one save" {
+            (Set-GuiSharesEnabled -ShareIds @($script:BulkA.Id, $script:BulkB.Id) -Enabled $true) | Should Be 1
+            (Get-ShareConfiguration -ShareId $script:BulkB.Id).Enabled | Should Be $true
+            (Set-GuiSharesEnabled -ShareIds @($script:BulkA.Id, $script:BulkB.Id) -Enabled $false) | Should Be 2
+            @(Get-ShareConfiguration | Where-Object { -not $_.Enabled }).Count | Should Be 2
+            (Get-ShareConfiguration -ShareId $script:BulkC.Id).Enabled | Should Be $true
+        }
+        It "adds all selected shares to the favorites" {
+            (Set-GuiSharesFavorite -ShareIds @($script:BulkA.Id, $script:BulkC.Id) -IsFavorite $true) | Should Be 2
+            @(Get-ShareConfiguration | Where-Object { $_.IsFavorite } | ForEach-Object { $_.Name }) -join ',' | Should Be 'Alpha,Gamma'
         }
     }
 
@@ -2236,6 +2423,74 @@ finally {
         }
     }
 
+    Context "Desktop shortcut without a console window" {
+        BeforeEach {
+            $script:LinkDir = Join-Path ([IO.Path]::GetTempPath()) ('smlnk_' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $script:LinkDir | Out-Null
+            $script:LinkPath = Join-Path $script:LinkDir 'Share Manager.lnk'
+            $script:CopyA = Join-Path $script:LinkDir 'A\Share_Manager.ps1'
+            New-Item -ItemType File -Path $script:CopyA -Force | Out-Null
+        }
+        AfterEach { Remove-Item -LiteralPath $script:LinkDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+        It "starts without a console window where Windows supports it, and still finds its PowerShell" {
+            Mock Get-WindowsBuildNumber { 22631 }
+            Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA | Should Be $true
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($script:LinkPath)
+            (Split-Path -Leaf $link.TargetPath) | Should Be 'conhost.exe'
+            $link.Arguments | Should Match '^--headless "[^"]+" -NoProfile -ExecutionPolicy Bypass -File "[^"]+" -NoConsole$'
+            $status = Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA
+            $status.State | Should Be 'Current'
+            $status.NoConsole | Should Be $true
+            Get-ShortcutHostPath -TargetPath 'C:\Windows\System32\conhost.exe' -Arguments '--headless "C:\Missing PowerShell\pwsh.exe" -File "x.ps1"' | Should Be 'C:\Missing PowerShell\pwsh.exe'
+        }
+
+        It "reports a no-console shortcut whose PowerShell is gone as broken" {
+            $shell = New-Object -ComObject WScript.Shell
+            $link = $shell.CreateShortcut($script:LinkPath)
+            $link.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
+            $link.Arguments = ('--headless "C:\Missing PowerShell\pwsh.exe" -NoProfile -File "{0}" -NoConsole' -f $script:CopyA)
+            $link.Save()
+            (Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA).State | Should Be 'Broken'
+        }
+
+        It "starts PowerShell directly on Windows without conhost --headless" {
+            Mock Get-WindowsBuildNumber { 18363 }
+            [void](Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA)
+            $link = (New-Object -ComObject WScript.Shell).CreateShortcut($script:LinkPath)
+            $link.TargetPath | Should Be (Get-DesktopShortcutHostPath)
+            $link.Arguments | Should Not Match 'NoConsole'
+        }
+
+        It "updates an older shortcut of this copy to start without a console window" {
+            Mock Get-DesktopShortcutPath { $script:LinkPath }
+            $previousPath = $script:ApplicationPath
+            try {
+                $script:ApplicationPath = $script:CopyA
+                Mock Get-WindowsBuildNumber { 18363 }
+                [void](Set-DesktopShortcut -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA)
+                Mock Get-WindowsBuildNumber { 22631 }
+                Get-DesktopShortcutHint | Should BeNullOrEmpty
+                (Get-DesktopShortcutStatus -ShortcutPath $script:LinkPath -ScriptPath $script:CopyA).NoConsole | Should Be $true
+            } finally { $script:ApplicationPath = $previousPath }
+        }
+
+        It "opens a console window from the shortcut only for the CLI and the startup question" {
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = '' } }
+            $config = [PSCustomObject]@{ Preferences = [PSCustomObject]@{ PreferredMode = 'GUI' } }
+            Get-NoConsoleStartMode -Config $config -NeedsSetup $false | Should BeNullOrEmpty
+            (Get-NoConsoleStartMode -Config $config -NeedsSetup $false) -eq $null | Should Be $true
+            $config.Preferences.PreferredMode = 'CLI'
+            Get-NoConsoleStartMode -Config $config -NeedsSetup $false | Should Be 'CLI'
+            Get-NoConsoleStartMode -Config $config -NeedsSetup $false -StartupMode 'GUI' | Should Be $null
+            $config.Preferences.PreferredMode = 'Prompt'
+            (Get-NoConsoleStartMode -Config $config -NeedsSetup $false) -eq '' | Should Be $true
+            (Get-NoConsoleStartMode -Config $config -NeedsSetup $true) -eq '' | Should Be $true
+            Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $false; Reason = 'No desktop' } }
+            $config.Preferences.PreferredMode = 'GUI'
+            (Get-NoConsoleStartMode -Config $config -NeedsSetup $false) -eq '' | Should Be $true
+        }
+    }
     Context "Desktop shortcut" {
         BeforeEach {
             $script:LinkDir = Join-Path ([IO.Path]::GetTempPath()) ('smlnk_' + [guid]::NewGuid().ToString('N'))
@@ -2328,8 +2583,8 @@ finally {
             $path.Error | Should Match 'NAS backup'
         }
 
-        It "only treats enabled shares as drive conflicts when editing" {
-            (Test-GuiShareInput -Mode Edit -ShareId 'x' -Name 'X' -Path '\\nas\y' -DriveLetter 'K' -Username 'u').Error | Should BeNullOrEmpty
+        It "treats the letters of all other shares, also disabled ones, as conflicts when editing" {
+            (Test-GuiShareInput -Mode Edit -ShareId 'x' -Name 'X' -Path '\\nas\y' -DriveLetter 'K' -Username 'u').Field | Should Be 'Drive'
             (Test-GuiShareInput -Mode Edit -ShareId 'x' -Name 'X' -Path '\\nas\y' -DriveLetter 'G' -Username 'u').Field | Should Be 'Drive'
             (Test-GuiShareInput -Mode Edit -ShareId 'a' -Name 'X' -Path '\\nas\backup' -DriveLetter 'G' -Username 'u').Error | Should BeNullOrEmpty
         }
@@ -2764,7 +3019,7 @@ finally {
             Show-CliHelp -NoPause
             $script:HelpOutput | Should Match 'add, manage, status'
             $script:HelpOutput | Should Match 'connect-all, disconnect-all, reconnect-all'
-            $script:HelpOutput | Should Match 'gui, help, quit'
+            $script:HelpOutput | Should Match 'gui, help, docs, quit'
         }
         It "exits CLI mode cleanly when Escape cancels the main prompt" {
             Mock Write-ActionLog { }
@@ -2776,6 +3031,121 @@ finally {
             Mock Read-CliPrompt { throw [System.OperationCanceledException]::new('cancel') }
             { Start-CliMode } | Should Not Throw
             Assert-MockCalled Show-CLI-Menu -Times 1 -Exactly -Scope It
+        }
+    }
+
+    Context "CLI actions that go wrong" {
+        BeforeEach {
+            Mock Write-ActionLog { }
+            Mock Set-TerminalBlackBackground { }
+            Mock Convert-LegacyConfig { }
+            Mock Get-PreferenceValue { return $false }
+            Mock Show-CLI-Menu { }
+            Mock Clear-Host { }
+            Mock Write-Host { }
+            # When the answers run out, the main prompt is cancelled as with Escape, which ends the CLI.
+            Mock Read-CliPrompt {
+                if ($script:CliAnswers.Count -eq 0) { throw [System.OperationCanceledException]::new('no more answers') }
+                return $script:CliAnswers.Dequeue()
+            }
+            Mock Wait-CliKey { }
+        }
+        It "accepts warning as the WARN level in the log viewer" {
+            $script:CliAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('L', '2', '', 'warning', ''))
+            Mock Get-LogEvents { }
+            { Start-CliMode } | Should Not Throw
+            Assert-MockCalled Get-LogEvents -Times 1 -Exactly -Scope It -ParameterFilter { $Level -eq 'WARN' }
+        }
+        It "shows all levels for an unknown level instead of ending the CLI" {
+            $script:CliAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('L', '2', '', 'loud', ''))
+            Mock Get-LogEvents { }
+            { Start-CliMode } | Should Not Throw
+            Assert-MockCalled Get-LogEvents -Times 1 -Exactly -Scope It -ParameterFilter { [string]::IsNullOrEmpty($Level) }
+        }
+        It "returns to the menu when an action fails" {
+            $script:CliAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('H', 'H'))
+            Mock Show-CliHelp { throw 'synthetic failure' }
+            { Start-CliMode } | Should Not Throw
+            Assert-MockCalled Show-CliHelp -Times 2 -Exactly -Scope It
+            Assert-MockCalled Write-ActionLog -Scope It -ParameterFilter { $Level -eq 'ERROR' -and $Message -match 'synthetic failure' }
+        }
+        It "opens the documentation with docs" {
+            $script:CliAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('docs'))
+            Mock Open-ShareManagerDocumentation { return $true }
+            { Start-CliMode } | Should Not Throw
+            Assert-MockCalled Open-ShareManagerDocumentation -Times 1 -Exactly -Scope It
+        }
+    }
+
+    Context "CLI share editing" {
+        BeforeEach {
+            Mock Clear-Host { }
+            Mock Write-Host { }
+            Mock Get-RecentUsernames { return @() }
+            Mock Get-ShareCategories { return @('General') }
+            Mock Confirm-ShareCredential { return $true }
+            Mock Update-ShareConfiguration { return $false }
+            $script:EditShare = [PSCustomObject]@{ Id = 'one'; Name = 'One'; SharePath = '\\srv\one'; DriveLetter = 'X'; Username = 'user'; Description = ''; Enabled = $true; Category = 'General' }
+        }
+        It "keeps the current path when the new one is not a valid UNC path" {
+            $script:CliAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('', '\\onlyserver', '', '', '', '', ''))
+            Mock Read-CliPrompt { return $script:CliAnswers.Dequeue() }
+            Edit-ShareCli -Shares @($script:EditShare) -Direct
+            Assert-MockCalled Update-ShareConfiguration -Times 1 -Exactly -Scope It -ParameterFilter { $SharePath -eq '\\srv\one' }
+        }
+        It "normalizes a new path written with forward slashes" {
+            $script:CliAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('', '//srv/new', '', '', '', '', ''))
+            Mock Read-CliPrompt { return $script:CliAnswers.Dequeue() }
+            Edit-ShareCli -Shares @($script:EditShare) -Direct
+            Assert-MockCalled Update-ShareConfiguration -Times 1 -Exactly -Scope It -ParameterFilter { $SharePath -eq '\\srv\new' }
+        }
+        It "offers Disconnect only for a connected share" {
+            $script:DetailOutput = ''
+            Mock Write-Host { $script:DetailOutput += [string]$Object + "`n" }
+            Mock Read-CliKey { return [PSCustomObject]@{ VirtualKeyCode = 68; Character = [char]'d' } }
+            (Show-CliShareDetails -Share $script:EditShare -Connected $false) | Should Be $null
+            $script:DetailOutput | Should Not Match '(?m)^ Disconnect$'
+            (Show-CliShareDetails -Share $script:EditShare -Connected $true) | Should Be 'D'
+        }
+    }
+
+    Context "Drive letters of disabled shares" {
+        BeforeEach {
+            $config = New-DefaultSharesConfig
+            $config.SetupCompleted = $true
+            $script:ActiveShare = New-ShareEntry -Name 'Active' -SharePath '\\srv\active' -DriveLetter 'P' -Username 'user'
+            $script:ParkedShare = New-ShareEntry -Name 'Parked' -SharePath '\\srv\parked' -DriveLetter 'Q' -Username 'user' -Enabled $false
+            $config.Shares = @($script:ActiveShare, $script:ParkedShare)
+            Save-AllShares -Config $config | Out-Null
+            Clear-ConfigCache
+            Mock Write-Host { }
+        }
+        It "refuses to move a share to the letter of a disabled share" {
+            (Update-ShareConfiguration -ShareId $script:ActiveShare.Id -Name 'Active' -SharePath '\\srv\active' -DriveLetter 'Q' -Username 'user' -Enabled $true) | Should Be $false
+            (Get-ShareConfiguration -ShareId $script:ActiveShare.Id).DriveLetter | Should Be 'P'
+        }
+        It "reports the conflict in the share editor before saving" {
+            $check = Test-GuiShareInput -Mode Edit -ShareId $script:ActiveShare.Id -Name 'Active' -Path '\\srv\active' -DriveLetter 'Q' -Username 'user'
+            $check.Field | Should Be 'Drive'
+            $check.Error | Should Match 'Parked'
+        }
+        It "lets a share keep its own letter" {
+            $check = Test-GuiShareInput -Mode Edit -ShareId $script:ActiveShare.Id -Name 'Active renamed' -Path '\\srv\active' -DriveLetter 'P' -Username 'user'
+            $check.Error | Should BeNullOrEmpty
+        }
+    }
+
+    Context "Documentation link" {
+        It "opens the documentation site" {
+            Mock Write-ActionLog { }
+            Mock Start-Process { }
+            (Open-ShareManagerDocumentation) | Should Be $true
+            Assert-MockCalled Start-Process -Times 1 -Exactly -Scope It -ParameterFilter { $FilePath -eq 'https://dantdmnl.github.io/Share_Manager/' }
+        }
+        It "reports when no browser can be started" {
+            Mock Write-ActionLog { }
+            Mock Start-Process { throw 'no browser' }
+            (Open-ShareManagerDocumentation) | Should Be $false
         }
     }
 

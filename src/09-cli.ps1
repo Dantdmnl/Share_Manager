@@ -36,6 +36,7 @@ function Resolve-CliCommand {
         'u' = 'U'; 'updates' = 'U'
         'g' = 'G'; 'gui' = 'G'
         'h' = 'H'; 'help' = 'H'; '?' = 'H'
+        'o' = 'O'; 'docs' = 'O'; 'documentation' = 'O'
         'q' = 'Q'; 'quit' = 'Q'; 'exit' = 'Q'
     }
     if ($commands.ContainsKey($value)) { return $commands[$value] }
@@ -43,7 +44,7 @@ function Resolve-CliCommand {
         'add' = '1'; 'manage' = '2'; 'status' = '3'
         'connect-all' = 'C'; 'disconnect-all' = 'D'; 'reconnect-all' = 'N'
         'preferences' = 'P'; 'credentials' = 'K'; 'backup' = 'B'
-        'logs' = 'L'; 'updates' = 'U'; 'gui' = 'G'; 'help' = 'H'; 'quit' = 'Q'
+        'logs' = 'L'; 'updates' = 'U'; 'gui' = 'G'; 'help' = 'H'; 'documentation' = 'O'; 'quit' = 'Q'
     }
 }
 
@@ -70,14 +71,14 @@ function Show-CliHelp {
     Write-CliMenuOption -Key 'Connections' -Label ' connect-all, disconnect-all, reconnect-all'
     Write-CliMenuOption -Key 'Settings' -Label '    preferences, credentials'
     Write-CliMenuOption -Key 'Data' -Label '        backup, logs, updates'
-    Write-CliMenuOption -Key 'App' -Label '         gui, help, quit'
+    Write-CliMenuOption -Key 'App' -Label '         gui, help, docs, quit'
     Write-Host ''
     Write-Host '  Shortcuts shown on the main screen continue to work.' -ForegroundColor DarkGray
     Write-Host '  Unique prefixes work (stat, pref); bulk commands need all (con a).' -ForegroundColor DarkGray
     Write-Host ''
     if (-not $NoPause) {
         Write-Host '  Press any key to return...' -ForegroundColor DarkGray
-        $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
+        Wait-CliKey
     }
 }
 
@@ -116,6 +117,11 @@ function Test-CliInteractiveInput {
     } catch {
         return $false
     }
+}
+
+function Wait-CliKey {
+    # Waits for any key; tests replace this function.
+    $null = $Host.UI.RawUI.ReadKey('NoEcho,IncludeKeyDown')
 }
 
 function Read-CliKey {
@@ -300,7 +306,7 @@ function Show-CliShareDetails {
     if ($Share.Description) { Write-Host "  Description $($Share.Description)" -ForegroundColor Gray }
     Write-Host ''
     if ($Share.Enabled -and -not $Connected) { Write-CliMenuOption -Key 'C' -Label 'Connect' }
-    Write-CliMenuOption -Key 'D' -Label 'Disconnect'
+    if ($Connected) { Write-CliMenuOption -Key 'D' -Label 'Disconnect' }
     Write-CliMenuOption -Key 'E' -Label 'Edit'
     Write-CliMenuOption -Key 'R' -Label 'Remove'
     Write-CliMenuOption -Key 'Esc' -Label 'Back'
@@ -309,6 +315,7 @@ function Show-CliShareDetails {
     $action = [string]$key.Character
     if ($action -match '^[cder]$') {
         if ($action -eq 'c' -and ($Connected -or -not $Share.Enabled)) { return $null }
+        if ($action -eq 'd' -and -not $Connected) { return $null }
         return $action.ToUpperInvariant()
     }
     return $null
@@ -578,7 +585,7 @@ function Start-CliMode {
                 Show-ShareStatusCli
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
             
             # Settings & Tools
@@ -607,21 +614,37 @@ function Start-CliMode {
                         $lastN = Read-CliPrompt "Show last N events (leave blank for all)"
                         
                         $params = @{}
-                        if (-not [string]::IsNullOrWhiteSpace($cat)) { $params['Category'] = $cat }
-                        if (-not [string]::IsNullOrWhiteSpace($lvl)) { $params['Level'] = $lvl.ToUpper() }
+                        if (-not [string]::IsNullOrWhiteSpace($cat)) { $params['Category'] = $cat.Trim() }
+                        if (-not [string]::IsNullOrWhiteSpace($lvl)) {
+                            # Accept the start of a level name, such as warn, warning or err.
+                            $levelMatch = @('DEBUG', 'INFO', 'WARN', 'ERROR') | Where-Object { $lvl.Trim().ToUpperInvariant().StartsWith($_) -or $_.StartsWith($lvl.Trim().ToUpperInvariant()) } | Select-Object -First 1
+                            if ($levelMatch) { $params['Level'] = $levelMatch }
+                            else { Write-Host "  Unknown level '$($lvl.Trim())'; showing all levels." -ForegroundColor Yellow }
+                        }
                         if ($lastN -match '^\d+$') { $params['Last'] = [int]$lastN }
                         
                         Write-Host ""
                         Get-LogEvents @params
                         Write-Host ""
                         Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-                        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                        Wait-CliKey
                     }
                     default { }
                 }
             }
             
             "H" { Show-CliHelp }
+            "O" {
+                Write-Host ''
+                if (Open-ShareManagerDocumentation) {
+                    Write-Host '  Opened the documentation in your web browser.' -ForegroundColor Green
+                } else {
+                    Write-Host '  Could not open a web browser. The documentation is at:' -ForegroundColor Yellow
+                }
+                Write-Host "  $($script:DocumentationUrl)" -ForegroundColor Cyan
+                Write-Host '  Press any key to continue...' -ForegroundColor DarkGray
+                Wait-CliKey
+            }
 
             # Navigation
             "G" {
@@ -642,7 +665,7 @@ function Start-CliMode {
                     Write-Host "  Unknown choice '$($rawChoice.Trim())'. Enter a shown key or type help." -ForegroundColor Red
                 }
                 Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
         }
         
@@ -650,10 +673,17 @@ function Start-CliMode {
         if ($choice -and $choice -notin @("Q", "G", "H", "3", "B", "P", "K", "D", "C", "N") + $autoContinue) {
             Write-Host ""
             Write-Host "  Press any key..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
         }
         } catch [System.OperationCanceledException] {
             continue
+        } catch {
+            # One failing action must not end the CLI: report it and return to the menu.
+            Write-ActionLog -Message "CLI action '$choice' failed: $($_.Exception.Message)" -Level ERROR -Category 'CLI'
+            Write-Host ''
+            Write-Host "  [X] Something went wrong: $($_.Exception.Message)" -ForegroundColor Red
+            Write-Host '  Press any key to return to the menu...' -ForegroundColor DarkGray
+            try { Wait-CliKey } catch { return }
         }
     } while ($true)
 }
@@ -679,7 +709,7 @@ function Show-ManageSharesMenu {
             Write-Host "  No shares configured." -ForegroundColor Yellow
             Write-Host "  Add a share from the main menu to get started." -ForegroundColor DarkGray
             Write-Host "  Press any key to return..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
             return
         }
         
@@ -810,7 +840,7 @@ function Show-ManageSharesMenu {
             
             Write-Host ""
             Write-Host "  Press any key..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
             continue
         }
         
@@ -823,7 +853,7 @@ function Show-ManageSharesMenu {
             if (-not $share.Enabled -and -not $connected) {
                 Write-Host "  $($share.Name) is disabled. Use X - Batch enable/disable first." -ForegroundColor Yellow
                 Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
                 continue
             }
             if ($connected) {
@@ -861,7 +891,7 @@ function Show-ManageSharesMenu {
                 }
             }
             Write-Host "  Press any key to return to Manage..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
         }
         elseif ($choice -eq "E") {
             Edit-ShareCli -Shares $shares
@@ -909,7 +939,7 @@ function Show-ManageSharesMenu {
         else {
             Write-Host "  Unknown command. Enter a share number or use status, edit, remove, filter, batch, or back." -ForegroundColor Red
             Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
         }
         } catch [System.OperationCanceledException] {
             continue
@@ -942,7 +972,7 @@ function Show-BatchOperationsMenu {
             Write-Host "  No shares configured." -ForegroundColor Yellow
             Write-Host ""
             Write-Host "  Press any key..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
             return
         }
         
@@ -962,7 +992,7 @@ function Show-BatchOperationsMenu {
             Write-Host "  No shares match current filter." -ForegroundColor Yellow
             Write-Host ""
             Write-Host "  Press any key..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
             return
         }
         
@@ -1025,7 +1055,7 @@ function Show-BatchOperationsMenu {
                 }
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
             "2" {
                 # Disable selected
@@ -1064,7 +1094,7 @@ function Show-BatchOperationsMenu {
                 }
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
             "3" {
                 # Enable all
@@ -1092,7 +1122,7 @@ function Show-BatchOperationsMenu {
                 }
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
             "4" {
                 # Disable all
@@ -1120,7 +1150,7 @@ function Show-BatchOperationsMenu {
                 }
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
             "B" { return }
             default {
@@ -1212,7 +1242,7 @@ function Select-SharesInteractive {
             if ($result.Count -eq 0) {
                 Write-Host ""
                 Write-Host "  No shares selected. Press any key to continue..." -ForegroundColor Yellow
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
                 continue
             }
             return $result
@@ -1277,7 +1307,22 @@ function Edit-ShareCli {
         Write-Host "  Share Path [$($share.SharePath)]: " -NoNewline
         $newPath = Read-CliPrompt
         if (-not [string]::IsNullOrWhiteSpace($newPath)) {
-            $share.SharePath = $newPath
+            # The same corrections and checks as when adding a share.
+            $inputPath = ConvertTo-UncPathInput -Path $newPath
+            $candidate = $inputPath.Path
+            $suggestion = $inputPath.Suggestion
+            $validation = Get-UncPathValidation -Path $candidate
+            if (-not $suggestion -and -not $validation.Valid) { $suggestion = $validation.Suggestion }
+            if ($suggestion) {
+                if (-not $validation.Valid) { Write-Host "  $($validation.Message)" -ForegroundColor Yellow }
+                $accept = Read-CliPrompt "  Use $suggestion instead? (Y/N) [Y]"
+                if ($accept -eq '' -or $accept -match '^[Yy]$') { $candidate = $suggestion; $validation = Get-UncPathValidation -Path $candidate }
+            }
+            if ($validation.Valid) {
+                $share.SharePath = $candidate
+            } else {
+                Write-Host "  $($validation.Message) Keeping the current path." -ForegroundColor Yellow
+            }
         }
         
         # DriveLetter
@@ -1847,7 +1892,7 @@ function Connect-AllSharesCli {
     Write-ActionLog -Message "Connect All completed: $success connected, $failed failed, $skipped skipped" -Level INFO -Category 'Mapping'
     
     Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    Wait-CliKey
 }
 
 function Reset-AllSharesCli {
@@ -1867,7 +1912,7 @@ function Reset-AllSharesCli {
         Write-Host "  No enabled shares configured." -ForegroundColor Yellow
         Write-Host ""
         Write-Host "  Press any key..." -ForegroundColor DarkGray
-        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+        Wait-CliKey
         return
     }
     
@@ -1964,7 +2009,7 @@ function Reset-AllSharesCli {
     Write-Host "  ------------------------------------------" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    Wait-CliKey
 }
 
 function Disconnect-AllSharesCli {
@@ -2042,7 +2087,7 @@ function Disconnect-AllSharesCli {
     Write-ActionLog -Message "Disconnect All completed: $disconnected disconnected, $notMapped not mapped, $failed failed" -Level INFO -Category 'Mapping'
     
     Write-Host "  Press any key to continue..." -ForegroundColor DarkGray
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    Wait-CliKey
 }
 
 function Show-ShareStatusCli {
@@ -2145,7 +2190,7 @@ function Import-ExportConfigCli {
             }
             Write-Host ""
             Write-Host "  Press any key..." -ForegroundColor DarkGray
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            Wait-CliKey
         }
         "2" {
             Write-Host "  +- IMPORT & REPLACE ---------------------+" -ForegroundColor Yellow
@@ -2189,7 +2234,7 @@ function Import-ExportConfigCli {
                 }
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
         }
         "3" {
@@ -2231,7 +2276,7 @@ function Import-ExportConfigCli {
                 }
                 Write-Host ""
                 Write-Host "  Press any key..." -ForegroundColor DarkGray
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+                Wait-CliKey
             }
         }
     }
@@ -2316,6 +2361,8 @@ function Show-CLI-Menu {
     Write-Host ' Help' -ForegroundColor Gray
     Write-Host '  G' -NoNewline -ForegroundColor Yellow
     Write-Host ' GUI mode        ' -NoNewline -ForegroundColor Gray
+    Write-Host 'O' -NoNewline -ForegroundColor Yellow
+    Write-Host ' Open docs         ' -NoNewline -ForegroundColor Gray
     Write-Host 'Q' -NoNewline -ForegroundColor Yellow
     Write-Host ' Quit' -ForegroundColor Gray
 }

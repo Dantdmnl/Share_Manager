@@ -6,6 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+- A link to the online documentation: **Documentation** in the **More options** menu of the Windows 11 style, **Open Docs** and **Help > Documentation** in the standard look, and `O` (or `docs`) in the CLI.
+
+### Changed
+- Starting Share Manager from the desktop shortcut no longer shows a terminal window first: the shortcut starts PowerShell without one (`conhost --headless`, Windows 10 version 2004 and later), so the GUI also appears sooner. With **Start in** set to CLI or **Ask each time**, Share Manager opens a terminal window itself. Shortcuts made by earlier versions are updated the next time the GUI opens.
+- The Windows 11 style window fits narrow windows and portrait screens: below a certain width the filters move under the title and the command buttons show only their icons (with tooltips), and the Category column is hidden in the list (the category filter stays). The window can be made as narrow as 480 instead of 780, and it and its dialogs open no larger than the screen they open on. The Credential Center adapts in the same way, and the keyboard shortcuts and message windows scroll when the screen is too low for them.
+- The add and edit share dialog of the Windows 11 style shows what is wrong next to the field: the field gets a red border with the message under it, all empty required fields are marked at once, and a mark disappears as soon as you change the field. Before, one message at a time appeared at the top of the dialog.
+
+### Fixed
+- A wrong password was tried three times on every connect, and the window asked again after each round, so a few attempts could lock the account on servers with a lockout policy. A wrong password, a locked, disabled or expired account, and other failures that another attempt cannot fix are now tried once. Only an unreachable server or a timeout is retried.
+- The 2.7.1 fix for error 86 ("The specified network password is not correct") reached only the log: the window still showed a general failure and did not ask for the password again. It now does, as for other wrong passwords. Locked, disabled and expired accounts and missing share permissions now get their own message.
+- If `shares.json` could not be read (a typing error after editing it by hand, or another program holding it), Share Manager started without shares and the next save, even of a preference, replaced the file with an empty one. It now keeps the file as `shares.json.unreadable-<time>`, tells you at startup, and does not save over a file it could not read. The Troubleshooting page of the documentation explains how to get the shares back.
+- In the CLI log viewer, typing a level such as `warning` ended the CLI with an error. Level names may now be shortened or written out (`warn`, `warning`, `err`), an unknown level shows all levels, and an error in any CLI action returns to the menu instead of ending the CLI.
+- Editing a share in the CLI accepted any network path. It now corrects and checks the path as adding a share does, and keeps the current path when the new one is not valid.
+- Editing a share could give it the drive letter of a disabled share, so enabling that share later put two shares on one letter. The letters of all other shares now count, as when adding a share; the Windows 11 style editor reports it at the field.
+- The CLI share details offered **Disconnect** for a share that was not connected.
+- With several shares selected in the window, **Connect**, **Disconnect**, `Enter` and double-click acted only on the first of them, and enable, disable and favorites were not available. Every share action now works on all selected shares in both the Windows 11 style and the standard look, as in the CLI; the menu shows how many shares it affects, and connecting or disconnecting several ends with a summary. Deleting several shares lists their names in the confirmation.
+- `Enter` in the share list of the standard look did nothing, although the keyboard shortcuts listed it.
+- Disconnecting a share with reconnect at logon on removed the saved Windows credential of its server, also when other shares on that server still used it. The credential is now removed only when no other share uses the server.
+
 ## [2.7.1] - 2026-12-07
 
 ### Added

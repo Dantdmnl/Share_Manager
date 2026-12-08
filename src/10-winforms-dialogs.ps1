@@ -359,6 +359,18 @@ function Test-TerminalHostedConsole {
     }
 }
 
+function Test-NoConsoleWindow {
+    <# .SYNOPSIS
+        True when this process has no console window, as when the desktop shortcut starts it
+        through conhost --headless. Nothing typed or written in the console can be seen then.
+    #>
+    try { return ((Get-ConsoleWindowInfo).Handle -eq [IntPtr]::Zero) }
+    catch {
+        Write-ActionLog -Message "Console check failed: $_" -Level DEBUG -Category 'Startup'
+        return $false
+    }
+}
+
 function Hide-ConsoleWindow {
     Write-Host "Share Manager v$version is opening in GUI mode." -ForegroundColor Cyan
     Write-Host "Continue in the Share Manager window." -ForegroundColor Gray

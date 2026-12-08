@@ -31,9 +31,20 @@ try { [void](Invoke-CredentialStorageMigration) }
 catch { Write-ActionLog -Message "Credential storage migration failed: $_" -Level WARN -Category 'Migration' }
 
 $cfg = Import-AllShares
+Show-ConfigRecoveryNotice
 $needsSetup = Test-FirstRunNeeded -Config $cfg
 
 Write-ActionLog -Message "Configuration loaded: $($cfg.Shares.Count) share(s)" -Level INFO -Category 'Startup'
+
+# The desktop shortcut starts Share Manager without a console window, so no terminal flashes up
+# before the GUI. The CLI and the startup question need one: open Share Manager again in a console.
+if ($NoConsole -and (Test-NoConsoleWindow)) {
+    $consoleMode = Get-NoConsoleStartMode -Config $cfg -NeedsSetup $needsSetup -StartupMode $StartupMode
+    if ($null -ne $consoleMode) {
+        Start-ShareManagerConsole -StartupMode $consoleMode
+        return
+    }
+}
 
 # If StartupMode parameter is provided, override preference
 if ($StartupMode -eq "CLI" -or $StartupMode -eq "GUI") {

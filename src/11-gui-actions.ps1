@@ -371,10 +371,11 @@ function Invoke-GuiToggleShareConnection {
 }
 
 function Format-GuiBulkSummary {
-    param([string]$DoneLabel, [string[]]$Done, [string]$SkippedLabel, [string[]]$Skipped, [string[]]$Failed)
+    param([string]$DoneLabel, [string[]]$Done, [string]$SkippedLabel, [string[]]$Skipped, [string[]]$Failed, [string[]]$Disabled)
     $summary = "${DoneLabel}: $(@($Done).Count)"
     if (@($Done).Count -gt 0) { $summary += "`n  " + ($Done -join ', ') }
     if (@($Skipped).Count -gt 0) { $summary += "`n`nSkipped: $(@($Skipped).Count) ($SkippedLabel)`n  " + ($Skipped -join ', ') }
+    if (@($Disabled).Count -gt 0) { $summary += "`n`nSkipped: $(@($Disabled).Count) (disabled)`n  " + ($Disabled -join ', ') }
     if (@($Failed).Count -gt 0) { $summary += "`n`nFailed: $(@($Failed).Count)`n  " + ($Failed -join ', ') }
     return $summary
 }
@@ -384,44 +385,103 @@ function Invoke-GuiConnectAllShares {
         Connects every enabled share. -OnBusy { param([bool]$InProgress, [string]$Message) } locks the UI.
     #>
     param([Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
-    $shares = @(Get-ShareConfiguration | Where-Object { $_.Enabled })
+    Invoke-GuiConnectShareList -Shares @(Get-ShareConfiguration | Where-Object { $_.Enabled }) -Label 'Connect All' -OnStatus $OnStatus -OnBusy $OnBusy
+}
+
+function Get-GuiSelectedShares {
+    <# .SYNOPSIS
+        The configured shares with these ids, in list order. Ids that no longer exist are left out.
+    #>
+    param([string[]]$ShareIds)
+    $ids = @($ShareIds | Where-Object { $_ })
+    return @(Get-ShareConfiguration | Where-Object { $ids -contains [string]$_.Id })
+}
+
+function Invoke-GuiConnectSelectedShares {
+    <# .SYNOPSIS
+        Connects the selected shares. One share works as Connect; for several, disabled ones are
+        skipped and a summary follows, as with Connect All.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @(Get-GuiSelectedShares -ShareIds $ShareIds)
+    if ($shares.Count -eq 0) { return }
+    if ($shares.Count -eq 1) { Invoke-GuiConnectShare -ShareId ([string]$shares[0].Id) -OnStatus $OnStatus; return }
+    Invoke-GuiConnectShareList -Shares @($shares | Where-Object { $_.Enabled }) -Disabled @($shares | Where-Object { -not $_.Enabled } | ForEach-Object { [string]$_.Name }) `
+        -Label 'Connect selected' -OnStatus $OnStatus -OnBusy $OnBusy
+}
+
+function Invoke-GuiDisconnectSelectedShares {
+    <# .SYNOPSIS
+        Disconnects the selected shares. One share works as Disconnect; for several, a summary follows.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @(Get-GuiSelectedShares -ShareIds $ShareIds)
+    if ($shares.Count -eq 0) { return }
+    if ($shares.Count -eq 1) { Invoke-GuiDisconnectShare -ShareId ([string]$shares[0].Id) -OnStatus $OnStatus; return }
+    Invoke-GuiDisconnectShareList -Shares @($shares | Where-Object { $_.Enabled }) -Disabled @($shares | Where-Object { -not $_.Enabled } | ForEach-Object { [string]$_.Name }) `
+        -Label 'Disconnect selected' -OnStatus $OnStatus -OnBusy $OnBusy
+}
+
+function Invoke-GuiToggleSelectedConnections {
+    <# .SYNOPSIS
+        Enter on the share list: one share toggles; for several, connects them, or disconnects them
+        when all enabled ones are connected already.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @(Get-GuiSelectedShares -ShareIds $ShareIds)
+    if ($shares.Count -eq 0) { return }
+    if ($shares.Count -eq 1) { Invoke-GuiToggleShareConnection -ShareId ([string]$shares[0].Id) -OnStatus $OnStatus; return }
+    $enabled = @($shares | Where-Object { $_.Enabled })
+    $allConnected = $enabled.Count -gt 0 -and @($enabled | Where-Object { -not (Test-GuiShareConnection -DriveLetter $_.DriveLetter) }).Count -eq 0
+    if ($allConnected) { Invoke-GuiDisconnectSelectedShares -ShareIds $ShareIds -OnStatus $OnStatus -OnBusy $OnBusy }
+    else { Invoke-GuiConnectSelectedShares -ShareIds $ShareIds -OnStatus $OnStatus -OnBusy $OnBusy }
+}
+
+function Invoke-GuiConnectShareList {
+    <# .SYNOPSIS
+        Connects the given shares one by one with progress in the status bar, then shows a summary.
+        Label starts the status and log messages (Connect All, Connect selected).
+    #>
+    param([object[]]$Shares = @(), [string[]]$Disabled = @(), [string]$Label = 'Connect All',
+        [Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @($Shares | Where-Object { $_ })
     $connectedShares = @()
     $failedShares = @()
     $skippedShares = @()
     $shareCount = $shares.Count
-    Write-ActionLog -Message "Connect All: Starting bulk connection ($shareCount enabled shares)" -Category 'Connection'
+    Write-ActionLog -Message "${Label}: Starting bulk connection ($shareCount enabled shares)" -Category 'Connection'
     $netUseTimeout = Get-GuiNetUseTimeout
 
-    & $OnBusy $true "Connect All: preparing $shareCount share(s)..."
+    & $OnBusy $true "${Label}: preparing $shareCount share(s)..."
     try {
         $index = 0
         foreach ($share in $shares) {
             $index++
             $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
-            & $OnStatus "Connect All ($index/$shareCount): checking $shareName..." 0
+            & $OnStatus "${Label} ($index/$shareCount): checking $shareName..." 0
             Invoke-GuiPump
 
             if (Test-GuiShareConnection -DriveLetter $share.DriveLetter) {
-                Write-ActionLog -Message "Connect All: Skipping $shareName (already connected)" -Level DEBUG -Category 'Connection'
+                Write-ActionLog -Message "${Label}: Skipping $shareName (already connected)" -Level DEBUG -Category 'Connection'
                 $skippedShares += $shareName
-                & $OnStatus "Connect All ($index/$shareCount): already connected: $shareName" 0
+                & $OnStatus "${Label} ($index/$shareCount): already connected: $shareName" 0
                 Invoke-GuiPump
                 continue
             }
             if (-not (Get-CredentialForShare -Username $share.Username)) {
-                & $OnStatus "Connect All ($index/$shareCount): credentials needed for $shareName" 0
+                & $OnStatus "${Label} ($index/$shareCount): credentials needed for $shareName" 0
                 Invoke-GuiPump
             }
             $cred = Get-GuiShareCredential -Share $share `
                 -Prompt "No saved credentials found for $($share.Username) (Share: $shareName).`n`nWould you like to enter credentials now?"
             if (-not $cred) {
-                Write-ActionLog -Message "Connect All: No credentials for $shareName" -Level WARN -Category 'Connection'
-                Write-ActionLog -Message "Connect All: No credentials for $shareName (Username: $($share.Username))" -Level DEBUG -Category 'Connection'
+                Write-ActionLog -Message "${Label}: No credentials for $shareName" -Level WARN -Category 'Connection'
+                Write-ActionLog -Message "${Label}: No credentials for $shareName (Username: $($share.Username))" -Level DEBUG -Category 'Connection'
                 $failedShares += $shareName
                 continue
             }
             try {
-                & $OnStatus "Connect All ($index/$shareCount): mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." 0
+                & $OnStatus "${Label} ($index/$shareCount): mapping $shareName to $($share.DriveLetter): (timeout ${netUseTimeout}s)..." 0
                 Invoke-GuiPump
                 $connectResult = Connect-GuiNetworkShare -SharePath $share.SharePath -DriveLetter $share.DriveLetter -Credential $cred
                 if ($connectResult.Success -or (Test-GuiShareConnection -DriveLetter $share.DriveLetter)) {
@@ -432,21 +492,21 @@ function Invoke-GuiConnectAllShares {
                         $shareObj.LastConnected = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
                         Save-AllShares -Config $config | Out-Null
                     }
-                    & $OnStatus "Connect All ($index/$shareCount): connected $shareName" 0
+                    & $OnStatus "${Label} ($index/$shareCount): connected $shareName" 0
                     Invoke-GuiPump
-                    Write-ActionLog -Message "Connect All: Connected $shareName" -Category 'Connection'
+                    Write-ActionLog -Message "${Label}: Connected $shareName" -Category 'Connection'
                 } else {
                     $failedShares += $shareName
                     $errorText = if ($connectResult.ErrorMessage) { $connectResult.ErrorMessage } else { "connection did not verify" }
-                    & $OnStatus "Connect All ($index/$shareCount): failed $shareName - $errorText" 0
+                    & $OnStatus "${Label} ($index/$shareCount): failed $shareName - $errorText" 0
                     Invoke-GuiPump
-                    Write-ActionLog -Message "Connect All: Connection failed for $shareName - $errorText" -Level WARN -Category 'Connection'
+                    Write-ActionLog -Message "${Label}: Connection failed for $shareName - $errorText" -Level WARN -Category 'Connection'
                 }
             } catch {
                 $failedShares += $shareName
-                & $OnStatus "Connect All ($index/$shareCount): error on $shareName" 0
+                & $OnStatus "${Label} ($index/$shareCount): error on $shareName" 0
                 Invoke-GuiPump
-                Write-ActionLog -Message "Connect All: Exception for $shareName - $_" -Level ERROR -Category 'Connection'
+                Write-ActionLog -Message "${Label}: Exception for $shareName - $_" -Level ERROR -Category 'Connection'
             }
         }
     }
@@ -455,12 +515,12 @@ function Invoke-GuiConnectAllShares {
     }
 
     $success = $connectedShares.Count; $failed = $failedShares.Count; $skipped = $skippedShares.Count
-    Write-ActionLog -Message "Connect All: Complete (success: $success, failed: $failed, skipped: $skipped)" -Category 'Connection'
-    & $OnStatus "Connect All: $success connected, $failed failed, $skipped skipped" 5000
-    if ($success + $failed + $skipped -gt 0) {
-        $summary = Format-GuiBulkSummary -DoneLabel 'Connected' -Done $connectedShares -SkippedLabel 'already connected' -Skipped $skippedShares -Failed $failedShares
+    Write-ActionLog -Message "${Label}: Complete (success: $success, failed: $failed, skipped: $skipped)" -Category 'Connection'
+    & $OnStatus "${Label}: $success connected, $failed failed, $skipped skipped" 5000
+    if ($success + $failed + $skipped + @($Disabled).Count -gt 0) {
+        $summary = Format-GuiBulkSummary -DoneLabel 'Connected' -Done $connectedShares -SkippedLabel 'already connected' -Skipped $skippedShares -Failed $failedShares -Disabled $Disabled
         $icon = if ($failed -gt 0) { 'Warning' } else { 'Information' }
-        [void](Show-GuiMessage -Message $summary -Title "Connect All" -Icon $icon)
+        [void](Show-GuiMessage -Message $summary -Title $Label -Icon $icon)
     }
 }
 
@@ -468,38 +528,46 @@ function Invoke-GuiDisconnectAllShares {
     param([Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
     $answer = Show-GuiMessage -Message "Disconnect all connected shares?" -Title "Confirm" -Buttons YesNo -Icon Question -YesText 'Disconnect all' -NoText 'Cancel'
     if ($answer -ne 'Yes') { return }
+    Invoke-GuiDisconnectShareList -Shares @(Get-ShareConfiguration) -Label 'Disconnect All' -OnStatus $OnStatus -OnBusy $OnBusy
+}
 
-    $shares = @(Get-ShareConfiguration)
+function Invoke-GuiDisconnectShareList {
+    <# .SYNOPSIS
+        Disconnects the given shares one by one with progress in the status bar, then shows a summary.
+    #>
+    param([object[]]$Shares = @(), [string[]]$Disabled = @(), [string]$Label = 'Disconnect All',
+        [Parameter(Mandatory = $true)][scriptblock]$OnStatus, [Parameter(Mandatory = $true)][scriptblock]$OnBusy)
+    $shares = @($Shares | Where-Object { $_ })
     $disconnectedShares = @()
     $skippedShares = @()
     $failedShares = @()
     $shareCount = $shares.Count
-    Write-ActionLog -Message "Disconnect All: Starting bulk disconnection ($shareCount total shares)" -Category 'Connection'
+    Write-ActionLog -Message "${Label}: Starting bulk disconnection ($shareCount total shares)" -Category 'Connection'
 
-    & $OnBusy $true "Disconnect All: preparing $shareCount share(s)..."
+    & $OnBusy $true "${Label}: preparing $shareCount share(s)..."
     try {
         $index = 0
         foreach ($share in $shares) {
             $index++
             $shareName = if ($share.Name) { $share.Name } else { "Unknown" }
-            & $OnStatus "Disconnect All ($index/$shareCount): disconnecting $shareName..." 0
+            & $OnStatus "${Label} ($index/$shareCount): disconnecting $shareName..." 0
             Invoke-GuiPump
             $disconnectResult = Disconnect-GuiNetworkShare -DriveLetter $share.DriveLetter
             if ($disconnectResult.Success) {
                 $disconnectedShares += $shareName
-                & $OnStatus "Disconnect All ($index/$shareCount): disconnected $shareName" 0
+                & $OnStatus "${Label} ($index/$shareCount): disconnected $shareName" 0
                 Invoke-GuiPump
-                Write-ActionLog -Message "Disconnect All: Disconnected $shareName" -Category 'Connection'
+                Write-ActionLog -Message "${Label}: Disconnected $shareName" -Category 'Connection'
             } elseif ($disconnectResult.ErrorType -eq "NotMapped") {
                 $skippedShares += $shareName
-                & $OnStatus "Disconnect All ($index/$shareCount): not mapped: $shareName" 0
+                & $OnStatus "${Label} ($index/$shareCount): not mapped: $shareName" 0
                 Invoke-GuiPump
             } else {
                 $failedShares += $shareName
                 $errorText = if ($disconnectResult.ErrorMessage) { $disconnectResult.ErrorMessage } else { "disconnect failed" }
-                & $OnStatus "Disconnect All ($index/$shareCount): failed $shareName - $errorText" 0
+                & $OnStatus "${Label} ($index/$shareCount): failed $shareName - $errorText" 0
                 Invoke-GuiPump
-                Write-ActionLog -Message "Disconnect All: Failed $shareName - $errorText" -Level WARN -Category 'Connection'
+                Write-ActionLog -Message "${Label}: Failed $shareName - $errorText" -Level WARN -Category 'Connection'
             }
         }
     }
@@ -508,12 +576,12 @@ function Invoke-GuiDisconnectAllShares {
     }
 
     $disconnected = $disconnectedShares.Count; $skipped = $skippedShares.Count; $failed = $failedShares.Count
-    Write-ActionLog -Message "Disconnect All: Complete (disconnected: $disconnected, skipped: $skipped, failed: $failed)" -Category 'Connection'
-    & $OnStatus "Disconnect All: $disconnected disconnected, $skipped not mapped, $failed failed" 5000
-    if ($disconnected + $skipped + $failed -gt 0) {
-        $summary = Format-GuiBulkSummary -DoneLabel 'Disconnected' -Done $disconnectedShares -SkippedLabel 'not connected' -Skipped $skippedShares -Failed $failedShares
+    Write-ActionLog -Message "${Label}: Complete (disconnected: $disconnected, skipped: $skipped, failed: $failed)" -Category 'Connection'
+    & $OnStatus "${Label}: $disconnected disconnected, $skipped not mapped, $failed failed" 5000
+    if ($disconnected + $skipped + $failed + @($Disabled).Count -gt 0) {
+        $summary = Format-GuiBulkSummary -DoneLabel 'Disconnected' -Done $disconnectedShares -SkippedLabel 'not connected' -Skipped $skippedShares -Failed $failedShares -Disabled $Disabled
         $icon = if ($failed -gt 0) { 'Warning' } else { 'Information' }
-        [void](Show-GuiMessage -Message $summary -Title "Disconnect All" -Icon $icon)
+        [void](Show-GuiMessage -Message $summary -Title $Label -Icon $icon)
     }
 }
 
@@ -524,6 +592,54 @@ function Invoke-GuiToggleShareEnabled {
     if (-not $shareObj) { return }
     $shareObj.Enabled = -not $shareObj.Enabled
     Save-AllShares -Config $config | Out-Null
+}
+
+function Set-GuiSharesEnabled {
+    <# .SYNOPSIS
+        Enables or disables several shares with one save. Returns the number changed.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][bool]$Enabled)
+    $ids = @($ShareIds | Where-Object { $_ })
+    $config = Get-CachedConfig -Force
+    $changed = 0
+    foreach ($shareObj in @($config.Shares | Where-Object { $ids -contains [string]$_.Id })) {
+        if ([bool]$shareObj.Enabled -ne $Enabled) { $shareObj.Enabled = $Enabled; $changed++ }
+    }
+    if ($changed -gt 0 -and -not (Save-AllShares -Config $config)) { return 0 }
+    Write-ActionLog -Message "$(if ($Enabled) { 'Enabled' } else { 'Disabled' }) $changed share(s)" -Category 'Config'
+    return $changed
+}
+
+function Set-GuiSharesFavorite {
+    <# .SYNOPSIS
+        Adds several shares to the favorites, or removes them. Returns the number changed.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][bool]$IsFavorite)
+    $changed = 0
+    foreach ($share in @(Get-GuiSelectedShares -ShareIds $ShareIds)) {
+        $current = if ($share.PSObject.Properties['IsFavorite']) { [bool]$share.IsFavorite } else { $false }
+        if ($current -ne $IsFavorite) { [void](Set-ShareFavorite -ShareId ([string]$share.Id) -IsFavorite $IsFavorite); $changed++ }
+    }
+    return $changed
+}
+
+function Get-GuiSelectionActions {
+    <# .SYNOPSIS
+        What the share menu offers for a selection of rows (Id, Enabled, IsConnected, IsFavorite):
+        whether Connect and Disconnect apply, and whether Enable and Favorite add or remove. Pure.
+    #>
+    param([object[]]$Rows = @())
+    $rows = @($Rows | Where-Object { $_ })
+    $enabled = @($rows | Where-Object { $_.Enabled })
+    return [PSCustomObject]@{
+        Count = $rows.Count
+        CanConnect = @($enabled | Where-Object { -not $_.IsConnected }).Count -gt 0
+        CanDisconnect = @($enabled | Where-Object { $_.IsConnected }).Count -gt 0
+        # Disable when every selected share is enabled, otherwise enable the rest.
+        Enable = $rows.Count -gt 0 -and $enabled.Count -lt $rows.Count
+        # Remove from favorites when every selected share is one, otherwise add the rest.
+        Favorite = @($rows | Where-Object { -not $_.IsFavorite }).Count -gt 0
+    }
 }
 
 function Invoke-GuiToggleShareFavorite {
@@ -546,7 +662,8 @@ function Invoke-GuiRemoveShares {
         $share = Get-ShareConfiguration -ShareId $ids[0]
         "Delete share '$($share.Name)'?"
     } else {
-        "Delete $($ids.Count) selected shares?"
+        $names = @(Get-GuiSelectedShares -ShareIds $ids | ForEach-Object { [string]$_.Name })
+        "Delete these $($ids.Count) shares?`n  $($names -join ', ')`n`nConnected drives are not disconnected."
     }
     $answer = Show-GuiMessage -Message $confirmMsg -Title "Confirm Delete" -Buttons YesNo -Icon Warning -YesText 'Delete' -NoText 'Cancel'
     if ($answer -ne 'Yes') { return $false }
@@ -567,6 +684,12 @@ function Invoke-GuiCredentialImport {
         if ($answer -ne 'Yes') { return }
     }
     Import-Credentials -ImportPath $ofd.FileName -Merge:$MergeMode
+}
+
+function Invoke-GuiOpenDocumentation {
+    if (-not (Open-ShareManagerDocumentation)) {
+        [void](Show-GuiMessage -Message "Could not open your web browser. The documentation is at:`n$($script:DocumentationUrl)" -Title 'Documentation' -Icon Warning)
+    }
 }
 
 function Show-GuiAbout {

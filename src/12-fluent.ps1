@@ -114,16 +114,15 @@ function Show-FluentMessage {
         Title="Share Manager" Width="460" SizeToContent="Height" ResizeMode="NoResize"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
   <Grid>
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Grid Margin="24,20,24,24">
       <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
       <TextBlock x:Name="Glyph" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="24" Margin="0,4,16,0" VerticalAlignment="Top"/>
-      <StackPanel Grid.Column="1">
-        <TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
-        <ScrollViewer MaxHeight="360" Margin="0,10,0,0" VerticalScrollBarVisibility="Auto">
-          <TextBlock x:Name="Body" TextWrapping="Wrap"/>
-        </ScrollViewer>
-      </StackPanel>
+      <TextBlock x:Name="Heading" Grid.Column="1" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <ScrollViewer Grid.Row="1" Grid.Column="1" MaxHeight="360" Margin="0,10,0,0" VerticalScrollBarVisibility="Auto">
+        <TextBlock x:Name="Body" TextWrapping="Wrap"/>
+      </ScrollViewer>
     </Grid>
     <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
             Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
@@ -179,11 +178,14 @@ function Show-FluentShortcuts {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Keyboard shortcuts" Width="520" SizeToContent="Height" ResizeMode="NoResize"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
-  <StackPanel Margin="24,20,24,24">
+  <Grid Margin="24,20,24,24">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <TextBlock Text="Keyboard shortcuts" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,8"/>
-    <StackPanel x:Name="Groups"/>
-    <Button x:Name="CloseButton" Content="Close" HorizontalAlignment="Right" MinWidth="96" Margin="0,16,0,0" IsDefault="True" IsCancel="True"/>
-  </StackPanel>
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <StackPanel x:Name="Groups"/>
+    </ScrollViewer>
+    <Button x:Name="CloseButton" Grid.Row="2" Content="Close" HorizontalAlignment="Right" MinWidth="96" Margin="0,16,0,0" IsDefault="True" IsCancel="True"/>
+  </Grid>
 </Window>
 '@
     $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
@@ -228,11 +230,50 @@ function Show-FluentShortcuts {
         }
     }
     $window.FindName('CloseButton').Add_Click({ $window.Close() })
-    if ($script:FluentMainWindow) { $window.Owner = $script:FluentMainWindow }
-    [void]$window.ShowDialog()
+    [void](Show-FluentWindowDialog -Window $window)
 }
 
 
+
+function Set-FluentWindowFit {
+    <# .SYNOPSIS
+        Keeps a window inside the work area of its screen: no wider or taller than the screen (a
+        portrait screen, high display scaling) and not past its edges, also when it is centred on a
+        narrow owner. Call it when the window is loaded, before it is drawn.
+    #>
+    param([Parameter(Mandatory = $true)][System.Windows.Window]$Window)
+    try {
+        $handle = (New-Object System.Windows.Interop.WindowInteropHelper($Window)).Handle
+        $screenArea = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
+        $dpi = [System.Windows.Media.VisualTreeHelper]::GetDpi($Window)
+        $areaLeft = $screenArea.X / $dpi.DpiScaleX; $areaTop = $screenArea.Y / $dpi.DpiScaleY
+        $areaWidth = $screenArea.Width / $dpi.DpiScaleX; $areaHeight = $screenArea.Height / $dpi.DpiScaleY
+        $width = $Window.ActualWidth; $height = $Window.ActualHeight
+        # A minimum size larger than the screen would push the window past its edges.
+        if ($Window.MinWidth -gt $areaWidth - 16) { $Window.MinWidth = [Math]::Max(0, $areaWidth - 16) }
+        if ($Window.MinHeight -gt $areaHeight - 16) { $Window.MinHeight = [Math]::Max(0, $areaHeight - 16) }
+        if ($width -gt $areaWidth - 16) {
+            $width = [Math]::Max($Window.MinWidth, $areaWidth - 16)
+            $Window.Width = $width
+        }
+        if ($height -gt $areaHeight - 16) {
+            $height = [Math]::Max($Window.MinHeight, $areaHeight - 16)
+            # Windows that size to their content keep doing so, up to the screen height.
+            if ($Window.SizeToContent -eq 'Height' -or $Window.SizeToContent -eq 'WidthAndHeight') { $Window.MaxHeight = $height }
+            else { $Window.Height = $height }
+        }
+        # Pull a window that sticks out back onto the screen. One placed wholly off screen on purpose
+        # (screenshots, tests) stays where it is.
+        $overlaps = $Window.Left -lt $areaLeft + $areaWidth -and $Window.Left + $width -gt $areaLeft -and
+            $Window.Top -lt $areaTop + $areaHeight -and $Window.Top + $height -gt $areaTop
+        if ($overlaps) {
+            $Window.Left = [Math]::Min([Math]::Max($Window.Left, $areaLeft), $areaLeft + [Math]::Max(0, $areaWidth - $width))
+            $Window.Top = [Math]::Min([Math]::Max($Window.Top, $areaTop), $areaTop + [Math]::Max(0, $areaHeight - $height))
+        }
+    } catch {
+        Write-ActionLog -Message "Could not fit the window to the screen: $_" -Level DEBUG -Category 'GUI'
+    }
+}
 
 function Show-FluentGUI {
     <# .SYNOPSIS
@@ -242,7 +283,7 @@ function Show-FluentGUI {
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Share Manager" Width="980" Height="640" MinWidth="780" MinHeight="480"
+        Title="Share Manager" Width="980" Height="640" MinWidth="480" MinHeight="480"
         WindowStartupLocation="CenterScreen" ThemeMode="System" FontSize="14">
   <Window.Resources>
     <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
@@ -263,47 +304,50 @@ function Show-FluentGUI {
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <Grid Grid.Row="0" Margin="24,16,24,16">
+    <!-- Narrow windows (portrait screens) move the filters below the title; see Update-FluentLayout. -->
+    <Grid x:Name="HeaderGrid" Grid.Row="0" Margin="24,16,24,16">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <StackPanel VerticalAlignment="Center">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <StackPanel x:Name="TitlePanel" VerticalAlignment="Center">
         <TextBlock Text="Network shares" FontSize="28" FontWeight="SemiBold"/>
         <TextBlock x:Name="SummaryText" Margin="0,2,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
       </StackPanel>
-      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-        <ComboBox x:Name="CategoryBox" Width="170" Margin="0,0,8,0" ToolTip="Filter by category"/>
-        <Grid Width="240" Margin="0,0,8,0">
+      <DockPanel x:Name="FilterPanel" Grid.Column="1" VerticalAlignment="Center" LastChildFill="True">
+        <ComboBox x:Name="CategoryBox" DockPanel.Dock="Left" Width="170" Margin="0,0,8,0" ToolTip="Filter by category"/>
+        <ToggleButton x:Name="FavoritesToggle" DockPanel.Dock="Right" ToolTip="Show favorites only">
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Style="{StaticResource Icon}" Text="&#xE734;" Margin="0,0,8,0"/>
+            <TextBlock x:Name="FavoritesLabel" Text="Favorites"/>
+          </StackPanel>
+        </ToggleButton>
+        <Grid x:Name="SearchGrid" Width="240" Margin="0,0,8,0">
           <TextBox x:Name="SearchBox" Padding="34,6,10,6" VerticalContentAlignment="Center" ToolTip="Search names, paths, drives and descriptions (Ctrl+F)"/>
           <TextBlock Style="{StaticResource Icon}" Text="&#xE721;" Margin="12,0,0,0" HorizontalAlignment="Left" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
           <TextBlock x:Name="SearchPlaceholder" Text="Search shares" Margin="36,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
         </Grid>
-        <ToggleButton x:Name="FavoritesToggle" ToolTip="Show favorites only">
-          <StackPanel Orientation="Horizontal">
-            <TextBlock Style="{StaticResource Icon}" Text="&#xE734;" Margin="0,0,8,0"/>
-            <TextBlock Text="Favorites"/>
-          </StackPanel>
-        </ToggleButton>
-      </StackPanel>
+      </DockPanel>
     </Grid>
 
-    <Grid Grid.Row="1" Margin="24,0,24,12">
+    <!-- Narrow windows show the command buttons as icons only, with their tooltips. -->
+    <Grid x:Name="CommandGrid" Grid.Row="1" Margin="24,0,24,12">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <StackPanel Orientation="Horizontal">
+      <StackPanel x:Name="CommandPanel" Orientation="Horizontal">
         <Button x:Name="AddButton" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,0" ToolTip="Add a share (Ctrl+N)">
-          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE710;" Margin="0,0,8,0"/><TextBlock Text="Add share"/></StackPanel>
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE710;" Margin="0,0,8,0"/><TextBlock x:Name="AddLabel" Text="Add share"/></StackPanel>
         </Button>
         <Button x:Name="ConnectAllButton" Margin="0,0,8,0" ToolTip="Connect all enabled shares (Ctrl+Shift+A)">
-          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8CE;" Margin="0,0,8,0"/><TextBlock Text="Connect all"/></StackPanel>
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8CE;" Margin="0,0,8,0"/><TextBlock x:Name="ConnectAllLabel" Text="Connect all"/></StackPanel>
         </Button>
         <Button x:Name="DisconnectAllButton" Margin="0,0,8,0" ToolTip="Disconnect all connected shares (Ctrl+D)">
-          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8CD;" Margin="0,0,8,0"/><TextBlock Text="Disconnect all"/></StackPanel>
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8CD;" Margin="0,0,8,0"/><TextBlock x:Name="DisconnectAllLabel" Text="Disconnect all"/></StackPanel>
         </Button>
         <Button x:Name="RefreshButton" ToolTip="Refresh (F5)">
-          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE72C;" Margin="0,0,8,0"/><TextBlock Text="Refresh"/></StackPanel>
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE72C;" Margin="0,0,8,0"/><TextBlock x:Name="RefreshLabel" Text="Refresh"/></StackPanel>
         </Button>
       </StackPanel>
-      <StackPanel Grid.Column="1" Orientation="Horizontal">
+      <StackPanel x:Name="CommandRightPanel" Grid.Column="1" Orientation="Horizontal">
         <Button x:Name="CredentialsButton" Margin="0,0,8,0" ToolTip="Credential Center (Ctrl+Shift+K)">
-          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8D7;" Margin="0,0,8,0"/><TextBlock Text="Credentials"/></StackPanel>
+          <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8D7;" Margin="0,0,8,0"/><TextBlock x:Name="CredentialsLabel" Text="Credentials"/></StackPanel>
         </Button>
         <Button x:Name="MoreButton" ToolTip="More options">
           <TextBlock Style="{StaticResource Icon}" Text="&#xE712;" Margin="2,3,2,3"/>
@@ -332,6 +376,9 @@ function Show-FluentGUI {
                 <MenuItem x:Name="MoreLogFolder" Header="Open logs folder"/>
               </MenuItem>
               <Separator/>
+              <MenuItem x:Name="MoreDocs" Header="Documentation">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE897;"/></MenuItem.Icon>
+              </MenuItem>
               <MenuItem x:Name="MoreShortcuts" Header="Keyboard shortcuts" InputGestureText="F1">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE765;"/></MenuItem.Icon>
               </MenuItem>
@@ -485,7 +532,9 @@ function Show-FluentGUI {
                 'CtxFavoriteIcon', 'CtxDelete', 'PathColumn', 'EmptyState', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody', 'EmptyAction',
                 'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreExportCredentials',
                 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreLogText', 'MoreLogEvents',
-                'MoreLogFolder', 'MoreShortcuts', 'MoreUpdates', 'MoreAbout', 'MoreSwitchCli')) {
+                'MoreLogFolder', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates', 'MoreAbout', 'MoreSwitchCli', 'HeaderGrid', 'TitlePanel',
+                'FilterPanel', 'SearchGrid', 'FavoritesLabel', 'CommandGrid', 'CommandPanel', 'CommandRightPanel', 'AddLabel',
+                'ConnectAllLabel', 'DisconnectAllLabel', 'RefreshLabel', 'CredentialsLabel')) {
             $ui[$name] = $window.FindName($name)
             if ($null -eq $ui[$name]) { throw "Fluent window element '$name' is missing." }
         }
@@ -683,9 +732,9 @@ function Show-FluentGUI {
             }
         }
         function Invoke-FluentToggleConnection {
-            $row = Get-FluentPrimaryRow
-            if (-not $row) { return }
-            Invoke-FluentCommand { Invoke-GuiToggleShareConnection -ShareId $row.Id -OnStatus $guiStatus; Update-FluentShareList }
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -eq 0) { return }
+            Invoke-FluentCommand { Invoke-GuiToggleSelectedConnections -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         }
         function Invoke-FluentDelete {
             Invoke-FluentCommand { if (Invoke-GuiRemoveShares -ShareIds (Get-FluentSelectedIds)) { Update-FluentShareList -Cached } }
@@ -733,52 +782,58 @@ function Show-FluentGUI {
         $ui.MoreLogEvents.Add_Click({ Invoke-LogFileOpen -Target events })
         $ui.MoreLogFolder.Add_Click({ Invoke-LogFileOpen -Target folder })
         $ui.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
+        $ui.MoreDocs.Add_Click({ Invoke-GuiOpenDocumentation })
         $ui.MoreUpdates.Add_Click({ Invoke-FluentCommand { Update-ShareManager -UseGUI } })
         $ui.MoreAbout.Add_Click({ Show-GuiAbout })
         $ui.MoreSwitchCli.Add_Click({ Invoke-FluentSwitchToCli })
 
         # ---- Share context menu -------------------------------------------------------------
+        # Every action works on all selected shares; with several, the labels say so.
         $ui.ShareMenu.Add_Opened({
-            $selectedCount = $ui.ShareList.SelectedItems.Count
-            $row = Get-FluentPrimaryRow
-            $single = ($selectedCount -eq 1)
-            $ui.CtxEdit.IsEnabled = $single
-            $ui.CtxToggleEnabled.IsEnabled = $single
-            $ui.CtxFavorite.IsEnabled = $single
-            $ui.CtxDelete.IsEnabled = ($selectedCount -gt 0)
+            $actions = Get-GuiSelectionActions -Rows @($ui.ShareList.SelectedItems)
+            $many = $actions.Count -gt 1
             $busy = Test-GuiBusy
-            $canConnect = $row -and $row.Enabled -and -not $row.IsConnected
-            $canDisconnect = $row -and $row.Enabled -and $row.IsConnected
-            $ui.CtxConnect.IsEnabled = [bool]$canConnect -and -not $busy
-            $ui.CtxDisconnect.IsEnabled = [bool]$canDisconnect -and -not $busy
-            if ($busy) { foreach ($item in @($ui.CtxEdit, $ui.CtxToggleEnabled, $ui.CtxFavorite, $ui.CtxDelete)) { $item.IsEnabled = $false } }
-            if ($row) {
-                $ui.CtxToggleEnabled.Header = if ($row.Enabled) { 'Disable' } else { 'Enable' }
-                $ui.CtxToggleEnabledIcon.Text = if ($row.Enabled) { [string][char]0xE769 } else { [string][char]0xE768 }
-                $ui.CtxFavorite.Header = if ($row.IsFavorite) { 'Remove from favorites' } else { 'Add to favorites' }
-                $ui.CtxFavoriteIcon.Text = if ($row.IsFavorite) { [string][char]0xE735 } else { [string][char]0xE734 }
-            }
+            $ui.CtxEdit.IsEnabled = $actions.Count -eq 1 -and -not $busy
+            $ui.CtxToggleEnabled.IsEnabled = $actions.Count -gt 0 -and -not $busy
+            $ui.CtxFavorite.IsEnabled = $actions.Count -gt 0 -and -not $busy
+            $ui.CtxDelete.IsEnabled = $actions.Count -gt 0 -and -not $busy
+            $ui.CtxConnect.IsEnabled = $actions.CanConnect -and -not $busy
+            $ui.CtxDisconnect.IsEnabled = $actions.CanDisconnect -and -not $busy
+            $suffix = if ($many) { " $($actions.Count) shares" } else { '' }
+            $ui.CtxConnect.Header = "Connect$suffix"
+            $ui.CtxDisconnect.Header = "Disconnect$suffix"
+            $ui.CtxDelete.Header = "Delete$suffix..."
+            $ui.CtxToggleEnabled.Header = "$(if ($actions.Enable) { 'Enable' } else { 'Disable' })$suffix"
+            $ui.CtxToggleEnabledIcon.Text = if ($actions.Enable) { [string][char]0xE768 } else { [string][char]0xE769 }
+            $ui.CtxFavorite.Header = if ($actions.Favorite) { "Add$suffix to favorites" } else { "Remove$suffix from favorites" }
+            $ui.CtxFavoriteIcon.Text = if ($actions.Favorite) { [string][char]0xE734 } else { [string][char]0xE735 }
         })
         $ui.CtxConnect.Add_Click({
-            $row = Get-FluentPrimaryRow
-            if (-not $row) { return }
-            Invoke-FluentCommand { Invoke-GuiConnectShare -ShareId $row.Id -OnStatus $guiStatus; Update-FluentShareList }
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -eq 0) { return }
+            Invoke-FluentCommand { Invoke-GuiConnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         })
         $ui.CtxDisconnect.Add_Click({
-            $row = Get-FluentPrimaryRow
-            if (-not $row) { return }
-            Invoke-FluentCommand { Invoke-GuiDisconnectShare -ShareId $row.Id -OnStatus $guiStatus; Update-FluentShareList }
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -eq 0) { return }
+            Invoke-FluentCommand { Invoke-GuiDisconnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         })
         $ui.CtxEdit.Add_Click({ Invoke-FluentEdit })
         $ui.CtxToggleEnabled.Add_Click({
-            $row = Get-FluentPrimaryRow
-            if (-not $row) { return }
-            Invoke-FluentCommand { Invoke-GuiToggleShareEnabled -ShareId $row.Id; Update-FluentShareList -Cached }
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -eq 0) { return }
+            $enable = (Get-GuiSelectionActions -Rows @($ui.ShareList.SelectedItems)).Enable
+            Invoke-FluentCommand {
+                $changed = Set-GuiSharesEnabled -ShareIds $ids -Enabled $enable
+                if ($ids.Count -gt 1) { Show-FluentStatus -Message "$(if ($enable) { 'Enabled' } else { 'Disabled' }) $changed share(s)" -DurationMs 2500 }
+                Update-FluentShareList -Cached
+            }
         })
         $ui.CtxFavorite.Add_Click({
-            $row = Get-FluentPrimaryRow
-            if (-not $row) { return }
-            Invoke-FluentCommand { Invoke-GuiToggleShareFavorite -ShareId $row.Id; Update-FluentShareList -Cached }
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -eq 0) { return }
+            $favorite = (Get-GuiSelectionActions -Rows @($ui.ShareList.SelectedItems)).Favorite
+            Invoke-FluentCommand { [void](Set-GuiSharesFavorite -ShareIds $ids -IsFavorite $favorite); Update-FluentShareList -Cached }
         })
         $ui.CtxDelete.Add_Click({ Invoke-FluentDelete })
 
@@ -813,11 +868,56 @@ function Show-FluentGUI {
             Update-FluentShareList -Cached
         })
 
+        # ---- Narrow windows (portrait screens) --------------------------------------------
+        # The widths the title, filters and command buttons need at full size, measured once.
+        $script:FluentNaturalWidth = $null
+        $updateLayout = {
+            if (-not $script:FluentNaturalWidth) {
+                $infinite = New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)
+                $widths = @{}
+                foreach ($part in @('TitlePanel', 'FilterPanel', 'CommandPanel', 'CommandRightPanel')) { $ui[$part].Measure($infinite); $widths[$part] = $ui[$part].DesiredSize.Width }
+                $script:FluentNaturalWidth = @{ Header = $widths.TitlePanel + $widths.FilterPanel + 24; Command = $widths.CommandPanel + $widths.CommandRightPanel + 16; CommandPanel = $widths.CommandPanel }
+            }
+            $width = $ui.HeaderGrid.ActualWidth
+            if ($width -le 0) { return }
+            # Filters below the title, the search box filling the line.
+            $stacked = $width -lt $script:FluentNaturalWidth.Header
+            [System.Windows.Controls.Grid]::SetRow($ui.FilterPanel, [int]$stacked)
+            [System.Windows.Controls.Grid]::SetColumn($ui.FilterPanel, $(if ($stacked) { 0 } else { 1 }))
+            [System.Windows.Controls.Grid]::SetColumnSpan($ui.FilterPanel, $(if ($stacked) { 2 } else { 1 }))
+            $ui.FilterPanel.Margin = if ($stacked) { New-Object System.Windows.Thickness(0, 12, 0, 0) } else { New-Object System.Windows.Thickness(0) }
+            $ui.SearchGrid.Width = if ($stacked) { [double]::NaN } else { 240 }
+            # Icon-only buttons; Add share keeps its text while it fits.
+            $compact = $ui.CommandGrid.ActualWidth -lt $script:FluentNaturalWidth.Command
+            foreach ($label in @($ui.ConnectAllLabel, $ui.DisconnectAllLabel, $ui.RefreshLabel, $ui.CredentialsLabel)) {
+                $label.Visibility = if ($compact) { 'Collapsed' } else { 'Visible' }
+                $label.Parent.Children[0].Margin = if ($compact) { New-Object System.Windows.Thickness(0) } else { New-Object System.Windows.Thickness(0, 0, 8, 0) }
+            }
+            $tight = $compact -and $ui.CommandGrid.ActualWidth -lt ($script:FluentNaturalWidth.CommandPanel * 0.6 + 120)
+            $ui.AddLabel.Visibility = if ($tight) { 'Collapsed' } else { 'Visible' }
+            $ui.AddLabel.Parent.Children[0].Margin = if ($tight) { New-Object System.Windows.Thickness(0) } else { New-Object System.Windows.Thickness(0, 0, 8, 0) }
+        }
+        $window.Add_SizeChanged({ & $updateLayout })
+        # Open no larger than the screen it opens on (portrait screens, high scaling).
+        $window.Add_Loaded({
+            Set-FluentWindowFit -Window $window
+            & $updateLayout
+        })
+
         # Path column fills the remaining width.
+        # In a narrow window the Category column is hidden (the category filter stays) and the
+        # other columns get narrower, so the list fits without scrolling sideways.
         $ui.ShareList.Add_SizeChanged({
+            $columns = $ui.ShareList.View.Columns
+            $available = $ui.ShareList.ActualWidth - 40
+            $narrow = $available -lt 700
+            $columns[0].Width = if ($narrow) { 136 } else { 160 }
+            $columns[2].Width = if ($narrow) { 64 } else { 80 }
+            $columns[3].Width = if ($narrow) { 0 } else { 130 }
+            $columns[1].Width = if ($narrow) { [Math]::Max(110, [Math]::Floor(($available - 200) * 0.45)) } else { 210 }
             $fixed = 0
-            foreach ($gridColumn in $ui.ShareList.View.Columns) { if ($gridColumn -ne $ui.PathColumn) { $fixed += $gridColumn.ActualWidth } }
-            $ui.PathColumn.Width = [Math]::Max(160, $ui.ShareList.ActualWidth - $fixed - 40)
+            foreach ($gridColumn in $columns) { if ($gridColumn -ne $ui.PathColumn) { $fixed += $gridColumn.Width } }
+            $ui.PathColumn.Width = [Math]::Max(80, $available - $fixed)
         })
 
         # ---- Keyboard ---------------------------------------------------------------------

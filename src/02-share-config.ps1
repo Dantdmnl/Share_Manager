@@ -47,8 +47,14 @@ function Import-AllShares {
     #>
     if (Test-Path $sharesPath) {
         try {
-            $json = Get-Content -Path $sharesPath -Raw
-            $config = ConvertFrom-Json $json
+            # Another program (antivirus, a sync client) can hold the file for a moment.
+            $json = $null
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try { $json = Get-Content -LiteralPath $sharesPath -Raw -ErrorAction Stop; break }
+                catch { if ($attempt -eq 3) { throw }; Start-Sleep -Milliseconds 200 }
+            }
+            $config = ConvertFrom-Json $json -ErrorAction Stop
+            if ($null -eq $config) { throw 'The configuration file is empty.' }
             
             # Ensure Shares is an array
             if (-not $config.PSObject.Properties['Shares']) {
@@ -171,11 +177,53 @@ function Import-AllShares {
         }
         catch {
             Write-ActionLog -Message "Failed to import shares config: $_" -Level ERROR -Category 'Config' -Data @{ error = ("$_") }
+            Save-UnreadableConfigCopy
             return (New-DefaultSharesConfig)
         }
     }
     
     return (New-DefaultSharesConfig)
+}
+
+function Save-UnreadableConfigCopy {
+    <# .SYNOPSIS
+        Keeps a shares.json that cannot be read, so the next save does not replace it with an empty
+        configuration: renames it to shares.json.unreadable-<time>. If that fails too, saving stays
+        blocked while the file is there. Show-ConfigRecoveryNotice tells the user.
+    #>
+    $folder = Split-Path -Parent $sharesPath
+    $copyName = 'shares.json.unreadable-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+    for ($n = 2; Test-Path -LiteralPath (Join-Path $folder $copyName); $n++) {
+        $copyName = 'shares.json.unreadable-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + "-$n"
+    }
+    try {
+        Move-Item -LiteralPath $sharesPath -Destination (Join-Path $folder $copyName) -ErrorAction Stop
+        $script:ConfigRecoveryCopy = $copyName
+        $script:ConfigWriteBlocked = $false
+        Write-ActionLog -Message "Kept the unreadable configuration as $copyName" -Level ERROR -Category 'Config'
+    } catch {
+        $script:ConfigWriteBlocked = $true
+        Write-ActionLog -Message "Could not set the unreadable configuration aside; saving is blocked: $_" -Level ERROR -Category 'Config'
+    }
+}
+
+function Show-ConfigRecoveryNotice {
+    <# .SYNOPSIS
+        Tells the user once that shares.json could not be read and where it was kept.
+    #>
+    if (-not $script:ConfigRecoveryCopy -and -not $script:ConfigWriteBlocked) { return }
+    if ($script:ConfigRecoveryNoticeShown) { return }
+    $script:ConfigRecoveryNoticeShown = $true
+    $message = if ($script:ConfigRecoveryCopy) {
+        "Share Manager could not read its configuration (shares.json), so it starts without shares. Your file is kept as $($script:ConfigRecoveryCopy) in the data folder.`n`nTo get your shares back, restore a backup (Backup & Restore), or repair that file and rename it to shares.json while Share Manager is closed."
+    } else {
+        "Share Manager could not read its configuration (shares.json). Another program may be using it. Changes are not saved until Share Manager can read it again; close Share Manager and try again."
+    }
+    Write-Host ''
+    Write-Host $message -ForegroundColor Yellow
+    if ($UseGUI -or ((Get-Command Test-GuiAvailability -ErrorAction SilentlyContinue) -and (Test-GuiAvailability).Available)) {
+        try { [void](Show-GuiMessage -Message $message -Title 'Share Manager' -Buttons 'OK' -Icon 'Warning') } catch { }
+    }
 }
 
 # ================================================================================
@@ -399,6 +447,10 @@ function Save-AllShares {
         [PSCustomObject]$Config
     )
     
+    if ($script:ConfigWriteBlocked -and (Test-Path -LiteralPath $sharesPath)) {
+        Write-ActionLog -Message 'Save refused: the configuration on disk could not be read and is kept unchanged' -Level WARN -Category 'Config'
+        return $false
+    }
     try {
         $newJson = $Config | ConvertTo-Json -Depth 10
         $existing = if (Test-Path $sharesPath) { Get-Content -Path $sharesPath -Raw -ErrorAction SilentlyContinue } else { $null }
@@ -535,10 +587,11 @@ function Update-ShareConfiguration {
         return $false
     }
 
-    # If drive letter is changing, ensure no conflict with other enabled shares
+    # If the drive letter is changing, it must not belong to another share, enabled or not: as when
+    # adding a share, so enabling that share later cannot put two shares on one letter.
     $oldDriveLetter = $share.DriveLetter
     if ($DriveLetter -and $DriveLetter -ne $share.DriveLetter) {
-        $conflict = $config.Shares | Where-Object { $_.Id -ne $ShareId -and $_.Enabled -and $_.DriveLetter -eq $DriveLetter }
+        $conflict = $config.Shares | Where-Object { $_.Id -ne $ShareId -and $_.DriveLetter -eq $DriveLetter } | Select-Object -First 1
         if ($conflict) {
             if ($UseGUI) {
                 [void](Show-GuiMessage -Message ("Drive letter $DriveLetter is already assigned to share '$($conflict.Name)'.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')

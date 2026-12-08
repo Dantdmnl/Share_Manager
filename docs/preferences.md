@@ -26,7 +26,7 @@ names: **Reconnect at sign-in**, **Reconnect dropped drives**, **Replace an exis
 | Option | What it does |
 | --- | --- |
 | Startup mode | **CLI**, **GUI**, or **Prompt** to ask each time (**Ask each time** in the CLI). |
-| Desktop shortcut | Creates a `Share Manager` shortcut on your desktop. The button shows what is needed: **Create**, **Update** when the script has moved, **Use this copy** when the shortcut opens another copy, or **Remove**. The CLI shows the state instead, such as **Another copy** with the copy it opens, and what key `8` does. The shortcut uses PowerShell 7.5+ when it is installed, otherwise Windows PowerShell; after removing PowerShell 7, choose **Update**. |
+| Desktop shortcut | Creates a `Share Manager` shortcut on your desktop. The button shows what is needed: **Create**, **Update** when the script has moved, **Use this copy** when the shortcut opens another copy, or **Remove**. The CLI shows the state instead, such as **Another copy** with the copy it opens, and what key `8` does. The shortcut uses PowerShell 7.5+ when it is installed, otherwise Windows PowerShell; after removing PowerShell 7, choose **Update**. On Windows 10 version 2004 and later it starts without a terminal window; with **Start in** set to CLI or **Ask each time**, Share Manager opens one itself. Shortcuts made by earlier versions are updated when the GUI opens. |
 
 ## Theme
 
