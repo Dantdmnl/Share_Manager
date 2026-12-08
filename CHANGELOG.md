@@ -6,6 +6,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [2.7.2] - 2026-12-08
+
 ### Added
 - A link to the online documentation: **Documentation** in the **More options** menu of the Windows 11 style, **Open Docs** and **Help > Documentation** in the standard look, and `O` (or `docs`) in the CLI.
 

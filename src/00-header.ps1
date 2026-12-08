@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.7.1
+    2.7.2
 
 .NOTES
     - No administrator permissions required
@@ -71,7 +71,7 @@ param(
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.7.1'
+$version        = '2.7.2'
 $author         = 'Dantdmnl'
 $script:DocumentationUrl = 'https://dantdmnl.github.io/Share_Manager/'
 $script:ApplicationPath = $PSCommandPath
