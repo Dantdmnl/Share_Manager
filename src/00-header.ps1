@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.7.2
+    2.8.0
 
 .NOTES
     - No administrator permissions required
@@ -71,7 +71,7 @@ param(
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.7.2'
+$version        = '2.8.0'
 $author         = 'Dantdmnl'
 $script:DocumentationUrl = 'https://dantdmnl.github.io/Share_Manager/'
 $script:ApplicationPath = $PSCommandPath
@@ -83,6 +83,7 @@ $script:LOG_ROTATION_DAYS = 30
 $script:LOG_ROTATION_SIZE_MB = 5
 $script:CONNECTION_RETRY_BACKOFF_BASE = 2  # Exponential backoff base (2^n seconds)
 $script:CONNECTION_HISTORY_MAX = 100  # Maximum connection history entries
+$script:FLUENT_DISABLED_OPACITY = 0.4  # How faded unavailable buttons, options and icons look in the Windows 11 style
 $script:KEEP_CONNECTED_INTERVAL_SECONDS = 120  # "Reconnect dropped drives" check while the GUI is open
 
 $baseFolder     = Join-Path $env:APPDATA "Share_Manager"

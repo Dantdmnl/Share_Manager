@@ -676,6 +676,32 @@ function Set-GuiSharesFavorite {
     return $changed
 }
 
+function Test-GuiCredentialSaved {
+    <# .SYNOPSIS
+        Whether there is at least one saved credential, so there is something to export.
+    #>
+    return @((Import-CredentialStore).Entries | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Username) }).Count -gt 0
+}
+
+function Get-GuiCommandState {
+    <# .SYNOPSIS
+        Which commands of the main window can be used now, for its buttons and menus. Rows are all
+        shares (Enabled, IsConnected and, while it is being checked, State = Checking), not only the
+        ones the filters show, because Connect all and Disconnect all work on all of them. Pure.
+    #>
+    param([object[]]$Rows = @(), [bool]$Busy, [bool]$HasCredentials)
+    $rows = @($Rows | Where-Object { $_ })
+    # Until every state is known, Connect all and Disconnect all would only flicker.
+    $settled = -not $Busy -and @($rows | Where-Object { $_.State -eq 'Checking' }).Count -eq 0
+    return [PSCustomObject]@{
+        # Everything that waits until running work is done: add, refresh, credentials, preferences...
+        Change = -not $Busy
+        ConnectAll = $settled -and @($rows | Where-Object { $_.Enabled -and -not $_.IsConnected }).Count -gt 0
+        DisconnectAll = $settled -and @($rows | Where-Object { $_.IsConnected }).Count -gt 0
+        ExportCredentials = -not $Busy -and $HasCredentials
+    }
+}
+
 function Get-GuiSelectionActions {
     <# .SYNOPSIS
         What the share menu offers for a selection of rows (Id, Enabled, IsConnected, IsFavorite):

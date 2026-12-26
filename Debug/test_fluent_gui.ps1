@@ -122,6 +122,28 @@ try {
         $w.FindName('CtxOpen').RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
         Assert-That ($script:Opened -eq 'N:\') 'Open in Explorer opens the drive'
 
+        # What cannot be used is unavailable and looks it: buttons, menu items and their icons.
+        $more = $w.FindName('MoreButton').ContextMenu
+        $opened = { param($target) $target.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.ContextMenu]::OpenedEvent))) }
+        & $opened $more
+        Assert-That (-not $w.FindName('MoreExportCredentials').IsEnabled -and $w.FindName('MoreImportMerge').IsEnabled) 'Export credentials is unavailable while none are saved'
+        $script:GuiBulkOperationInProgress = $true; Update-GuiBusyState; & $opened $menu
+        $waiting = 'AddButton', 'RefreshButton', 'ConnectAllButton', 'DisconnectAllButton', 'CredentialsButton', 'MoreCredentialCenter', 'MorePreferences',
+            'MoreBackup', 'MoreUpdates', 'MoreSwitchCli', 'CtxConnect', 'CtxOpen', 'CtxEdit', 'CtxDelete'
+        $wrong = @($waiting | Where-Object {
+            $e = $w.FindName($_); $shown = if ($e -is [System.Windows.Controls.MenuItem]) { $e.Icon } else { $e }
+            $e.IsEnabled -or $shown.Opacity -ge 1
+        })
+        Assert-That ($wrong.Count -eq 0) "While work runs, commands that wait are unavailable and faded$(if ($wrong) { ": not $($wrong -join ', ')" })"
+        Assert-That ($w.FindName('CtxCopyPath').IsEnabled -and $w.FindName('MoreLogText').IsEnabled -and $w.FindName('MoreAbout').Icon.Opacity -eq 1) 'While work runs, copy path, logs and about stay available'
+        Assert-That ([string]$w.FindName('AddLabel').Foreground -eq [string]$w.FindName('ConnectAllLabel').Foreground) 'The unavailable accent button is as readable as the others'
+        $script:GuiBulkOperationInProgress = $false; Update-GuiBusyState; & $opened $menu
+        $wrong = @($waiting | Where-Object {
+            $e = $w.FindName($_); $shown = if ($e -is [System.Windows.Controls.MenuItem]) { $e.Icon } else { $e }
+            $e.IsEnabled -ne ($shown.Opacity -eq 1) -or ($_ -ne 'CtxConnect' -and -not $e.IsEnabled)
+        })
+        Assert-That ($wrong.Count -eq 0) "Afterwards they are available again$(if ($wrong) { ": not $($wrong -join ', ')" })"
+
         $search = $w.FindName('SearchBox')
         $list.SelectedItem = @($list.Items | Where-Object { $_.Name -eq 'Old archive' })[0]
         [void]$search.Focus()

@@ -694,16 +694,19 @@ public class ListViewItemComparer : IComparer {
     }
 
     # While network work runs in the background the window stays usable; share commands wait.
-    function Set-WinFormsBusyState {
-        param([bool]$Busy)
-        foreach ($control in @($btnRefresh, $btnAdd)) {
-            if ($control) { $control.Enabled = -not $Busy }
-        }
-        if ($btnConnectAll) { $btnConnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasDisconnected }
-        if ($btnDisconnectAll) { $btnDisconnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasConnected }
-        $form.Cursor = if ($Busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
+    function Update-WinFormsCommandState {
+        $busy = Test-GuiBusy
+        $can = Get-GuiCommandState -Rows $script:WinFormsShareRows -Busy $busy -HasCredentials (Test-GuiCredentialSaved)
+        foreach ($item in @($btnAdd, $btnRefresh, $btnCredentials, $btnSettings, $btnCLI, $miFileSwitchCli, $miShareAdd, $miShareRefresh,
+                $miOpenCredCenter, $miImportMerge, $miImportReplace, $miCredCenter, $miCredBackup, $miCredImportMerge, $miCredImportReplace,
+                $miToolsPreferences, $miToolsBackup, $miHelpUpdates)) { $item.Enabled = $can.Change }
+        foreach ($item in @($btnConnectAll, $miShareConnectAll)) { $item.Enabled = $can.ConnectAll }
+        foreach ($item in @($btnDisconnectAll, $miShareDisconnectAll)) { $item.Enabled = $can.DisconnectAll }
+        foreach ($item in @($miExportCreds, $miCredExport)) { $item.Enabled = $can.ExportCredentials }
+        Update-SelectedShareActions
+        $form.Cursor = if ($busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
     }
-    $script:GuiBusyChanged = { param([bool]$Busy) Set-WinFormsBusyState -Busy $Busy }
+    $script:GuiBusyChanged = { param([bool]$Busy) $null = $Busy; Update-WinFormsCommandState }
     $script:WinFormsCommandRunning = $false
     function Invoke-WinFormsCommand {
         param([Parameter(Mandatory = $true)][scriptblock]$Action)
@@ -955,6 +958,10 @@ public class ListViewItemComparer : IComparer {
     $miCredImportReplace.Add_Click({ & $invokeCredentialImport $false })
     $menuCreds.DropDownItems.Add($miCredImportReplace) | Out-Null
 
+    # Credentials can be saved or removed without the share list changing.
+    $menuCreds.Add_DropDownOpening({ Update-WinFormsCommandState })
+    $credMenu.Add_Opening({ Update-WinFormsCommandState })
+
     # Tools menu
     $menuTools = New-Object System.Windows.Forms.ToolStripMenuItem("&Tools")
 
@@ -1007,20 +1014,21 @@ public class ListViewItemComparer : IComparer {
     function Update-SelectedShareActions {
         $actions = Get-GuiSelectionActions -Rows (& $getSelectedRows)
         $hasSelection = $actions.Count -gt 0
+        $ready = -not (Test-GuiBusy)
         $suffix = if ($actions.Count -gt 1) { " $($actions.Count) Shares" } else { '' }
 
-        $menuEdit.Enabled = $actions.Count -eq 1
-        $miShareEdit.Enabled = $actions.Count -eq 1
-        $menuDelete.Enabled = $hasSelection
-        $miShareDelete.Enabled = $hasSelection
-        $menuToggle.Enabled = $hasSelection
-        $menuFavorite.Enabled = $hasSelection
-        $menuConnect.Enabled = $actions.CanConnect
-        $miShareConnect.Enabled = $actions.CanConnect
-        $menuDisconnect.Enabled = $actions.CanDisconnect
-        $miShareDisconnect.Enabled = $actions.CanDisconnect
-        $menuOpen.Enabled = $actions.CanOpen
-        $miShareOpen.Enabled = $actions.CanOpen
+        $menuEdit.Enabled = $ready -and $actions.Count -eq 1
+        $miShareEdit.Enabled = $ready -and $actions.Count -eq 1
+        $menuDelete.Enabled = $ready -and $hasSelection
+        $miShareDelete.Enabled = $ready -and $hasSelection
+        $menuToggle.Enabled = $ready -and $hasSelection
+        $menuFavorite.Enabled = $ready -and $hasSelection
+        $menuConnect.Enabled = $ready -and $actions.CanConnect
+        $miShareConnect.Enabled = $ready -and $actions.CanConnect
+        $menuDisconnect.Enabled = $ready -and $actions.CanDisconnect
+        $miShareDisconnect.Enabled = $ready -and $actions.CanDisconnect
+        $menuOpen.Enabled = $ready -and $actions.CanOpen
+        $miShareOpen.Enabled = $ready -and $actions.CanOpen
         $menuCopyPath.Enabled = $hasSelection
         $miShareCopyPath.Enabled = $hasSelection
         $menuCopyPath.Text = if ($actions.Count -gt 1) { "Copy $($actions.Count) Paths" } else { 'Copy Path' }
@@ -1256,29 +1264,14 @@ public class ListViewItemComparer : IComparer {
         }
         $statusBar.Tag = $statusBar.Text
         
-        # Update button states based on share status
-        $hasDisconnected = ($total - $connectedCount) -gt 0
-        $hasConnected = $connectedCount -gt 0
-        $script:WinFormsHasDisconnected = $hasDisconnected
-        $script:WinFormsHasConnected = $hasConnected
-        
-        # Enable Connect All only if there are disconnected shares
-        $btnConnectAll.Enabled = ($hasDisconnected -and -not (Test-GuiBusy))
-        if (-not $hasDisconnected) {
-            $btnConnectAll.ForeColor = [System.Drawing.Color]::Gray
-        } else {
-            $btnConnectAll.ForeColor = [System.Drawing.Color]::Black
-        }
-        
-        # Enable Disconnect All only if there are connected shares
-        $btnDisconnectAll.Enabled = ($hasConnected -and -not (Test-GuiBusy))
-        if (-not $hasConnected) {
-            $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Gray
-        } else {
-            $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Black
-        }
-        
-        Update-SelectedShareActions
+        # Connect All and Disconnect All work on every share, also the ones the filters hide.
+        # Until the first check, right after the window opens, no state is known.
+        $state = if ($script:WinFormsConnectionStates.Count -eq 0) { 'Checking' } else { 'Known' }
+        $script:WinFormsShareRows = @($allShares | ForEach-Object {
+            [PSCustomObject]@{ Enabled = [bool]$_.Enabled; IsConnected = [bool]$script:WinFormsConnectionStates[[string]$_.DriveLetter]; State = $state }
+        })
+        $miShareResetFilters.Enabled = $activeFilters.Count -gt 0
+        Update-WinFormsCommandState
     }
     
     # Selection changed event to update context menu

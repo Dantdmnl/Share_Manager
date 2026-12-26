@@ -31,7 +31,7 @@ function Show-FluentWindowDialog {
     } else {
         $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
     }
-    $Window.Add_Loaded({ param($loadedWindow) Set-FluentWindowFit -Window $loadedWindow })
+    $Window.Add_Loaded({ param($loadedWindow) Set-FluentWindowFit -Window $loadedWindow; Set-FluentDisabledLook -Root $loadedWindow })
     return $Window.ShowDialog()
 }
 
@@ -590,8 +590,13 @@ function Show-FluentPreferencesForm {
     if ($c.ThemeBox) {
         $c.ThemeBox.SelectedIndex = if ($prefs.Theme -eq 'Modern') { 0 } else { 1 }
         $c.FluentBox.IsChecked = $prefs.FluentStyle
-        $c.FluentBox.IsEnabled = $prefs.Theme -eq 'Modern'
-        $c.ThemeBox.Add_SelectionChanged({ $c.FluentBox.IsEnabled = ([string]$c.ThemeBox.SelectedItem.Tag -eq 'Modern'); & $showFluentChoice })
+        # The Windows 11 style is part of Modern; with Classic the whole row is unavailable.
+        $showFluentRow = {
+            $c.FluentBox.IsEnabled = [string]$c.ThemeBox.SelectedItem.Tag -eq 'Modern'
+            $c.FluentBox.Parent.Parent.Children[0].Opacity = if ($c.FluentBox.IsEnabled) { 1.0 } else { $script:FLUENT_DISABLED_OPACITY }
+        }
+        & $showFluentRow
+        $c.ThemeBox.Add_SelectionChanged({ & $showFluentRow; & $showFluentChoice })
         $c.FluentBox.Add_Click({ & $showFluentChoice })
         $requirement = Get-FluentRequirement
         $pwsh = $null
@@ -1051,6 +1056,7 @@ function Show-FluentCredentialCenter {
         $unused = @($all | Where-Object { $_.ShareCount -eq 0 }).Count
         $c.SummaryText.Text = "$($all.Count) saved credential(s)" + $(if ($unused) { ", $unused unused" } else { '' })
         $c.UnusedButton.IsEnabled = ($unused -gt 0)
+        $c.ExportButton.IsEnabled = ($all.Count -gt 0)
         Update-FluentCredentialSelection
     }
 

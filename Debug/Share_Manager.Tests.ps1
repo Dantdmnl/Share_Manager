@@ -106,6 +106,10 @@ finally {
         }
     }
 
+    # A real message box would wait for a click. A test that causes one fails instead, unless it has
+    # its own stand-in.
+    Mock Show-GuiMessage { throw "A test opened a real message box: $Message" }
+
     Context "ConvertTo-SafeBoolean" {
         It "parses common true values" {
             (ConvertTo-SafeBoolean -Value 'true' -Default $false) | Should Be $true
@@ -725,6 +729,41 @@ finally {
             (Get-GuiSelectionActions -Rows $rows[1]).CanOpen | Should Be $false
             $none = Get-GuiSelectionActions -Rows @()
             ($none.CanConnect -or $none.CanDisconnect -or $none.Enable) | Should Be $false
+        }
+    }
+
+    Context "GUI commands that are available" {
+        It "Offers Connect all and Disconnect all only when they would do something" {
+            $on = [PSCustomObject]@{ Enabled = $true; IsConnected = $true }
+            $off = [PSCustomObject]@{ Enabled = $true; IsConnected = $false }
+            $disabled = [PSCustomObject]@{ Enabled = $false; IsConnected = $false }
+            $mixed = Get-GuiCommandState -Rows @($on, $off, $disabled)
+            ($mixed.ConnectAll -and $mixed.DisconnectAll -and $mixed.Change) | Should Be $true
+            $connected = Get-GuiCommandState -Rows @($on, $disabled)
+            $connected.ConnectAll | Should Be $false
+            $connected.DisconnectAll | Should Be $true
+            $none = Get-GuiCommandState -Rows @()
+            ($none.ConnectAll -or $none.DisconnectAll) | Should Be $false
+            $none.Change | Should Be $true
+        }
+
+        It "Offers nothing that changes shares while work runs, and no bulk action while states are unknown" {
+            $rows = @([PSCustomObject]@{ Enabled = $true; IsConnected = $true; State = 'Connected' },
+                [PSCustomObject]@{ Enabled = $true; IsConnected = $false; State = 'Checking' })
+            $checking = Get-GuiCommandState -Rows $rows -HasCredentials $true
+            ($checking.ConnectAll -or $checking.DisconnectAll) | Should Be $false
+            ($checking.Change -and $checking.ExportCredentials) | Should Be $true
+            $rows[1].State = 'Disconnected'
+            $busy = Get-GuiCommandState -Rows $rows -Busy $true -HasCredentials $true
+            ($busy.Change -or $busy.ConnectAll -or $busy.DisconnectAll -or $busy.ExportCredentials) | Should Be $false
+        }
+
+        It "Offers the credential export only when a credential is saved" {
+            Mock Import-CredentialStore { return [PSCustomObject]@{ Entries = @() } }
+            Test-GuiCredentialSaved | Should Be $false
+            (Get-GuiCommandState -HasCredentials $false).ExportCredentials | Should Be $false
+            Mock Import-CredentialStore { return [PSCustomObject]@{ Entries = @([PSCustomObject]@{ Username = 'user' }) } }
+            Test-GuiCredentialSaved | Should Be $true
         }
     }
 
@@ -3324,6 +3363,7 @@ finally {
             Mock Write-Host { }
         }
         It "refuses to move a share to the letter of a disabled share" {
+            Mock Show-GuiMessage { return 'OK' }
             (Update-ShareConfiguration -ShareId $script:ActiveShare.Id -Name 'Active' -SharePath '\\srv\active' -DriveLetter 'Q' -Username 'user' -Enabled $true) | Should Be $false
             (Get-ShareConfiguration -ShareId $script:ActiveShare.Id).DriveLetter | Should Be 'P'
         }

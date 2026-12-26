@@ -1969,6 +1969,9 @@ function Show-CredentialsDialog {
         }
         $filtered = $listView.Items.Count
         $assignedUsernames = @($usageMap.Keys).Count
+        $unused = @($store.Entries | Where-Object { $_.Username -and $_.Username.Trim().Length -gt 0 -and -not $usageMap.ContainsKey(([string]$_.Username).ToLowerInvariant()) }).Count
+        $btnRemoveUnused.Enabled = $unused -gt 0
+        $btnExportCreds.Enabled = $totalStored -gt 0
         $lblSummary.Text = "Showing $filtered of $totalStored credentials | Usernames referenced by shares: $assignedUsernames"
 
         Update-CredentialActionState

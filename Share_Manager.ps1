@@ -46,7 +46,7 @@
     With CleanupData, delete preview-eligible archives and updater backups. Other files are preserved.
 
 .VERSION
-    2.7.2
+    2.8.0
 
 .NOTES
     - No administrator permissions required
@@ -71,7 +71,7 @@ param(
 
 #region Global Variables (Version, Paths, Defaults)
 
-$version        = '2.7.2'
+$version        = '2.8.0'
 $author         = 'Dantdmnl'
 $script:DocumentationUrl = 'https://dantdmnl.github.io/Share_Manager/'
 $script:ApplicationPath = $PSCommandPath
@@ -83,6 +83,7 @@ $script:LOG_ROTATION_DAYS = 30
 $script:LOG_ROTATION_SIZE_MB = 5
 $script:CONNECTION_RETRY_BACKOFF_BASE = 2  # Exponential backoff base (2^n seconds)
 $script:CONNECTION_HISTORY_MAX = 100  # Maximum connection history entries
+$script:FLUENT_DISABLED_OPACITY = 0.4  # How faded unavailable buttons, options and icons look in the Windows 11 style
 $script:KEEP_CONNECTED_INTERVAL_SECONDS = 120  # "Reconnect dropped drives" check while the GUI is open
 
 $baseFolder     = Join-Path $env:APPDATA "Share_Manager"
@@ -10652,6 +10653,9 @@ function Show-CredentialsDialog {
         }
         $filtered = $listView.Items.Count
         $assignedUsernames = @($usageMap.Keys).Count
+        $unused = @($store.Entries | Where-Object { $_.Username -and $_.Username.Trim().Length -gt 0 -and -not $usageMap.ContainsKey(([string]$_.Username).ToLowerInvariant()) }).Count
+        $btnRemoveUnused.Enabled = $unused -gt 0
+        $btnExportCreds.Enabled = $totalStored -gt 0
         $lblSummary.Text = "Showing $filtered of $totalStored credentials | Usernames referenced by shares: $assignedUsernames"
 
         Update-CredentialActionState
@@ -11792,6 +11796,32 @@ function Set-GuiSharesFavorite {
     return $changed
 }
 
+function Test-GuiCredentialSaved {
+    <# .SYNOPSIS
+        Whether there is at least one saved credential, so there is something to export.
+    #>
+    return @((Import-CredentialStore).Entries | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Username) }).Count -gt 0
+}
+
+function Get-GuiCommandState {
+    <# .SYNOPSIS
+        Which commands of the main window can be used now, for its buttons and menus. Rows are all
+        shares (Enabled, IsConnected and, while it is being checked, State = Checking), not only the
+        ones the filters show, because Connect all and Disconnect all work on all of them. Pure.
+    #>
+    param([object[]]$Rows = @(), [bool]$Busy, [bool]$HasCredentials)
+    $rows = @($Rows | Where-Object { $_ })
+    # Until every state is known, Connect all and Disconnect all would only flicker.
+    $settled = -not $Busy -and @($rows | Where-Object { $_.State -eq 'Checking' }).Count -eq 0
+    return [PSCustomObject]@{
+        # Everything that waits until running work is done: add, refresh, credentials, preferences...
+        Change = -not $Busy
+        ConnectAll = $settled -and @($rows | Where-Object { $_.Enabled -and -not $_.IsConnected }).Count -gt 0
+        DisconnectAll = $settled -and @($rows | Where-Object { $_.IsConnected }).Count -gt 0
+        ExportCredentials = -not $Busy -and $HasCredentials
+    }
+}
+
 function Get-GuiSelectionActions {
     <# .SYNOPSIS
         What the share menu offers for a selection of rows (Id, Enabled, IsConnected, IsFavorite):
@@ -12158,6 +12188,41 @@ function Show-FluentShortcuts {
 
 
 
+function Set-FluentDisabledLook {
+    <# .SYNOPSIS
+        Makes unavailable buttons, check boxes and menu items clearly faded, also when they become
+        unavailable later. The Windows 11 theme only dims their text a little, and icons keep their
+        color. Call it when the window is loaded.
+    #>
+    param([Parameter(Mandatory = $true)][System.Windows.DependencyObject]$Root)
+    $fade = {
+        param($item)
+        # The theme already dims the text of a menu item; only its icon needs it.
+        $target = if ($item -is [System.Windows.Controls.MenuItem]) { $item.Icon -as [System.Windows.UIElement] } else { $item }
+        if ($target) { $target.Opacity = if ($item.IsEnabled) { 1.0 } else { $script:FLUENT_DISABLED_OPACITY } }
+        # An unavailable accent button turns gray, but an icon and label in it keep the text color meant
+        # for the accent color, unreadable on gray. Other buttons use this text color already.
+        if ($item -is [System.Windows.Controls.Button] -and $item.Content -is [System.Windows.FrameworkElement]) {
+            $textColor = [System.Windows.Documents.TextElement]::ForegroundProperty
+            if ($item.IsEnabled) { $item.Content.ClearValue($textColor) } else { $item.Content.SetResourceReference($textColor, 'TextFillColorPrimaryBrush') }
+        }
+    }
+    $pending = New-Object System.Collections.Stack
+    $pending.Push($Root)
+    while ($pending.Count -gt 0) {
+        $node = $pending.Pop()
+        if ($node -is [System.Windows.Controls.Primitives.ButtonBase] -or $node -is [System.Windows.Controls.MenuItem]) {
+            & $fade $node
+            $node.Add_IsEnabledChanged($fade)
+        }
+        # A context menu is not a child of the control it belongs to.
+        if ($node -is [System.Windows.FrameworkElement] -and $node.ContextMenu) { $pending.Push($node.ContextMenu) }
+        foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
+            if ($child -is [System.Windows.DependencyObject]) { $pending.Push($child) }
+        }
+    }
+}
+
 function Set-FluentWindowFit {
     <# .SYNOPSIS
         Keeps a window inside the work area of its screen: no wider or taller than the screen (a
@@ -12281,7 +12346,7 @@ function Show-FluentGUI {
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8D7;"/></MenuItem.Icon>
               </MenuItem>
               <MenuItem x:Name="MoreCredentialBackups" Header="Credential backups"/>
-              <MenuItem Header="Import or export credentials">
+              <MenuItem x:Name="MoreCredentialTransfer" Header="Import or export credentials">
                 <MenuItem x:Name="MoreExportCredentials" Header="Export credentials backup..."/>
                 <MenuItem x:Name="MoreImportMerge" Header="Import and merge..."/>
                 <MenuItem x:Name="MoreImportReplace" Header="Import and replace..."/>
@@ -12461,7 +12526,7 @@ function Show-FluentGUI {
                 'ConnectAllButton', 'DisconnectAllButton', 'RefreshButton', 'CredentialsButton', 'MoreButton', 'ShareList',
                 'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxOpen', 'CtxCopyPath', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
                 'CtxFavoriteIcon', 'CtxDelete', 'PathColumn', 'EmptyState', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody', 'EmptyAction',
-                'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreExportCredentials',
+                'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreCredentialTransfer', 'MoreExportCredentials',
                 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreLogText', 'MoreLogEvents',
                 'MoreLogFolder', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates', 'MoreAbout', 'MoreSwitchCli', 'HeaderGrid', 'TitlePanel',
                 'FilterPanel', 'SearchGrid', 'FavoritesLabel', 'CommandGrid', 'CommandPanel', 'CommandRightPanel', 'AddLabel',
@@ -12501,16 +12566,16 @@ function Show-FluentGUI {
         # (scroll, search, filter, sort); commands that change shares wait until it finishes.
         function Update-FluentCommandState {
             $busy = Test-GuiBusy
-            $enabledRows = @($script:FluentRows | Where-Object { $_.Enabled })
-            $connected = @($script:FluentRows | Where-Object { $_.IsConnected }).Count
-            # Until every state is known, Connect all / Disconnect all would only flicker.
-            $settled = -not $busy -and -not @($script:FluentRows | Where-Object { $_.State -eq 'Checking' }).Count
-            $ui.AddButton.IsEnabled = -not $busy
-            $ui.RefreshButton.IsEnabled = -not $busy
-            $ui.CredentialsButton.IsEnabled = -not $busy
-            $ui.ConnectAllButton.IsEnabled = $settled -and [bool](@($enabledRows | Where-Object { -not $_.IsConnected }).Count)
-            $ui.DisconnectAllButton.IsEnabled = $settled -and ($connected -gt 0)
-            $ui.EmptyAction.IsEnabled = -not $busy
+            $can = Get-GuiCommandState -Rows $script:FluentRows -Busy $busy -HasCredentials (Test-GuiCredentialSaved)
+            foreach ($name in 'AddButton', 'RefreshButton', 'CredentialsButton', 'EmptyAction', 'MoreCredentialCenter', 'MoreCredentialBackups',
+                    'MoreCredentialTransfer', 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreUpdates', 'MoreSwitchCli') {
+                $ui[$name].IsEnabled = $can.Change
+            }
+            $ui.ConnectAllButton.IsEnabled = $can.ConnectAll
+            $ui.DisconnectAllButton.IsEnabled = $can.DisconnectAll
+            $ui.MoreExportCredentials.IsEnabled = $can.ExportCredentials
+            # A reconnect in the background can start while the share menu is open.
+            if ($ui.ShareMenu.IsOpen) { Update-FluentShareMenu }
             $ui.BusyBar.Visibility = if ($busy) { 'Visible' } else { 'Collapsed' }
             [System.Windows.Input.Mouse]::OverrideCursor = if ($busy) { [System.Windows.Input.Cursors]::AppStarting } else { $null }
         }
@@ -12707,6 +12772,8 @@ function Show-FluentGUI {
             $menu.Placement = [System.Windows.Controls.Primitives.PlacementMode]::Bottom
             $menu.IsOpen = $true
         })
+        # Credentials can be saved or removed without the share list changing.
+        $ui.MoreButton.ContextMenu.Add_Opened({ Update-FluentCommandState })
         $ui.MoreCredentialCenter.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } })
         $ui.MoreCredentialBackups.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Backup } })
         $ui.MoreExportCredentials.Add_Click({ Invoke-FluentCommand { Export-Credentials } })
@@ -12725,7 +12792,7 @@ function Show-FluentGUI {
 
         # ---- Share context menu -------------------------------------------------------------
         # Every action works on all selected shares; with several, the labels say so.
-        $ui.ShareMenu.Add_Opened({
+        function Update-FluentShareMenu {
             $actions = Get-GuiSelectionActions -Rows @($ui.ShareList.SelectedItems)
             $many = $actions.Count -gt 1
             $busy = Test-GuiBusy
@@ -12746,7 +12813,8 @@ function Show-FluentGUI {
             $ui.CtxToggleEnabledIcon.Text = if ($actions.Enable) { [string][char]0xE768 } else { [string][char]0xE769 }
             $ui.CtxFavorite.Header = if ($actions.Favorite) { "Add$suffix to favorites" } else { "Remove$suffix from favorites" }
             $ui.CtxFavoriteIcon.Text = if ($actions.Favorite) { [string][char]0xE734 } else { [string][char]0xE735 }
-        })
+        }
+        $ui.ShareMenu.Add_Opened({ Update-FluentShareMenu })
         $ui.CtxConnect.Add_Click({
             $ids = @(Get-FluentSelectedIds)
             if ($ids.Count -eq 0) { return }
@@ -12842,6 +12910,7 @@ function Show-FluentGUI {
         # Open no larger than the screen it opens on (portrait screens, high scaling).
         $window.Add_Loaded({
             Set-FluentWindowFit -Window $window
+            Set-FluentDisabledLook -Root $window
             & $updateLayout
         })
 
@@ -13013,7 +13082,7 @@ function Show-FluentWindowDialog {
     } else {
         $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen
     }
-    $Window.Add_Loaded({ param($loadedWindow) Set-FluentWindowFit -Window $loadedWindow })
+    $Window.Add_Loaded({ param($loadedWindow) Set-FluentWindowFit -Window $loadedWindow; Set-FluentDisabledLook -Root $loadedWindow })
     return $Window.ShowDialog()
 }
 
@@ -13572,8 +13641,13 @@ function Show-FluentPreferencesForm {
     if ($c.ThemeBox) {
         $c.ThemeBox.SelectedIndex = if ($prefs.Theme -eq 'Modern') { 0 } else { 1 }
         $c.FluentBox.IsChecked = $prefs.FluentStyle
-        $c.FluentBox.IsEnabled = $prefs.Theme -eq 'Modern'
-        $c.ThemeBox.Add_SelectionChanged({ $c.FluentBox.IsEnabled = ([string]$c.ThemeBox.SelectedItem.Tag -eq 'Modern'); & $showFluentChoice })
+        # The Windows 11 style is part of Modern; with Classic the whole row is unavailable.
+        $showFluentRow = {
+            $c.FluentBox.IsEnabled = [string]$c.ThemeBox.SelectedItem.Tag -eq 'Modern'
+            $c.FluentBox.Parent.Parent.Children[0].Opacity = if ($c.FluentBox.IsEnabled) { 1.0 } else { $script:FLUENT_DISABLED_OPACITY }
+        }
+        & $showFluentRow
+        $c.ThemeBox.Add_SelectionChanged({ & $showFluentRow; & $showFluentChoice })
         $c.FluentBox.Add_Click({ & $showFluentChoice })
         $requirement = Get-FluentRequirement
         $pwsh = $null
@@ -14033,6 +14107,7 @@ function Show-FluentCredentialCenter {
         $unused = @($all | Where-Object { $_.ShareCount -eq 0 }).Count
         $c.SummaryText.Text = "$($all.Count) saved credential(s)" + $(if ($unused) { ", $unused unused" } else { '' })
         $c.UnusedButton.IsEnabled = ($unused -gt 0)
+        $c.ExportButton.IsEnabled = ($all.Count -gt 0)
         Update-FluentCredentialSelection
     }
 
@@ -14851,16 +14926,19 @@ public class ListViewItemComparer : IComparer {
     }
 
     # While network work runs in the background the window stays usable; share commands wait.
-    function Set-WinFormsBusyState {
-        param([bool]$Busy)
-        foreach ($control in @($btnRefresh, $btnAdd)) {
-            if ($control) { $control.Enabled = -not $Busy }
-        }
-        if ($btnConnectAll) { $btnConnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasDisconnected }
-        if ($btnDisconnectAll) { $btnDisconnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasConnected }
-        $form.Cursor = if ($Busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
+    function Update-WinFormsCommandState {
+        $busy = Test-GuiBusy
+        $can = Get-GuiCommandState -Rows $script:WinFormsShareRows -Busy $busy -HasCredentials (Test-GuiCredentialSaved)
+        foreach ($item in @($btnAdd, $btnRefresh, $btnCredentials, $btnSettings, $btnCLI, $miFileSwitchCli, $miShareAdd, $miShareRefresh,
+                $miOpenCredCenter, $miImportMerge, $miImportReplace, $miCredCenter, $miCredBackup, $miCredImportMerge, $miCredImportReplace,
+                $miToolsPreferences, $miToolsBackup, $miHelpUpdates)) { $item.Enabled = $can.Change }
+        foreach ($item in @($btnConnectAll, $miShareConnectAll)) { $item.Enabled = $can.ConnectAll }
+        foreach ($item in @($btnDisconnectAll, $miShareDisconnectAll)) { $item.Enabled = $can.DisconnectAll }
+        foreach ($item in @($miExportCreds, $miCredExport)) { $item.Enabled = $can.ExportCredentials }
+        Update-SelectedShareActions
+        $form.Cursor = if ($busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
     }
-    $script:GuiBusyChanged = { param([bool]$Busy) Set-WinFormsBusyState -Busy $Busy }
+    $script:GuiBusyChanged = { param([bool]$Busy) $null = $Busy; Update-WinFormsCommandState }
     $script:WinFormsCommandRunning = $false
     function Invoke-WinFormsCommand {
         param([Parameter(Mandatory = $true)][scriptblock]$Action)
@@ -15112,6 +15190,10 @@ public class ListViewItemComparer : IComparer {
     $miCredImportReplace.Add_Click({ & $invokeCredentialImport $false })
     $menuCreds.DropDownItems.Add($miCredImportReplace) | Out-Null
 
+    # Credentials can be saved or removed without the share list changing.
+    $menuCreds.Add_DropDownOpening({ Update-WinFormsCommandState })
+    $credMenu.Add_Opening({ Update-WinFormsCommandState })
+
     # Tools menu
     $menuTools = New-Object System.Windows.Forms.ToolStripMenuItem("&Tools")
 
@@ -15164,20 +15246,21 @@ public class ListViewItemComparer : IComparer {
     function Update-SelectedShareActions {
         $actions = Get-GuiSelectionActions -Rows (& $getSelectedRows)
         $hasSelection = $actions.Count -gt 0
+        $ready = -not (Test-GuiBusy)
         $suffix = if ($actions.Count -gt 1) { " $($actions.Count) Shares" } else { '' }
 
-        $menuEdit.Enabled = $actions.Count -eq 1
-        $miShareEdit.Enabled = $actions.Count -eq 1
-        $menuDelete.Enabled = $hasSelection
-        $miShareDelete.Enabled = $hasSelection
-        $menuToggle.Enabled = $hasSelection
-        $menuFavorite.Enabled = $hasSelection
-        $menuConnect.Enabled = $actions.CanConnect
-        $miShareConnect.Enabled = $actions.CanConnect
-        $menuDisconnect.Enabled = $actions.CanDisconnect
-        $miShareDisconnect.Enabled = $actions.CanDisconnect
-        $menuOpen.Enabled = $actions.CanOpen
-        $miShareOpen.Enabled = $actions.CanOpen
+        $menuEdit.Enabled = $ready -and $actions.Count -eq 1
+        $miShareEdit.Enabled = $ready -and $actions.Count -eq 1
+        $menuDelete.Enabled = $ready -and $hasSelection
+        $miShareDelete.Enabled = $ready -and $hasSelection
+        $menuToggle.Enabled = $ready -and $hasSelection
+        $menuFavorite.Enabled = $ready -and $hasSelection
+        $menuConnect.Enabled = $ready -and $actions.CanConnect
+        $miShareConnect.Enabled = $ready -and $actions.CanConnect
+        $menuDisconnect.Enabled = $ready -and $actions.CanDisconnect
+        $miShareDisconnect.Enabled = $ready -and $actions.CanDisconnect
+        $menuOpen.Enabled = $ready -and $actions.CanOpen
+        $miShareOpen.Enabled = $ready -and $actions.CanOpen
         $menuCopyPath.Enabled = $hasSelection
         $miShareCopyPath.Enabled = $hasSelection
         $menuCopyPath.Text = if ($actions.Count -gt 1) { "Copy $($actions.Count) Paths" } else { 'Copy Path' }
@@ -15413,29 +15496,14 @@ public class ListViewItemComparer : IComparer {
         }
         $statusBar.Tag = $statusBar.Text
         
-        # Update button states based on share status
-        $hasDisconnected = ($total - $connectedCount) -gt 0
-        $hasConnected = $connectedCount -gt 0
-        $script:WinFormsHasDisconnected = $hasDisconnected
-        $script:WinFormsHasConnected = $hasConnected
-        
-        # Enable Connect All only if there are disconnected shares
-        $btnConnectAll.Enabled = ($hasDisconnected -and -not (Test-GuiBusy))
-        if (-not $hasDisconnected) {
-            $btnConnectAll.ForeColor = [System.Drawing.Color]::Gray
-        } else {
-            $btnConnectAll.ForeColor = [System.Drawing.Color]::Black
-        }
-        
-        # Enable Disconnect All only if there are connected shares
-        $btnDisconnectAll.Enabled = ($hasConnected -and -not (Test-GuiBusy))
-        if (-not $hasConnected) {
-            $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Gray
-        } else {
-            $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Black
-        }
-        
-        Update-SelectedShareActions
+        # Connect All and Disconnect All work on every share, also the ones the filters hide.
+        # Until the first check, right after the window opens, no state is known.
+        $state = if ($script:WinFormsConnectionStates.Count -eq 0) { 'Checking' } else { 'Known' }
+        $script:WinFormsShareRows = @($allShares | ForEach-Object {
+            [PSCustomObject]@{ Enabled = [bool]$_.Enabled; IsConnected = [bool]$script:WinFormsConnectionStates[[string]$_.DriveLetter]; State = $state }
+        })
+        $miShareResetFilters.Enabled = $activeFilters.Count -gt 0
+        Update-WinFormsCommandState
     }
     
     # Selection changed event to update context menu

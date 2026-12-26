@@ -73,6 +73,17 @@ from the favorites, or delete all of them at once. The menu shows how many share
 affects. Connect and disconnect skip disabled shares and end with a summary. `Enter` connects
 the selected shares, or disconnects them when all of them are connected already.
 
+## Greyed-out options
+
+An option that cannot be used right now is greyed out:
+
+- **Connect all** when every enabled share is connected, **Disconnect all** when none is.
+- Actions in the share menu that do not fit the selection. **Edit** and **Open in Explorer** need
+  exactly one share, and **Open in Explorer** a connected one.
+- Actions that change shares, credentials or settings while Share Manager is connecting or checking
+  shares. They come back when it is done. You can still search, filter, copy paths and open the logs.
+- **Export credentials backup** when no credentials are saved.
+
 ## Help and documentation
 
 To open this documentation in your web browser, choose **Documentation** in the **More options**
