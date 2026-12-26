@@ -179,8 +179,13 @@ function Get-ShareHostState {
     $ping = New-Object System.Net.NetworkInformation.Ping
     try {
         $reply = $null
+        # Windows PowerShell hands the reply to the window of this thread, if there is one, which cannot
+        # take it while this function waits. Without a context the reply comes in on its own.
+        $context = [System.Threading.SynchronizationContext]::Current
+        [System.Threading.SynchronizationContext]::SetSynchronizationContext($null)
         try { $reply = $ping.SendPingAsync($addresses[0], $timeout * 1000) }
         catch { Write-ActionLog -Message "Ping could not start: $($_.Exception.Message)" -Level DEBUG -Category 'Network' }
+        finally { [System.Threading.SynchronizationContext]::SetSynchronizationContext($context) }
         if (Test-ShareHostPort -Address $addresses -TimeoutMs ($timeout * 1000)) { return (& $newState 'Online' $true $null) }
         $answers = $false
         try { $answers = $reply -and $reply.Wait($timeout * 1000) -and $reply.Result.Status -eq [System.Net.NetworkInformation.IPStatus]::Success }

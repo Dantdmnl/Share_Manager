@@ -417,6 +417,22 @@ finally {
             $off.Reachable | Should Be $false
         }
 
+        It "gets the ping reply on a thread that has a window" {
+            Mock Test-ShareHostPort { return $false }
+            Mock Resolve-ShareHostAddress { return [System.Net.IPAddress]::Loopback }
+            Add-Type -AssemblyName System.Windows.Forms
+            $before = [System.Threading.SynchronizationContext]::Current
+            $window = New-Object System.Windows.Forms.WindowsFormsSynchronizationContext
+            try {
+                [System.Threading.SynchronizationContext]::SetSynchronizationContext($window)
+                (Get-ShareHostState -SharePath '\\nas\backup').State | Should Be 'NoFileSharing'
+                [object]::ReferenceEquals([System.Threading.SynchronizationContext]::Current, $window) | Should Be $true
+            } finally {
+                [System.Threading.SynchronizationContext]::SetSynchronizationContext($before)
+                $window.Dispose()
+            }
+        }
+
         It "says when the server name is not found, unless Windows can open the path itself" {
             Mock Resolve-ShareHostAddress { }
             Mock Test-ShareFolder { return $false }
