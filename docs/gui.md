@@ -49,12 +49,21 @@ Press `F1` in the window for this list.
 | `F5` or `Ctrl+R` | Refresh connection states |
 | `Ctrl+Shift+F` | Reset filters |
 | `Enter` or double-click | Connect or disconnect the selected shares |
+| `Ctrl+O` | Open the selected connected share in Explorer |
+| `Ctrl+C` | Copy the paths of the selected shares |
 | `Ctrl+A` | Select all visible shares |
 | `Ctrl+Shift+A` | Connect all |
 | `Ctrl+D` | Disconnect all |
 | `Delete` | Remove the selected shares (after confirmation) |
 | `Ctrl+Shift+K` | Credential Center |
 | `Ctrl+L` | Switch to the CLI |
+
+## Open a share or copy its path
+
+Right-click a connected share and choose **Open in Explorer**, or press `Ctrl+O`, to open its
+drive. **Copy path** (`Ctrl+C`) copies the network path, such as `\\nas\photos`, to paste in a
+message or another program. With several shares selected it copies all paths, one per line. In the
+standard look both are also in the **Shares** menu.
 
 ## Several shares at once
 
@@ -63,6 +72,17 @@ Select several shares with `Ctrl` or `Shift` and a click, or `Ctrl+A`. Right-cli
 from the favorites, or delete all of them at once. The menu shows how many shares an action
 affects. Connect and disconnect skip disabled shares and end with a summary. `Enter` connects
 the selected shares, or disconnects them when all of them are connected already.
+
+## Greyed-out options
+
+An option that cannot be used right now is greyed out:
+
+- **Connect all** when every enabled share is connected, **Disconnect all** when none is.
+- Actions in the share menu that do not fit the selection. **Edit** and **Open in Explorer** need
+  exactly one share, and **Open in Explorer** a connected one.
+- Actions that change shares, credentials or settings while Share Manager is connecting or checking
+  shares. They come back when it is done. You can still search, filter, copy paths and open the logs.
+- **Export credentials backup** when no credentials are saved.
 
 ## Help and documentation
 

@@ -1079,10 +1079,11 @@ function Get-DetailedShareStatus {
         return $null 
     }
     
+    $hostState = Get-ShareHostState -SharePath $share.SharePath
     $status = [PSCustomObject]@{
         Share = $share
         IsConnected = Test-ShareConnection -DriveLetter $share.DriveLetter
-        HostOnline = Test-ShareOnline -SharePath $share.SharePath
+        HostOnline = $hostState.State -eq 'Online'
         HasCredentials = $null -ne (Get-CredentialForShare -Username $share.Username)
         DriveAvailable = -not (Test-Path "$($share.DriveLetter):")
     }
@@ -1090,7 +1091,7 @@ function Get-DetailedShareStatus {
     # Determine issue if not connected
     if (-not $status.IsConnected) {
         if (-not $status.HostOnline) {
-            $status | Add-Member -NotePropertyName Issue -NotePropertyValue "Host offline or unreachable"
+            $status | Add-Member -NotePropertyName Issue -NotePropertyValue $hostState.Message
         } elseif (-not $status.HasCredentials) {
             $status | Add-Member -NotePropertyName Issue -NotePropertyValue "No credentials available"
         } elseif (-not $status.DriveAvailable) {

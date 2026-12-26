@@ -7,6 +7,21 @@
 # script loaded as a library. The GUI thread keeps processing input and painting while it waits,
 # and prompts stay on the GUI thread. Without a runner (tests, CLI) the same work runs inline.
 
+function New-GuiRunnerInstance {
+    <# .SYNOPSIS
+        A runspace that starts loading this script's functions. Returns at once; Invoke-GuiRunner
+        waits for the loader the first time it uses the runner. Throws when no runspace can be made.
+    #>
+    $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
+    $runspace = [runspacefactory]::CreateRunspace($sessionState)
+    $runspace.Open()
+    $loader = [PowerShell]::Create()
+    $loader.Runspace = $runspace
+    [void]$loader.AddScript('param($Path) $ShareManagerLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
+    return @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false; Stopped = $false }
+}
+
 function Start-GuiRunner {
     <# .SYNOPSIS
         Starts loading the background runner. Returns at once; the first Invoke-GuiRunner waits for it.
@@ -14,30 +29,81 @@ function Start-GuiRunner {
     if ($script:GuiRunnerMode -eq 'Inline' -or $script:GuiRunner) { return }
     if (-not $script:ApplicationPath -or -not (Test-Path -LiteralPath $script:ApplicationPath)) { return }
     try {
-        $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-        try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
-        $runspace = [runspacefactory]::CreateRunspace($sessionState)
-        $runspace.Open()
-        $loader = [PowerShell]::Create()
-        $loader.Runspace = $runspace
-        [void]$loader.AddScript('param($Path) $ShareManagerLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
-        $script:GuiRunner = @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false }
+        $script:GuiRunner = New-GuiRunnerInstance
     } catch {
         Write-ActionLog -Message "Background runner unavailable; GUI work runs inline: $_" -Level WARN -Category 'GUI'
         $script:GuiRunner = $null
     }
 }
 
-function Stop-GuiRunner {
-    $runner = $script:GuiRunner
-    $script:GuiRunner = $null
-    if (-not $runner) { return }
+function Close-GuiRunnerInstance {
+    <# .SYNOPSIS
+        Disposes one runner, and takes a spare out of the spares.
+    #>
+    param($Runner)
+    if (-not $Runner) { return }
+    $Runner.Stopped = $true
+    if ($script:GuiRunnerSpares) { $script:GuiRunnerSpares = [object[]]@($script:GuiRunnerSpares | Where-Object { $_ -ne $Runner }) }
     try {
-        if ($runner.Loader) { $runner.Loader.Dispose() }
-        $runner.Runspace.Dispose()
+        if ($Runner.Loader) { $Runner.Loader.Dispose() }
+        $Runner.Runspace.Dispose()
     } catch {
         Write-ActionLog -Message "Background runner cleanup failed: $_" -Level DEBUG -Category 'GUI'
     }
+}
+
+function Get-GuiFreeRunner {
+    <# .SYNOPSIS
+        The runner for new work: the main one, or a spare when the main one is busy. $null when none
+        can be made; the work then runs inline.
+    #>
+    $runner = $script:GuiRunner
+    if (-not $runner -or -not $runner.InUse) { return $runner }
+    # Every request comes from the window's thread, so a runner in use belongs to an outer request
+    # that can only finish after this one returns: waiting for it would never end.
+    foreach ($spare in @($script:GuiRunnerSpares)) { if ($spare -and -not $spare.InUse -and -not $spare.Stopped) { return $spare } }
+    try {
+        $spare = New-GuiRunnerInstance
+        $script:GuiRunnerSpares = [object[]]@(@($script:GuiRunnerSpares | Where-Object { $_ }) + $spare)
+        Write-ActionLog -Message 'Background runner busy; another one is loaded' -Level DEBUG -Category 'GUI'
+        return $spare
+    } catch {
+        Write-ActionLog -Message "No spare background runner: $_" -Level DEBUG -Category 'GUI'
+        return $null
+    }
+}
+
+function Stop-GuiRunner {
+    foreach ($spare in @($script:GuiRunnerSpares)) { Close-GuiRunnerInstance -Runner $spare }
+    $script:GuiRunnerSpares = $null
+    $runner = $script:GuiRunner
+    $script:GuiRunner = $null
+    Close-GuiRunnerInstance -Runner $runner
+}
+
+function Wait-GuiRunnerReady {
+    <# .SYNOPSIS
+        Waits until a runner has loaded the script. Returns $false when it cannot be used.
+    #>
+    param([Parameter(Mandatory = $true)]$Runner)
+    if (-not $Runner.Ready) {
+        Wait-GuiAsyncResult -AsyncResult $Runner.Pending
+        # Another request that waited on the same load may have finished or stopped it meanwhile.
+        if (-not $Runner.Ready -and -not $Runner.Stopped) {
+            try {
+                [void]$Runner.Loader.EndInvoke($Runner.Pending)
+                if ($Runner.Loader.HadErrors -and $Runner.Loader.Streams.Error.Count) { throw $Runner.Loader.Streams.Error[0] }
+                $Runner.Ready = $true
+                $Runner.Loader.Dispose()
+                $Runner.Loader = $null
+                Write-ActionLog -Message 'Background runner ready' -Level DEBUG -Category 'GUI'
+            } catch {
+                Write-ActionLog -Message "Background runner failed to load; GUI work runs inline: $_" -Level WARN -Category 'GUI'
+                if ($Runner -eq $script:GuiRunner) { Stop-GuiRunner } else { Close-GuiRunnerInstance -Runner $Runner }
+            }
+        }
+    }
+    return ($Runner.Ready -and -not $Runner.Stopped)
 }
 
 function Wait-GuiAsyncResult {
@@ -74,34 +140,21 @@ function Invoke-GuiRunner {
         sees what it is given in -ArgumentList. Terminating errors propagate to the caller.
     #>
     param([Parameter(Mandatory = $true)][scriptblock]$ScriptBlock, [object[]]$ArgumentList = @())
-    $runner = $script:GuiRunner
-    if (-not $runner -or $script:GuiRunnerMode -eq 'Inline') { return (& $ScriptBlock @ArgumentList) }
+    $runner = if ($script:GuiRunnerMode -eq 'Inline') { $null } else { Get-GuiFreeRunner }
+    if (-not $runner) { return (& $ScriptBlock @ArgumentList) }
 
     $script:GuiRunnerDepth = [int]$script:GuiRunnerDepth + 1
     Update-GuiBusyState
     $worker = $null
     $claimed = $false
     try {
-        if (-not $runner.Ready) {
-            Wait-GuiAsyncResult -AsyncResult $runner.Pending
-            # Another request that waited on the load may have finished it meanwhile.
-            if (-not $script:GuiRunner) { return (& $ScriptBlock @ArgumentList) }
-            if (-not $runner.Ready) { try {
-                [void]$runner.Loader.EndInvoke($runner.Pending)
-                if ($runner.Loader.HadErrors -and $runner.Loader.Streams.Error.Count) { throw $runner.Loader.Streams.Error[0] }
-                $runner.Ready = $true
-                $runner.Loader.Dispose()
-                $runner.Loader = $null
-                Write-ActionLog -Message 'Background runner ready' -Level DEBUG -Category 'GUI'
-            } catch {
-                Write-ActionLog -Message "Background runner failed to load; GUI work runs inline: $_" -Level WARN -Category 'GUI'
-                Stop-GuiRunner
-                return (& $ScriptBlock @ArgumentList)
-            } }
+        # A runner runs one pipeline at a time. While this request waits for one to load, another
+        # request can take it; then this one needs the next free runner.
+        while ($true) {
+            if (-not $runner -or -not (Wait-GuiRunnerReady -Runner $runner)) { return (& $ScriptBlock @ArgumentList) }
+            if (-not $runner.InUse) { break }
+            $runner = Get-GuiFreeRunner
         }
-        # One pipeline at a time: a request made while another runs waits its turn.
-        # (RunspaceAvailability is not reliable for this, so the runner tracks its own use.)
-        while ($runner.InUse) { Wait-GuiAsyncResult -AsyncResult ([System.Threading.Tasks.Task]::Delay(30)) }
         $runner.InUse = $true
         $claimed = $true
         $worker = [PowerShell]::Create()
@@ -623,6 +676,32 @@ function Set-GuiSharesFavorite {
     return $changed
 }
 
+function Test-GuiCredentialSaved {
+    <# .SYNOPSIS
+        Whether there is at least one saved credential, so there is something to export.
+    #>
+    return @((Import-CredentialStore).Entries | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Username) }).Count -gt 0
+}
+
+function Get-GuiCommandState {
+    <# .SYNOPSIS
+        Which commands of the main window can be used now, for its buttons and menus. Rows are all
+        shares (Enabled, IsConnected and, while it is being checked, State = Checking), not only the
+        ones the filters show, because Connect all and Disconnect all work on all of them. Pure.
+    #>
+    param([object[]]$Rows = @(), [bool]$Busy, [bool]$HasCredentials)
+    $rows = @($Rows | Where-Object { $_ })
+    # Until every state is known, Connect all and Disconnect all would only flicker.
+    $settled = -not $Busy -and @($rows | Where-Object { $_.State -eq 'Checking' }).Count -eq 0
+    return [PSCustomObject]@{
+        # Everything that waits until running work is done: add, refresh, credentials, preferences...
+        Change = -not $Busy
+        ConnectAll = $settled -and @($rows | Where-Object { $_.Enabled -and -not $_.IsConnected }).Count -gt 0
+        DisconnectAll = $settled -and @($rows | Where-Object { $_.IsConnected }).Count -gt 0
+        ExportCredentials = -not $Busy -and $HasCredentials
+    }
+}
+
 function Get-GuiSelectionActions {
     <# .SYNOPSIS
         What the share menu offers for a selection of rows (Id, Enabled, IsConnected, IsFavorite):
@@ -635,10 +714,62 @@ function Get-GuiSelectionActions {
         Count = $rows.Count
         CanConnect = @($enabled | Where-Object { -not $_.IsConnected }).Count -gt 0
         CanDisconnect = @($enabled | Where-Object { $_.IsConnected }).Count -gt 0
+        # One connected drive at a time, so a large selection does not open a pile of windows.
+        CanOpen = $rows.Count -eq 1 -and [bool]$rows[0].IsConnected
         # Disable when every selected share is enabled, otherwise enable the rest.
         Enable = $rows.Count -gt 0 -and $enabled.Count -lt $rows.Count
         # Remove from favorites when every selected share is one, otherwise add the rest.
         Favorite = @($rows | Where-Object { -not $_.IsFavorite }).Count -gt 0
+    }
+}
+
+function Invoke-GuiOpenShare {
+    <# .SYNOPSIS
+        Opens the drive of a connected share in Explorer.
+    #>
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    if (-not (Test-GuiShareConnection -DriveLetter $target.Share.DriveLetter)) {
+        & $OnStatus "Connect $($target.Name) first, then open it." 4000
+        return
+    }
+    try {
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "$($target.Share.DriveLetter):\" -ErrorAction Stop
+        & $OnStatus "Opened $($target.Share.DriveLetter): in Explorer" 2500
+    } catch {
+        Write-ActionLog -Message "Could not open Explorer: $_" -Level WARN -Category 'GUI'
+        & $OnStatus "Could not open Explorer for $($target.Name)" 4000
+    }
+}
+
+function Set-GuiClipboardText {
+    <# .SYNOPSIS
+        Copies text to the clipboard. Another app can hold the clipboard for a moment, so it retries,
+        and returns $false instead of throwing.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Text)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [System.Windows.Forms.Clipboard]::SetDataObject($Text, $true, 10, 100)
+        return $true
+    } catch {
+        Write-ActionLog -Message "Copy to the clipboard failed: $_" -Level DEBUG -Category 'GUI'
+        return $false
+    }
+}
+
+function Copy-GuiSharePath {
+    <# .SYNOPSIS
+        Copies the network paths of the selected shares, one per line.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $paths = @(Get-GuiSelectedShares -ShareIds $ShareIds | ForEach-Object { [string]$_.SharePath } | Where-Object { $_ })
+    if ($paths.Count -eq 0) { return }
+    if (Set-GuiClipboardText -Text ($paths -join "`r`n")) {
+        & $OnStatus $(if ($paths.Count -eq 1) { 'Path copied' } else { "$($paths.Count) paths copied" }) 2500
+    } else {
+        & $OnStatus 'The clipboard is in use by another app. Try again.' 4000
     }
 }
 

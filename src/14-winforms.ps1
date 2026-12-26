@@ -2,6 +2,7 @@
 
 function Show-GUI {
     Write-ActionLog -Message "Entering GUI mode" -Level INFO -Category 'Startup'
+    Write-StartupStep -Text 'Building the window'
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -294,6 +295,25 @@ public class ListViewItemComparer : IComparer {
     
     [void]$contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     
+    $openSelectedShare = {
+        $ids = & $getSelectedIds
+        if ($ids.Count -ne 1) { return }
+        Invoke-WinFormsCommand { Invoke-GuiOpenShare -ShareId $ids[0] -OnStatus $guiStatus }
+    }
+    $menuOpen = New-Object System.Windows.Forms.ToolStripMenuItem
+    $menuOpen.Text = "Open in Explorer"
+    $menuOpen.ShortcutKeyDisplayString = 'Ctrl+O'
+    $menuOpen.Add_Click({ & $openSelectedShare })
+    [void]$contextMenu.Items.Add($menuOpen)
+
+    $menuCopyPath = New-Object System.Windows.Forms.ToolStripMenuItem
+    $menuCopyPath.Text = "Copy Path"
+    $menuCopyPath.ShortcutKeyDisplayString = 'Ctrl+C'
+    $menuCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus })
+    [void]$contextMenu.Items.Add($menuCopyPath)
+
+    [void]$contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
     $menuEdit = New-Object System.Windows.Forms.ToolStripMenuItem
     $menuEdit.Text = "Edit..."
     $menuEdit.Add_Click({
@@ -674,16 +694,19 @@ public class ListViewItemComparer : IComparer {
     }
 
     # While network work runs in the background the window stays usable; share commands wait.
-    function Set-WinFormsBusyState {
-        param([bool]$Busy)
-        foreach ($control in @($btnRefresh, $btnAdd)) {
-            if ($control) { $control.Enabled = -not $Busy }
-        }
-        if ($btnConnectAll) { $btnConnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasDisconnected }
-        if ($btnDisconnectAll) { $btnDisconnectAll.Enabled = (-not $Busy) -and [bool]$script:WinFormsHasConnected }
-        $form.Cursor = if ($Busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
+    function Update-WinFormsCommandState {
+        $busy = Test-GuiBusy
+        $can = Get-GuiCommandState -Rows $script:WinFormsShareRows -Busy $busy -HasCredentials (Test-GuiCredentialSaved)
+        foreach ($item in @($btnAdd, $btnRefresh, $btnCredentials, $btnSettings, $btnCLI, $miFileSwitchCli, $miShareAdd, $miShareRefresh,
+                $miOpenCredCenter, $miImportMerge, $miImportReplace, $miCredCenter, $miCredBackup, $miCredImportMerge, $miCredImportReplace,
+                $miToolsPreferences, $miToolsBackup, $miHelpUpdates)) { $item.Enabled = $can.Change }
+        foreach ($item in @($btnConnectAll, $miShareConnectAll)) { $item.Enabled = $can.ConnectAll }
+        foreach ($item in @($btnDisconnectAll, $miShareDisconnectAll)) { $item.Enabled = $can.DisconnectAll }
+        foreach ($item in @($miExportCreds, $miCredExport)) { $item.Enabled = $can.ExportCredentials }
+        Update-SelectedShareActions
+        $form.Cursor = if ($busy) { [System.Windows.Forms.Cursors]::AppStarting } else { [System.Windows.Forms.Cursors]::Default }
     }
-    $script:GuiBusyChanged = { param([bool]$Busy) Set-WinFormsBusyState -Busy $Busy }
+    $script:GuiBusyChanged = { param([bool]$Busy) $null = $Busy; Update-WinFormsCommandState }
     $script:WinFormsCommandRunning = $false
     function Invoke-WinFormsCommand {
         param([Parameter(Mandatory = $true)][scriptblock]$Action)
@@ -789,6 +812,8 @@ public class ListViewItemComparer : IComparer {
         & $addShortcutRow 'Ctrl+A' 'Select all visible shares or active text' $groupSelection
         & $addShortcutRow 'Ctrl+Shift+A' 'Connect all enabled shares' $groupSelection
         & $addShortcutRow 'Ctrl+D' 'Disconnect all connected shares' $groupSelection
+        & $addShortcutRow 'Ctrl+O' 'Open the selected drive in Explorer' $groupSelection
+        & $addShortcutRow 'Ctrl+C' 'Copy the path of the selected share(s)' $groupSelection
         & $addShortcutRow 'Delete' 'Delete selected share(s)' $groupSelection
 
         & $addShortcutRow 'Ctrl+Shift+K' 'Open Credential Center' $groupCredentials
@@ -871,6 +896,18 @@ public class ListViewItemComparer : IComparer {
 
     $menuShares.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
+    $miShareOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Open in Explorer")
+    $miShareOpen.ShortcutKeyDisplayString = 'Ctrl+O'
+    $miShareOpen.Add_Click({ & $openSelectedShare })
+    $menuShares.DropDownItems.Add($miShareOpen) | Out-Null
+
+    $miShareCopyPath = New-Object System.Windows.Forms.ToolStripMenuItem("Copy &Path")
+    $miShareCopyPath.ShortcutKeyDisplayString = 'Ctrl+C'
+    $miShareCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus })
+    $menuShares.DropDownItems.Add($miShareCopyPath) | Out-Null
+
+    $menuShares.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
     $miShareConnectAll = New-Object System.Windows.Forms.ToolStripMenuItem("Connect &All")
     $miShareConnectAll.ShortcutKeys = [System.Windows.Forms.Keys]::Control -bor [System.Windows.Forms.Keys]::Shift -bor [System.Windows.Forms.Keys]::A
     $miShareConnectAll.Add_Click({ $btnConnectAll.PerformClick() })
@@ -920,6 +957,10 @@ public class ListViewItemComparer : IComparer {
     $miCredImportReplace = New-Object System.Windows.Forms.ToolStripMenuItem("Import and &Replace...")
     $miCredImportReplace.Add_Click({ & $invokeCredentialImport $false })
     $menuCreds.DropDownItems.Add($miCredImportReplace) | Out-Null
+
+    # Credentials can be saved or removed without the share list changing.
+    $menuCreds.Add_DropDownOpening({ Update-WinFormsCommandState })
+    $credMenu.Add_Opening({ Update-WinFormsCommandState })
 
     # Tools menu
     $menuTools = New-Object System.Windows.Forms.ToolStripMenuItem("&Tools")
@@ -973,18 +1014,24 @@ public class ListViewItemComparer : IComparer {
     function Update-SelectedShareActions {
         $actions = Get-GuiSelectionActions -Rows (& $getSelectedRows)
         $hasSelection = $actions.Count -gt 0
+        $ready = -not (Test-GuiBusy)
         $suffix = if ($actions.Count -gt 1) { " $($actions.Count) Shares" } else { '' }
 
-        $menuEdit.Enabled = $actions.Count -eq 1
-        $miShareEdit.Enabled = $actions.Count -eq 1
-        $menuDelete.Enabled = $hasSelection
-        $miShareDelete.Enabled = $hasSelection
-        $menuToggle.Enabled = $hasSelection
-        $menuFavorite.Enabled = $hasSelection
-        $menuConnect.Enabled = $actions.CanConnect
-        $miShareConnect.Enabled = $actions.CanConnect
-        $menuDisconnect.Enabled = $actions.CanDisconnect
-        $miShareDisconnect.Enabled = $actions.CanDisconnect
+        $menuEdit.Enabled = $ready -and $actions.Count -eq 1
+        $miShareEdit.Enabled = $ready -and $actions.Count -eq 1
+        $menuDelete.Enabled = $ready -and $hasSelection
+        $miShareDelete.Enabled = $ready -and $hasSelection
+        $menuToggle.Enabled = $ready -and $hasSelection
+        $menuFavorite.Enabled = $ready -and $hasSelection
+        $menuConnect.Enabled = $ready -and $actions.CanConnect
+        $miShareConnect.Enabled = $ready -and $actions.CanConnect
+        $menuDisconnect.Enabled = $ready -and $actions.CanDisconnect
+        $miShareDisconnect.Enabled = $ready -and $actions.CanDisconnect
+        $menuOpen.Enabled = $ready -and $actions.CanOpen
+        $miShareOpen.Enabled = $ready -and $actions.CanOpen
+        $menuCopyPath.Enabled = $hasSelection
+        $miShareCopyPath.Enabled = $hasSelection
+        $menuCopyPath.Text = if ($actions.Count -gt 1) { "Copy $($actions.Count) Paths" } else { 'Copy Path' }
 
         $menuConnect.Text = "Connect$suffix"
         $menuDisconnect.Text = "Disconnect$suffix"
@@ -1217,29 +1264,14 @@ public class ListViewItemComparer : IComparer {
         }
         $statusBar.Tag = $statusBar.Text
         
-        # Update button states based on share status
-        $hasDisconnected = ($total - $connectedCount) -gt 0
-        $hasConnected = $connectedCount -gt 0
-        $script:WinFormsHasDisconnected = $hasDisconnected
-        $script:WinFormsHasConnected = $hasConnected
-        
-        # Enable Connect All only if there are disconnected shares
-        $btnConnectAll.Enabled = ($hasDisconnected -and -not (Test-GuiBusy))
-        if (-not $hasDisconnected) {
-            $btnConnectAll.ForeColor = [System.Drawing.Color]::Gray
-        } else {
-            $btnConnectAll.ForeColor = [System.Drawing.Color]::Black
-        }
-        
-        # Enable Disconnect All only if there are connected shares
-        $btnDisconnectAll.Enabled = ($hasConnected -and -not (Test-GuiBusy))
-        if (-not $hasConnected) {
-            $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Gray
-        } else {
-            $btnDisconnectAll.ForeColor = [System.Drawing.Color]::Black
-        }
-        
-        Update-SelectedShareActions
+        # Connect All and Disconnect All work on every share, also the ones the filters hide.
+        # Until the first check, right after the window opens, no state is known.
+        $state = if ($script:WinFormsConnectionStates.Count -eq 0) { 'Checking' } else { 'Known' }
+        $script:WinFormsShareRows = @($allShares | ForEach-Object {
+            [PSCustomObject]@{ Enabled = [bool]$_.Enabled; IsConnected = [bool]$script:WinFormsConnectionStates[[string]$_.DriveLetter]; State = $state }
+        })
+        $miShareResetFilters.Enabled = $activeFilters.Count -gt 0
+        Update-WinFormsCommandState
     }
     
     # Selection changed event to update context menu
@@ -1329,6 +1361,18 @@ public class ListViewItemComparer : IComparer {
             $e.SuppressKeyPress = $true
             $e.Handled = $true
         }
+        # Ctrl+O: Open the selected drive in Explorer
+        elseif ($e.Control -and -not $e.Shift -and $e.KeyCode -eq 'O') {
+            & $openSelectedShare
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+        # Ctrl+C in the list: Copy the path of the selected share(s)
+        elseif ($e.Control -and -not $e.Shift -and $e.KeyCode -eq 'C' -and $form.ActiveControl -eq $listView -and $listView.SelectedItems.Count -gt 0) {
+            Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
         # Ctrl+D: Disconnect All
         elseif ($e.Control -and $e.KeyCode -eq 'D') {
             $btnDisconnectAll.PerformClick()
@@ -1349,6 +1393,7 @@ public class ListViewItemComparer : IComparer {
     })
     
     # Initial population; connection states are checked once the window is shown.
+    Write-StartupStep -Text 'Loading your shares'
     $script:WinFormsConnectionStates = @{}
     Update-ShareList -Cached
 
@@ -1414,6 +1459,7 @@ public class ListViewItemComparer : IComparer {
     })
 
     Start-GuiRunner
+    Write-StartupStep -Text 'Drawing the window'
     try {
         Enable-GuiFormScaling -Form $form
         [void]$form.ShowDialog()

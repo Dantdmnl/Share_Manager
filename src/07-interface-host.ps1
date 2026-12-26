@@ -602,6 +602,7 @@ function Resolve-GuiHost {
         $windowsPowerShell = Get-WindowsPowerShellPath
         if ($windowsPowerShell) {
             Write-ActionLog -Message 'Opening the standard window in Windows PowerShell 5.1' -Category 'Host'
+            Write-StartupStep -Text 'Starting Windows PowerShell 5.1 for the standard window'
             Start-ShareManagerProcess -Mode GUI -HostPath $windowsPowerShell -NoHostSwitch
             return 'Relaunched'
         }
@@ -633,6 +634,7 @@ function Select-GuiHost {
         }
         'Relaunch' {
             Write-Host "Opening Share Manager in PowerShell $($pwsh.Version)..." -ForegroundColor Cyan
+            Write-StartupStep -Text "Starting PowerShell $($pwsh.Version) for the Windows 11 style"
             Start-ShareManagerProcess -Mode GUI -HostPath $pwsh.Path -NoHostSwitch
             return 'Relaunched'
         }
@@ -651,6 +653,7 @@ function Select-GuiHost {
             if (-not (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade'))) { return 'Standard' }
             $ready = Get-PowerShell7Installation
             [void](Show-GuiMessage -Message 'PowerShell 7 is ready. Share Manager will reopen with the modern interface.' -Title 'Share Manager')
+            Write-StartupStep -Text "Starting PowerShell $($ready.Version) for the Windows 11 style"
             Start-ShareManagerProcess -Mode GUI -HostPath $ready.Path -NoHostSwitch
             return 'Relaunched'
         }
@@ -670,7 +673,7 @@ function Resolve-GuiHostWithHandoff {
         $env:SM_STARTUP_SIGNAL = $name
         try { $choice = Resolve-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme }
         finally { $env:SM_STARTUP_SIGNAL = $null }
-        if ($choice -eq 'Relaunched') { Wait-StartupHandoff -Ready $ready }
+        if ($choice -eq 'Relaunched') { Wait-StartupHandoff -Ready $ready -StatusPath (Get-StartupStatusPath -SignalName $name) }
         return $choice
     } finally {
         $ready.Dispose()
@@ -760,12 +763,18 @@ function Start-GuiMode {
     if (-not $script:StartupSignalName) { Start-StartupSplash }
 
     try {
+        # In a process started by another one, the first step also says that this one is running.
+        Write-StartupStep -Text $(if ($script:StartupSignalName) { "PowerShell $($PSVersionTable.PSVersion) is running; choosing the window" } else { 'Choosing the window style' })
         # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
         $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
         $hostChoice = Resolve-GuiHostWithHandoff -NoHostSwitch:$NoHostSwitch -Theme $planTheme
         if ($hostChoice -eq 'Relaunched') { return }
-        if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
+        if ($hostChoice -eq 'Fluent') {
+            Write-StartupStep -Text 'Loading WPF and the Windows 11 theme'
+            Initialize-FluentGuiRuntime
+        }
         # Load the background runner while setup or the main window is prepared.
+        Write-StartupStep -Text 'Starting the background runner'
         Start-GuiRunner
 
         if ($NeedsSetup) {
@@ -780,10 +789,9 @@ function Start-GuiMode {
             if ($hostChoice -eq 'Relaunched') { return }
             if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
         }
-        Set-StartupSplashStatus -Status 'Loading your shares...'
-
         # Ensure automap scripts exist and match this version when persistent mapping is enabled.
         if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
+            Write-StartupStep -Text 'Checking reconnect at logon'
             Install-LogonScript -Silent
         }
 

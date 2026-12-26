@@ -50,6 +50,8 @@ try {
     function Test-ShareConnection { param([string]$DriveLetter) return ($DriveLetter -in @('G', 'N')) }
     function Hide-ConsoleWindow { }
     function Show-GuiMessage { return 'Yes' }
+    function Set-GuiClipboardText { param([string]$Text) $script:Copied = $Text; return $true }
+    function Start-Process { param($FilePath, $ArgumentList) $null = $FilePath; $script:Opened = "$ArgumentList" }
 
     function Assert-That([bool]$Condition, [string]$Message) {
         if ($Condition) { Write-Host "[OK] $Message" } else { $script:Failures.Add($Message); Write-Host "[X] $Message" -ForegroundColor Red }
@@ -97,6 +99,7 @@ try {
         $menu = $w.FindName('ShareMenu')
         $menu.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.ContextMenu]::OpenedEvent)))
         Assert-That ($w.FindName('CtxConnect').IsEnabled -and -not $w.FindName('CtxDisconnect').IsEnabled) 'Context menu offers Connect for a disconnected share'
+        Assert-That (-not $w.FindName('CtxOpen').IsEnabled -and $w.FindName('CtxCopyPath').IsEnabled) 'A disconnected share can be copied but not opened'
         Assert-That ($w.FindName('CtxFavorite').Header -eq 'Add to favorites') 'Context menu offers Add to favorites'
         $w.FindName('CtxFavorite').RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
         $row = @($list.Items | Where-Object { $_.Name -eq 'Projects' })[0]
@@ -108,6 +111,38 @@ try {
         $menu.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.ContextMenu]::OpenedEvent)))
         Assert-That ($w.FindName('CtxConnect').IsEnabled -and $w.FindName('CtxDisconnect').IsEnabled -and $w.FindName('CtxConnect').Header -eq 'Connect 2 shares') 'Context menu offers Connect and Disconnect for a mixed selection'
         Assert-That ($w.FindName('CtxToggleEnabled').IsEnabled -and $w.FindName('CtxFavorite').IsEnabled -and -not $w.FindName('CtxEdit').IsEnabled) 'Enable and favorites work on several shares; Edit needs one'
+
+        Assert-That (-not $w.FindName('CtxOpen').IsEnabled -and $w.FindName('CtxCopyPath').Header -eq 'Copy 2 paths') 'Several shares: copy all paths, open none'
+        $w.FindName('CtxCopyPath').RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+        Assert-That ($script:Copied -match 'nas.media' -and $script:Copied -match 'server.projects') 'Copy path copies every selected path'
+        $list.SelectedItems.Clear()
+        $list.SelectedItem = @($list.Items | Where-Object { $_.Name -eq 'Media' })[0]
+        $menu.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.ContextMenu]::OpenedEvent)))
+        Assert-That ($w.FindName('CtxOpen').IsEnabled) 'Context menu offers Open in Explorer for a connected share'
+        $w.FindName('CtxOpen').RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.MenuItem]::ClickEvent)))
+        Assert-That ($script:Opened -eq 'N:\') 'Open in Explorer opens the drive'
+
+        # What cannot be used is unavailable and looks it: buttons, menu items and their icons.
+        $more = $w.FindName('MoreButton').ContextMenu
+        $opened = { param($target) $target.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.ContextMenu]::OpenedEvent))) }
+        & $opened $more
+        Assert-That (-not $w.FindName('MoreExportCredentials').IsEnabled -and $w.FindName('MoreImportMerge').IsEnabled) 'Export credentials is unavailable while none are saved'
+        $script:GuiBulkOperationInProgress = $true; Update-GuiBusyState; & $opened $menu
+        $waiting = 'AddButton', 'RefreshButton', 'ConnectAllButton', 'DisconnectAllButton', 'CredentialsButton', 'MoreCredentialCenter', 'MorePreferences',
+            'MoreBackup', 'MoreUpdates', 'MoreSwitchCli', 'CtxConnect', 'CtxOpen', 'CtxEdit', 'CtxDelete'
+        $wrong = @($waiting | Where-Object {
+            $e = $w.FindName($_); $shown = if ($e -is [System.Windows.Controls.MenuItem]) { $e.Icon } else { $e }
+            $e.IsEnabled -or $shown.Opacity -ge 1
+        })
+        Assert-That ($wrong.Count -eq 0) "While work runs, commands that wait are unavailable and faded$(if ($wrong) { ": not $($wrong -join ', ')" })"
+        Assert-That ($w.FindName('CtxCopyPath').IsEnabled -and $w.FindName('MoreLogText').IsEnabled -and $w.FindName('MoreAbout').Icon.Opacity -eq 1) 'While work runs, copy path, logs and about stay available'
+        Assert-That ([string]$w.FindName('AddLabel').Foreground -eq [string]$w.FindName('ConnectAllLabel').Foreground) 'The unavailable accent button is as readable as the others'
+        $script:GuiBulkOperationInProgress = $false; Update-GuiBusyState; & $opened $menu
+        $wrong = @($waiting | Where-Object {
+            $e = $w.FindName($_); $shown = if ($e -is [System.Windows.Controls.MenuItem]) { $e.Icon } else { $e }
+            $e.IsEnabled -ne ($shown.Opacity -eq 1) -or ($_ -ne 'CtxConnect' -and -not $e.IsEnabled)
+        })
+        Assert-That ($wrong.Count -eq 0) "Afterwards they are available again$(if ($wrong) { ": not $($wrong -join ', ')" })"
 
         $search = $w.FindName('SearchBox')
         $list.SelectedItem = @($list.Items | Where-Object { $_.Name -eq 'Old archive' })[0]
@@ -180,6 +215,15 @@ try {
     $caught = $null
     try { Invoke-GuiRunner -ScriptBlock { throw 'synthetic runner failure' } } catch { $caught = $_.Exception.Message }
     Assert-That ($caught -like '*synthetic runner failure*') 'Runner errors reach the caller'
+    # A request made while another one runs (a click during a refresh) gets its own runner. With one
+    # runner both would wait for each other and the window would never answer again.
+    $script:Inner = $null
+    $click = New-Object System.Windows.Threading.DispatcherTimer
+    $click.Interval = [TimeSpan]::FromMilliseconds(100)
+    $click.Add_Tick({ $click.Stop(); $script:Inner = Invoke-GuiRunner -ScriptBlock { 'inner' } })
+    $click.Start()
+    $outer = Invoke-GuiRunner -ScriptBlock { Start-Sleep -Milliseconds 800; 'outer' }
+    Assert-That ($outer -eq 'outer' -and $script:Inner -eq 'inner') 'A request during another one finishes, and so does the first'
     $states = Get-GuiConnectionStates -DriveLetters @('G')
     Assert-That ($states -is [hashtable] -and $states.ContainsKey('G')) 'Connection states come back from the runner'
     Assert-That ([int]$script:GuiRunnerDepth -eq 0 -and -not (Test-GuiBusy)) 'Busy state clears after runner work'

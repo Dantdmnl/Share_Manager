@@ -191,7 +191,7 @@ function Show-FluentShortcuts {
     $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $groups = [ordered]@{
         'Navigation and filters' = @(@('Ctrl+N', 'Add a share'), @('Ctrl+F', 'Search'), @('Esc', 'Clear search'), @('F5 or Ctrl+R', 'Refresh'), @('Ctrl+Shift+F', 'Reset filters'))
-        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
+        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+O', 'Open in Explorer'), @('Ctrl+C', 'Copy path'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
         'Other' = @(@('Ctrl+Shift+K', 'Credential Center'), @('Ctrl+L', 'Switch to CLI'), @('F1', 'Keyboard shortcuts'))
     }
     $groupPanel = $window.FindName('Groups')
@@ -234,6 +234,41 @@ function Show-FluentShortcuts {
 }
 
 
+
+function Set-FluentDisabledLook {
+    <# .SYNOPSIS
+        Makes unavailable buttons, check boxes and menu items clearly faded, also when they become
+        unavailable later. The Windows 11 theme only dims their text a little, and icons keep their
+        color. Call it when the window is loaded.
+    #>
+    param([Parameter(Mandatory = $true)][System.Windows.DependencyObject]$Root)
+    $fade = {
+        param($item)
+        # The theme already dims the text of a menu item; only its icon needs it.
+        $target = if ($item -is [System.Windows.Controls.MenuItem]) { $item.Icon -as [System.Windows.UIElement] } else { $item }
+        if ($target) { $target.Opacity = if ($item.IsEnabled) { 1.0 } else { $script:FLUENT_DISABLED_OPACITY } }
+        # An unavailable accent button turns gray, but an icon and label in it keep the text color meant
+        # for the accent color, unreadable on gray. Other buttons use this text color already.
+        if ($item -is [System.Windows.Controls.Button] -and $item.Content -is [System.Windows.FrameworkElement]) {
+            $textColor = [System.Windows.Documents.TextElement]::ForegroundProperty
+            if ($item.IsEnabled) { $item.Content.ClearValue($textColor) } else { $item.Content.SetResourceReference($textColor, 'TextFillColorPrimaryBrush') }
+        }
+    }
+    $pending = New-Object System.Collections.Stack
+    $pending.Push($Root)
+    while ($pending.Count -gt 0) {
+        $node = $pending.Pop()
+        if ($node -is [System.Windows.Controls.Primitives.ButtonBase] -or $node -is [System.Windows.Controls.MenuItem]) {
+            & $fade $node
+            $node.Add_IsEnabledChanged($fade)
+        }
+        # A context menu is not a child of the control it belongs to.
+        if ($node -is [System.Windows.FrameworkElement] -and $node.ContextMenu) { $pending.Push($node.ContextMenu) }
+        foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
+            if ($child -is [System.Windows.DependencyObject]) { $pending.Push($child) }
+        }
+    }
+}
 
 function Set-FluentWindowFit {
     <# .SYNOPSIS
@@ -280,6 +315,7 @@ function Show-FluentGUI {
         Shows the Fluent main window. Returns $false, before showing anything, if it cannot be built.
     #>
     Write-ActionLog -Message "Entering GUI mode (Fluent)" -Level INFO -Category 'Startup'
+    Write-StartupStep -Text 'Building the window'
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -357,7 +393,7 @@ function Show-FluentGUI {
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8D7;"/></MenuItem.Icon>
               </MenuItem>
               <MenuItem x:Name="MoreCredentialBackups" Header="Credential backups"/>
-              <MenuItem Header="Import or export credentials">
+              <MenuItem x:Name="MoreCredentialTransfer" Header="Import or export credentials">
                 <MenuItem x:Name="MoreExportCredentials" Header="Export credentials backup..."/>
                 <MenuItem x:Name="MoreImportMerge" Header="Import and merge..."/>
                 <MenuItem x:Name="MoreImportReplace" Header="Import and replace..."/>
@@ -409,6 +445,13 @@ function Show-FluentGUI {
               </MenuItem>
               <MenuItem x:Name="CtxDisconnect" Header="Disconnect">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8CD;"/></MenuItem.Icon>
+              </MenuItem>
+              <Separator/>
+              <MenuItem x:Name="CtxOpen" Header="Open in Explorer" InputGestureText="Ctrl+O">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE838;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="CtxCopyPath" Header="Copy path" InputGestureText="Ctrl+C">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
               </MenuItem>
               <Separator/>
               <MenuItem x:Name="CtxEdit" Header="Edit...">
@@ -528,9 +571,9 @@ function Show-FluentGUI {
         $ui = @{}
         foreach ($name in @('SummaryText', 'CategoryBox', 'SearchBox', 'SearchPlaceholder', 'FavoritesToggle', 'AddButton',
                 'ConnectAllButton', 'DisconnectAllButton', 'RefreshButton', 'CredentialsButton', 'MoreButton', 'ShareList',
-                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
+                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxOpen', 'CtxCopyPath', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
                 'CtxFavoriteIcon', 'CtxDelete', 'PathColumn', 'EmptyState', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody', 'EmptyAction',
-                'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreExportCredentials',
+                'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreCredentialTransfer', 'MoreExportCredentials',
                 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreLogText', 'MoreLogEvents',
                 'MoreLogFolder', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates', 'MoreAbout', 'MoreSwitchCli', 'HeaderGrid', 'TitlePanel',
                 'FilterPanel', 'SearchGrid', 'FavoritesLabel', 'CommandGrid', 'CommandPanel', 'CommandRightPanel', 'AddLabel',
@@ -570,16 +613,16 @@ function Show-FluentGUI {
         # (scroll, search, filter, sort); commands that change shares wait until it finishes.
         function Update-FluentCommandState {
             $busy = Test-GuiBusy
-            $enabledRows = @($script:FluentRows | Where-Object { $_.Enabled })
-            $connected = @($script:FluentRows | Where-Object { $_.IsConnected }).Count
-            # Until every state is known, Connect all / Disconnect all would only flicker.
-            $settled = -not $busy -and -not @($script:FluentRows | Where-Object { $_.State -eq 'Checking' }).Count
-            $ui.AddButton.IsEnabled = -not $busy
-            $ui.RefreshButton.IsEnabled = -not $busy
-            $ui.CredentialsButton.IsEnabled = -not $busy
-            $ui.ConnectAllButton.IsEnabled = $settled -and [bool](@($enabledRows | Where-Object { -not $_.IsConnected }).Count)
-            $ui.DisconnectAllButton.IsEnabled = $settled -and ($connected -gt 0)
-            $ui.EmptyAction.IsEnabled = -not $busy
+            $can = Get-GuiCommandState -Rows $script:FluentRows -Busy $busy -HasCredentials (Test-GuiCredentialSaved)
+            foreach ($name in 'AddButton', 'RefreshButton', 'CredentialsButton', 'EmptyAction', 'MoreCredentialCenter', 'MoreCredentialBackups',
+                    'MoreCredentialTransfer', 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreUpdates', 'MoreSwitchCli') {
+                $ui[$name].IsEnabled = $can.Change
+            }
+            $ui.ConnectAllButton.IsEnabled = $can.ConnectAll
+            $ui.DisconnectAllButton.IsEnabled = $can.DisconnectAll
+            $ui.MoreExportCredentials.IsEnabled = $can.ExportCredentials
+            # A reconnect in the background can start while the share menu is open.
+            if ($ui.ShareMenu.IsOpen) { Update-FluentShareMenu }
             $ui.BusyBar.Visibility = if ($busy) { 'Visible' } else { 'Collapsed' }
             [System.Windows.Input.Mouse]::OverrideCursor = if ($busy) { [System.Windows.Input.Cursors]::AppStarting } else { $null }
         }
@@ -736,6 +779,11 @@ function Show-FluentGUI {
             if ($ids.Count -eq 0) { return }
             Invoke-FluentCommand { Invoke-GuiToggleSelectedConnections -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         }
+        function Invoke-FluentOpenShare {
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -ne 1) { return }
+            Invoke-FluentCommand { Invoke-GuiOpenShare -ShareId $ids[0] -OnStatus $guiStatus }
+        }
         function Invoke-FluentDelete {
             Invoke-FluentCommand { if (Invoke-GuiRemoveShares -ShareIds (Get-FluentSelectedIds)) { Update-FluentShareList -Cached } }
         }
@@ -771,6 +819,8 @@ function Show-FluentGUI {
             $menu.Placement = [System.Windows.Controls.Primitives.PlacementMode]::Bottom
             $menu.IsOpen = $true
         })
+        # Credentials can be saved or removed without the share list changing.
+        $ui.MoreButton.ContextMenu.Add_Opened({ Update-FluentCommandState })
         $ui.MoreCredentialCenter.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } })
         $ui.MoreCredentialBackups.Add_Click({ Invoke-FluentCommand { Show-CredentialsDialog -StartPage Backup } })
         $ui.MoreExportCredentials.Add_Click({ Invoke-FluentCommand { Export-Credentials } })
@@ -789,7 +839,7 @@ function Show-FluentGUI {
 
         # ---- Share context menu -------------------------------------------------------------
         # Every action works on all selected shares; with several, the labels say so.
-        $ui.ShareMenu.Add_Opened({
+        function Update-FluentShareMenu {
             $actions = Get-GuiSelectionActions -Rows @($ui.ShareList.SelectedItems)
             $many = $actions.Count -gt 1
             $busy = Test-GuiBusy
@@ -799,6 +849,9 @@ function Show-FluentGUI {
             $ui.CtxDelete.IsEnabled = $actions.Count -gt 0 -and -not $busy
             $ui.CtxConnect.IsEnabled = $actions.CanConnect -and -not $busy
             $ui.CtxDisconnect.IsEnabled = $actions.CanDisconnect -and -not $busy
+            $ui.CtxOpen.IsEnabled = $actions.CanOpen -and -not $busy
+            $ui.CtxCopyPath.IsEnabled = $actions.Count -gt 0
+            $ui.CtxCopyPath.Header = if ($many) { "Copy $($actions.Count) paths" } else { 'Copy path' }
             $suffix = if ($many) { " $($actions.Count) shares" } else { '' }
             $ui.CtxConnect.Header = "Connect$suffix"
             $ui.CtxDisconnect.Header = "Disconnect$suffix"
@@ -807,7 +860,8 @@ function Show-FluentGUI {
             $ui.CtxToggleEnabledIcon.Text = if ($actions.Enable) { [string][char]0xE768 } else { [string][char]0xE769 }
             $ui.CtxFavorite.Header = if ($actions.Favorite) { "Add$suffix to favorites" } else { "Remove$suffix from favorites" }
             $ui.CtxFavoriteIcon.Text = if ($actions.Favorite) { [string][char]0xE734 } else { [string][char]0xE735 }
-        })
+        }
+        $ui.ShareMenu.Add_Opened({ Update-FluentShareMenu })
         $ui.CtxConnect.Add_Click({
             $ids = @(Get-FluentSelectedIds)
             if ($ids.Count -eq 0) { return }
@@ -818,6 +872,8 @@ function Show-FluentGUI {
             if ($ids.Count -eq 0) { return }
             Invoke-FluentCommand { Invoke-GuiDisconnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         })
+        $ui.CtxOpen.Add_Click({ Invoke-FluentOpenShare })
+        $ui.CtxCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (Get-FluentSelectedIds) -OnStatus $guiStatus })
         $ui.CtxEdit.Add_Click({ Invoke-FluentEdit })
         $ui.CtxToggleEnabled.Add_Click({
             $ids = @(Get-FluentSelectedIds)
@@ -901,6 +957,7 @@ function Show-FluentGUI {
         # Open no larger than the screen it opens on (portrait screens, high scaling).
         $window.Add_Loaded({
             Set-FluentWindowFit -Window $window
+            Set-FluentDisabledLook -Root $window
             & $updateLayout
         })
 
@@ -947,6 +1004,11 @@ function Show-FluentGUI {
                 'D' { if ($ctrl) { $ui.DisconnectAllButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))) } else { $handled = $false } }
                 'K' { if ($ctrl -and $shift) { Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } } else { $handled = $false } }
                 'L' { if ($ctrl) { Invoke-FluentSwitchToCli } else { $handled = $false } }
+                'O' { if ($ctrl -and -not $shift) { Invoke-FluentOpenShare } else { $handled = $false } }
+                'C' {
+                    if ($ctrl -and -not $shift -and -not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Copy-GuiSharePath -ShareIds (Get-FluentSelectedIds) -OnStatus $guiStatus }
+                    else { $handled = $false }
+                }
                 'F1' { Show-FluentShortcuts }
                 'Delete' { if (-not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentDelete } else { $handled = $false } }
                 'Return' { if (-not $inText -and $ui.ShareList.IsKeyboardFocusWithin -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentToggleConnection } else { $handled = $false } }
@@ -1009,6 +1071,7 @@ function Show-FluentGUI {
             if ($hint) { Show-FluentStatus -Message $hint -DurationMs 8000 }
         })
 
+        Write-StartupStep -Text 'Loading your shares'
         Update-FluentShareList -Cached
     } catch {
         Write-ActionLog -Message "Fluent interface could not be built: $_" -Level WARN -Category 'GUI'
@@ -1018,6 +1081,7 @@ function Show-FluentGUI {
     }
 
     Start-GuiRunner
+    Write-StartupStep -Text 'Drawing the window'
     Hide-ConsoleWindow
     try {
         [void]$window.ShowDialog()
