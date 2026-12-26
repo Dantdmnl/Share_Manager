@@ -78,6 +78,22 @@ public static class StandardGuiTest {
     }
     Assert-That (-not $stoppedSplash.Sync.Error) 'The startup window ends without an error'
 
+    # A request made while another one runs (a click during a refresh) gets its own runner. With one
+    # runner both would wait for each other and the window would never answer again.
+    $script:Inner = $null
+    $script:GuiRunnerMode = 'Background'
+    Start-GuiRunner
+    $click = New-Object System.Windows.Forms.Timer
+    $click.Interval = 100
+    $click.Add_Tick({ $click.Stop(); $script:Inner = Invoke-GuiRunner -ScriptBlock { 'inner' } })
+    [void](Invoke-GuiRunner -ScriptBlock { 'load' })
+    $click.Start()
+    $outer = Invoke-GuiRunner -ScriptBlock { Start-Sleep -Milliseconds 800; 'outer' }
+    $click.Dispose()
+    Assert-That ($outer -eq 'outer' -and $script:Inner -eq 'inner') 'A request during another one finishes, and so does the first'
+    Stop-GuiRunner
+    $script:GuiRunnerMode = 'Inline'
+
     foreach ($theme in @($Theme)) {
         $config = New-DefaultSharesConfig
         $config.SetupCompleted = $true

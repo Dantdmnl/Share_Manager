@@ -456,13 +456,18 @@ function Set-GuiForeground {
 
 function Get-StartupSplashSource {
     <# .SYNOPSIS
-        C# for the startup window. It draws and animates on its own background thread without running
-        PowerShell, so it cannot fail when PowerShell stops a pipeline, and it ends with the process.
+        C# for the startup window. It draws and animates on its own thread without running
+        PowerShell, so it keeps moving while PowerShell loads the window, and ends with the process.
+        It lists the startup steps: those done with a check mark and their time, the current one
+        with a spinner and the time it has taken so far.
     #>
     return @'
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -473,7 +478,9 @@ public sealed class ShareManagerSplash
     private readonly Color accent;
     private readonly ManualResetEvent closed = new ManualResetEvent(false);
 
-    // sync is shared with PowerShell: Status is the text to show, Close set to true closes the window.
+    // sync is shared with PowerShell. Status: the current step; StatusStarted: when it started
+    // (UTC ticks); Steps: the steps done, as "text<tab>start<tab>milliseconds"; Version: the
+    // script version; Close set to true closes the window.
     public ShareManagerSplash(IDictionary sync, bool dark, int accentRgb)
     {
         this.sync = sync;
@@ -489,19 +496,37 @@ public sealed class ShareManagerSplash
         thread.Start();
     }
 
-    public bool WaitClosed(int timeoutMilliseconds)
+    public bool WaitClosed(int timeoutMilliseconds) { return closed.WaitOne(timeoutMilliseconds); }
+
+    internal bool CloseRequested { get { object value = sync["Close"]; return value is bool && (bool)value; } }
+
+    internal string Status { get { return Convert.ToString(sync["Status"]); } }
+
+    internal string Version { get { return Convert.ToString(sync["Version"]); } }
+
+    internal long StatusStarted
     {
-        return closed.WaitOne(timeoutMilliseconds);
+        get
+        {
+            try { return Convert.ToInt64(sync["StatusStarted"], CultureInfo.InvariantCulture); }
+            catch (Exception) { return 0; }
+        }
     }
 
-    internal bool CloseRequested
+    internal List<string[]> Steps
     {
-        get { object value = sync["Close"]; return value is bool && (bool)value; }
-    }
-
-    internal string Status
-    {
-        get { return Convert.ToString(sync["Status"]); }
+        get
+        {
+            List<string[]> steps = new List<string[]>();
+            IEnumerable values = sync["Steps"] as IEnumerable;
+            if (values == null || values is string) { return steps; }
+            foreach (object value in values)
+            {
+                string text = Convert.ToString(value);
+                if (!string.IsNullOrEmpty(text)) { steps.Add(text.Split('\t')); }
+            }
+            return steps;
+        }
     }
 
     private void Run()
@@ -510,15 +535,12 @@ public sealed class ShareManagerSplash
         {
             if (!CloseRequested)
             {
-                using (SplashForm form = new SplashForm(this, dark, accent))
-                {
-                    Application.Run(form);
-                }
+                using (SplashForm form = new SplashForm(this, dark, accent)) { Application.Run(form); }
             }
         }
         catch (Exception exception)
         {
-            // The startup window is a courtesy: it never stops Share Manager. The reason goes to the log.
+            // The startup window is a courtesy: it never stops the script. The reason goes to the log.
             sync["Error"] = exception.Message;
         }
         finally
@@ -529,6 +551,7 @@ public sealed class ShareManagerSplash
 
     private sealed class SplashForm : Form
     {
+        private const int MaxRows = 8;
         private readonly ShareManagerSplash owner;
         private readonly Color textColor;
         private readonly Color mutedColor;
@@ -537,6 +560,7 @@ public sealed class ShareManagerSplash
         private readonly Color accentColor;
         private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
         private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly Font currentFont = new Font("Segoe UI Semibold", 9.5F);
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private int position;
 
@@ -549,7 +573,7 @@ public sealed class ShareManagerSplash
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(360, 132);
+            ClientSize = new Size(480, 312);
             ShowInTaskbar = true;
             Icon = SystemIcons.Application;
             BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
@@ -587,27 +611,112 @@ public sealed class ShareManagerSplash
             return graphics.DpiX / 96F;
         }
 
+        private static string FormatSeconds(double milliseconds)
+        {
+            double value = Math.Max(0, milliseconds);
+            if (value < 1000) { return Math.Round(value).ToString("0", CultureInfo.InvariantCulture) + " ms"; }
+            return (value / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " s";
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             float scale = GetScale(g);
             int width = ClientSize.Width;
             int height = ClientSize.Height;
+            int left = (int)(24 * scale);
+            int right = width - left;
             using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
-            // TextRenderer draws with GDI and follows the Windows ClearType setting.
-            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point(left, (int)(20 * scale)), textColor, TextFormatFlags.NoPadding);
+            string version = owner.Version;
+            if (!string.IsNullOrEmpty(version))
+            {
+                Rectangle versionBox = new Rectangle(left, (int)(20 * scale), right - left, (int)(28 * scale));
+                TextRenderer.DrawText(g, "Version " + version, textFont, versionBox, mutedColor, TextFormatFlags.NoPadding | TextFormatFlags.Right | TextFormatFlags.Bottom);
+            }
+
+            // The steps: the last few done, then the current one.
+            List<string[]> steps = owner.Steps;
+            string status = owner.Status;
+            bool hasCurrent = !string.IsNullOrEmpty(status);
+            int total = steps.Count + (hasCurrent ? 1 : 0);
+            int first = Math.Max(0, total - MaxRows);
+            int rowHeight = (int)(26 * scale);
+            int top = (int)(62 * scale);
+            int textLeft = left + (int)(24 * scale);
+            int timeWidth = (int)(64 * scale);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int row = 0;
+            for (int i = first; i < steps.Count; i++)
+            {
+                string[] parts = steps[i];
+                int y = top + row * rowHeight;
+                DrawCheck(g, left, y, rowHeight, scale);
+                TextRenderer.DrawText(g, parts[0], textFont, new Rectangle(textLeft, y, right - textLeft - timeWidth, rowHeight), mutedColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                double milliseconds;
+                if (parts.Length >= 3 && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out milliseconds))
+                {
+                    TextRenderer.DrawText(g, FormatSeconds(milliseconds), textFont, new Rectangle(right - timeWidth, y, timeWidth, rowHeight), mutedColor,
+                        TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                }
+                row++;
+            }
+            if (hasCurrent)
+            {
+                int y = top + row * rowHeight;
+                DrawSpinner(g, left, y, rowHeight, scale);
+                TextRenderer.DrawText(g, status, currentFont, new Rectangle(textLeft, y, right - textLeft - timeWidth, rowHeight), textColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                long started = owner.StatusStarted;
+                if (started > 0)
+                {
+                    double elapsed = (DateTime.UtcNow.Ticks - started) / 10000.0;
+                    TextRenderer.DrawText(g, FormatSeconds(elapsed), textFont, new Rectangle(right - timeWidth, y, timeWidth, rowHeight), textColor,
+                        TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
+
             // An indeterminate bar: a segment that slides along a thin track.
-            int barX = (int)(24 * scale);
-            int barY = height - (int)(30 * scale);
-            int barWidth = width - 2 * barX;
+            int barY = height - (int)(22 * scale);
+            int barWidth = right - left;
             int barHeight = Math.Max(2, (int)(3 * scale));
-            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, left, barY, barWidth, barHeight); }
             int segment = (int)(barWidth * 0.3);
-            int x = barX - segment + (position % (barWidth + segment));
-            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            int x = left - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(left, barY, barWidth, barHeight));
             using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
             g.ResetClip();
+        }
+
+        private void DrawCheck(Graphics g, int x, int y, int rowHeight, float scale)
+        {
+            float middle = y + rowHeight / 2F;
+            using (Pen pen = new Pen(accentColor, Math.Max(1.5F, 2F * scale)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + 2 * scale, middle),
+                    new PointF(x + 6 * scale, middle + 4 * scale),
+                    new PointF(x + 13 * scale, middle - 4 * scale) });
+            }
+        }
+
+        private void DrawSpinner(Graphics g, int x, int y, int rowHeight, float scale)
+        {
+            float size = 12 * scale;
+            RectangleF box = new RectangleF(x + 1 * scale, y + (rowHeight - size) / 2F, size, size);
+            float thickness = Math.Max(1.5F, 2F * scale);
+            using (Pen track = new Pen(trackColor, thickness)) { g.DrawEllipse(track, box); }
+            using (Pen arc = new Pen(accentColor, thickness))
+            {
+                arc.StartCap = LineCap.Round;
+                arc.EndCap = LineCap.Round;
+                g.DrawArc(arc, box, (position * 2) % 360, 100);
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -617,6 +726,7 @@ public sealed class ShareManagerSplash
                 timer.Dispose();
                 titleFont.Dispose();
                 textFont.Dispose();
+                currentFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -627,11 +737,10 @@ public sealed class ShareManagerSplash
 
 function Start-StartupSplash {
     <# .SYNOPSIS
-        Shows a small "Share Manager - Starting" window while the GUI loads, so slower PCs show
-        something at once. It runs on its own thread and keeps animating while this one works.
-        Complete-StartupSplash closes it. Where Add-Type is not allowed there is no startup window.
+        Shows the startup window while the window loads: each step (Write-StartupStep) as it
+        happens, with its time. Complete-StartupSplash closes it. Where Add-Type is not allowed
+        there is no startup window; the script works the same.
     #>
-    param([string]$Status = 'Starting...')
     if ($script:StartupSplash) { return }
     # Compiling the window takes a moment; another thread does it, so this one keeps loading.
     $starter = {
@@ -639,9 +748,9 @@ function Start-StartupSplash {
         if (-not ('ShareManagerSplash' -as [type])) {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
             $references = if ($PSVersionTable.PSEdition -eq 'Core') {
-                # The Windows Forms of PowerShell 7 spans several files; take them from PowerShell's own folder.
+                # The Windows Forms of PowerShell 7 spans several files; take them from its own folder.
                 @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
-                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections', 'System.Collections.NonGeneric')
             } else {
                 @('System.Windows.Forms', 'System.Drawing')
             }
@@ -655,29 +764,135 @@ function Start-StartupSplash {
             $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
             $accent = [int]((($abgr -band 255) -shl 16) -bor ((($abgr -shr 8) -band 255) -shl 8) -bor (($abgr -shr 16) -band 255))
         } catch { $accent = 0x0067C0 }
-        $window = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
+        $splash = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
         if (-not $sync.Close) {
-            $window.Start()
-            $sync.Window = $window
+            $splash.Start()
+            $sync.Window = $splash
         }
     }
     try {
-        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
+        $sync = [hashtable]::Synchronized(@{ Status = ''; StatusStarted = [long]0; Steps = [string[]]@(); Version = [string]$version; Close = $false; Window = $null })
         $runspace = [runspacefactory]::CreateRunspace()
         $runspace.Open()
         $shell = [powershell]::Create()
         $shell.Runspace = $runspace
         [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
         $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
+        Publish-StartupSteps
     } catch {
         Write-ActionLog -Message "Startup window unavailable: $_" -Level DEBUG -Category 'Startup'
         $script:StartupSplash = $null
     }
 }
 
-function Set-StartupSplashStatus {
-    param([string]$Status)
-    if ($script:StartupSplash) { $script:StartupSplash.Sync.Status = $Status }
+function Get-StartupStatusPath {
+    <# .SYNOPSIS
+        The file in which a process started by another one reports its startup steps, named after
+        the startup signal. $null for any other name: it comes from an environment variable.
+    #>
+    param([string]$SignalName)
+    if ($SignalName -notmatch '^Local\\(ShareManagerStartup_[0-9a-f]{32})$') { return $null }
+    return (Join-Path ([System.IO.Path]::GetTempPath()) ($Matches[1] + '.status'))
+}
+
+function Write-StartupStep {
+    <#
+    .SYNOPSIS
+        Starts a startup step. The startup window shows it with a spinner and its time so far, and
+        the steps before it with a check mark and the time each took; the log records each time.
+        A process started by another one writes its steps to a file whose startup window shows them.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Text)
+    $now = [DateTime]::UtcNow.Ticks
+    Complete-StartupStep -Now $now
+    $script:StartupCurrentStep = @{ Text = $Text; Started = $now }
+    if (-not $script:StartupFirstTicks) { $script:StartupFirstTicks = $now }
+    Publish-StartupSteps
+}
+
+function Complete-StartupStep {
+    <# .SYNOPSIS
+        Ends the current startup step and logs its time.
+    #>
+    param([long]$Now = [DateTime]::UtcNow.Ticks)
+    $current = $script:StartupCurrentStep
+    if (-not $current) { return }
+    $script:StartupCurrentStep = $null
+    $milliseconds = [long][Math]::Max(0, ($Now - $current.Started) / 10000)
+    if (-not $script:StartupDoneSteps) { $script:StartupDoneSteps = New-Object System.Collections.Generic.List[string] }
+    $script:StartupDoneSteps.Add(('{0}{1}{2}{1}{3}' -f $current.Text, "`t", $current.Started, $milliseconds))
+    Write-ActionLog -Message "Startup: $($current.Text) ($milliseconds ms)" -Level DEBUG -Category 'Startup'
+}
+
+function Get-StartupStepLines {
+    <# .SYNOPSIS
+        The startup steps as lines: those done as text, start (UTC ticks) and milliseconds, the
+        current one as text and start, all separated by tabs.
+    #>
+    $lines = @()
+    if ($script:StartupDoneSteps) { $lines += $script:StartupDoneSteps.ToArray() }
+    if ($script:StartupCurrentStep) { $lines += ('{0}{1}{2}' -f $script:StartupCurrentStep.Text, "`t", $script:StartupCurrentStep.Started) }
+    return [string[]]$lines
+}
+
+function ConvertFrom-StartupStepLines {
+    <# .SYNOPSIS
+        Reads lines of Get-StartupStepLines: Done (lines of the steps done) and Current (Text and
+        Started), or $null without steps. Pure function.
+    #>
+    param([string[]]$Lines = @())
+    $done = @()
+    $current = $null
+    foreach ($line in $Lines) {
+        $parts = ([string]$line).Split("`t")
+        $started = [long]0
+        if ($parts.Count -lt 2 -or -not $parts[0] -or -not [long]::TryParse($parts[1], [ref]$started)) { continue }
+        if ($parts.Count -ge 3) { $done += [string]$line } else { $current = @{ Text = $parts[0]; Started = $started } }
+    }
+    if (-not $done.Count -and -not $current) { return $null }
+    return @{ Done = [string[]]$done; Current = $current }
+}
+
+function Publish-StartupSteps {
+    <# .SYNOPSIS
+        Shows the startup steps in this process's startup window, and writes them to the status
+        file when another process started this one.
+    #>
+    param([string[]]$ExtraDone = @(), $Current = $script:StartupCurrentStep)
+    if ($script:StartupSplash) {
+        $sync = $script:StartupSplash.Sync
+        $own = @(Get-StartupStepLines | Where-Object { ([string]$_).Split("`t").Count -ge 3 })
+        $sync.Steps = [string[]]@($own + $ExtraDone)
+        if ($Current) { $sync.StatusStarted = [long]$Current.Started; $sync.Status = [string]$Current.Text }
+        else { $sync.Status = '' }
+    }
+    $path = Get-StartupStatusPath -SignalName $script:StartupSignalName
+    if ($path) {
+        try { [System.IO.File]::WriteAllLines($path, (Get-StartupStepLines)) }
+        catch { Write-ActionLog -Message "Startup status not written: $_" -Level DEBUG -Category 'Startup' }
+    }
+}
+
+function Show-StartupChildSteps {
+    <#
+    .SYNOPSIS
+        Shows the steps of the process this one started (from its status file) after this
+        process's own. This process's current step, starting it, ends when that one's first step
+        begins. Returns $true when there were steps.
+    #>
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $lines = @()
+    try { $lines = [System.IO.File]::ReadAllLines($Path) } catch { return $false }
+    $child = ConvertFrom-StartupStepLines -Lines $lines
+    if (-not $child) { return $false }
+    if ($script:StartupCurrentStep) {
+        $firstLine = if ($child.Done.Count) { $child.Done[0] } else { $null }
+        $firstStart = if ($firstLine) { [long]($firstLine.Split("`t")[1]) } else { [long]$child.Current.Started }
+        Complete-StartupStep -Now ([Math]::Max($firstStart, $script:StartupCurrentStep.Started))
+    }
+    Publish-StartupSteps -ExtraDone $child.Done -Current $child.Current
+    return $true
 }
 
 function Stop-StartupSplash {
@@ -704,38 +919,51 @@ function Stop-StartupSplash {
         Write-ActionLog -Message "Startup window cleanup failed: $_" -Level DEBUG -Category 'Startup'
     }
 }
+
 function Complete-StartupSplash {
     <# .SYNOPSIS
         The GUI is ready: closes this process's startup window, and tells the process that started
         this one (when it moved to another PowerShell) to close its startup window too.
     #>
+    Complete-StartupStep
+    if ($script:StartupFirstTicks) {
+        $total = [long](([DateTime]::UtcNow.Ticks - $script:StartupFirstTicks) / 10000)
+        Write-ActionLog -Message "Startup finished in $total ms" -Level DEBUG -Category 'Startup'
+        $script:StartupFirstTicks = $null
+    }
     Stop-StartupSplash
     if ($script:StartupSignalName) {
+        $name = $script:StartupSignalName
+        $script:StartupSignalName = $null
         try {
-            $signal = [System.Threading.EventWaitHandle]::OpenExisting($script:StartupSignalName)
+            $signal = [System.Threading.EventWaitHandle]::OpenExisting($name)
             [void]$signal.Set()
             $signal.Dispose()
         } catch {
             Write-ActionLog -Message "Startup signal unavailable: $_" -Level DEBUG -Category 'Startup'
         }
-        $script:StartupSignalName = $null
+        # The process that shows the steps deletes the file too; this covers one that stopped waiting.
+        $statusPath = Get-StartupStatusPath -SignalName $name
+        if ($statusPath) { Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue }
     }
 }
 
 function Wait-StartupHandoff {
     <# .SYNOPSIS
         After moving the GUI to another process, keeps the startup window until that process is
-        ready, ends, or the timeout passes.
+        ready, ends, or the timeout passes. Meanwhile the window shows the steps of that process too.
     #>
-    param([Parameter(Mandatory = $true)][System.Threading.EventWaitHandle]$Ready, [int]$TimeoutSeconds = 30)
-    if (-not $script:StartupSplash) { Start-StartupSplash -Status 'Opening Share Manager...' }
-    else { Set-StartupSplashStatus -Status 'Opening Share Manager...' }
+    param([Parameter(Mandatory = $true)][System.Threading.EventWaitHandle]$Ready, [string]$StatusPath, [int]$TimeoutSeconds = 30)
+    if (-not $script:StartupSplash) { Start-StartupSplash }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        if ($Ready.WaitOne(200)) { break }
+        if ($Ready.WaitOne(100)) { break }
         if ($script:LastStartedProcess -and $script:LastStartedProcess.HasExited) { break }
+        if ($StatusPath) { [void](Show-StartupChildSteps -Path $StatusPath) }
     }
+    Complete-StartupStep
     Stop-StartupSplash
+    if ($StatusPath) { Remove-Item -LiteralPath $StatusPath -Force -ErrorAction SilentlyContinue }
 }
 
 function Show-AddShareDialog {

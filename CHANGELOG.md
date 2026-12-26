@@ -6,6 +6,18 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+- **Open in Explorer** (`Ctrl+O`) and **Copy path** (`Ctrl+C`) in the right-click menu of a share, and in the **Shares** menu of the standard look. Copy path works for several shares at once, one path per line.
+- The startup window lists each step while the GUI loads, with a check mark and the time it took, including the steps of the other PowerShell when the GUI moves to PowerShell 7 or back. The `DEBUG` log records the time of each step.
+
+### Changed
+- The check before connecting asks the server for a file sharing connection (TCP port 445, or 139 on old devices) instead of sending a ping first. A server that blocks ping is found at once instead of after about two seconds, and a server that is off is reported after the **UNC probe timeout** (3 seconds) instead of about six, for each share in **Connect all**.
+- When a server cannot be reached, Share Manager says why: the server name was not found, the server does not answer, or it is on but does not accept file sharing connections. Before, all of these were "Share host not reachable".
+
+### Fixed
+- A server that blocks ping could be reported as unreachable although it worked, because the second check did not use the saved password and had to start a new PowerShell within the timeout.
+- A background request made while another one was running could make the window stop answering for good. The window's own checks prevented this so far; such a request now gets its own background runner.
+
 ## [2.7.2] - 2026-12-08
 
 ### Added

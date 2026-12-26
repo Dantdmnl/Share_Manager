@@ -49,12 +49,21 @@ Press `F1` in the window for this list.
 | `F5` or `Ctrl+R` | Refresh connection states |
 | `Ctrl+Shift+F` | Reset filters |
 | `Enter` or double-click | Connect or disconnect the selected shares |
+| `Ctrl+O` | Open the selected connected share in Explorer |
+| `Ctrl+C` | Copy the paths of the selected shares |
 | `Ctrl+A` | Select all visible shares |
 | `Ctrl+Shift+A` | Connect all |
 | `Ctrl+D` | Disconnect all |
 | `Delete` | Remove the selected shares (after confirmation) |
 | `Ctrl+Shift+K` | Credential Center |
 | `Ctrl+L` | Switch to the CLI |
+
+## Open a share or copy its path
+
+Right-click a connected share and choose **Open in Explorer**, or press `Ctrl+O`, to open its
+drive. **Copy path** (`Ctrl+C`) copies the network path, such as `\\nas\photos`, to paste in a
+message or another program. With several shares selected it copies all paths, one per line. In the
+standard look both are also in the **Shares** menu.
 
 ## Several shares at once
 

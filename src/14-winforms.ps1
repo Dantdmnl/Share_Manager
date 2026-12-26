@@ -2,6 +2,7 @@
 
 function Show-GUI {
     Write-ActionLog -Message "Entering GUI mode" -Level INFO -Category 'Startup'
+    Write-StartupStep -Text 'Building the window'
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -294,6 +295,25 @@ public class ListViewItemComparer : IComparer {
     
     [void]$contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     
+    $openSelectedShare = {
+        $ids = & $getSelectedIds
+        if ($ids.Count -ne 1) { return }
+        Invoke-WinFormsCommand { Invoke-GuiOpenShare -ShareId $ids[0] -OnStatus $guiStatus }
+    }
+    $menuOpen = New-Object System.Windows.Forms.ToolStripMenuItem
+    $menuOpen.Text = "Open in Explorer"
+    $menuOpen.ShortcutKeyDisplayString = 'Ctrl+O'
+    $menuOpen.Add_Click({ & $openSelectedShare })
+    [void]$contextMenu.Items.Add($menuOpen)
+
+    $menuCopyPath = New-Object System.Windows.Forms.ToolStripMenuItem
+    $menuCopyPath.Text = "Copy Path"
+    $menuCopyPath.ShortcutKeyDisplayString = 'Ctrl+C'
+    $menuCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus })
+    [void]$contextMenu.Items.Add($menuCopyPath)
+
+    [void]$contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
     $menuEdit = New-Object System.Windows.Forms.ToolStripMenuItem
     $menuEdit.Text = "Edit..."
     $menuEdit.Add_Click({
@@ -789,6 +809,8 @@ public class ListViewItemComparer : IComparer {
         & $addShortcutRow 'Ctrl+A' 'Select all visible shares or active text' $groupSelection
         & $addShortcutRow 'Ctrl+Shift+A' 'Connect all enabled shares' $groupSelection
         & $addShortcutRow 'Ctrl+D' 'Disconnect all connected shares' $groupSelection
+        & $addShortcutRow 'Ctrl+O' 'Open the selected drive in Explorer' $groupSelection
+        & $addShortcutRow 'Ctrl+C' 'Copy the path of the selected share(s)' $groupSelection
         & $addShortcutRow 'Delete' 'Delete selected share(s)' $groupSelection
 
         & $addShortcutRow 'Ctrl+Shift+K' 'Open Credential Center' $groupCredentials
@@ -868,6 +890,18 @@ public class ListViewItemComparer : IComparer {
         $menuDisconnect.PerformClick()
     })
     $menuShares.DropDownItems.Add($miShareDisconnect) | Out-Null
+
+    $menuShares.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+    $miShareOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Open in Explorer")
+    $miShareOpen.ShortcutKeyDisplayString = 'Ctrl+O'
+    $miShareOpen.Add_Click({ & $openSelectedShare })
+    $menuShares.DropDownItems.Add($miShareOpen) | Out-Null
+
+    $miShareCopyPath = New-Object System.Windows.Forms.ToolStripMenuItem("Copy &Path")
+    $miShareCopyPath.ShortcutKeyDisplayString = 'Ctrl+C'
+    $miShareCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus })
+    $menuShares.DropDownItems.Add($miShareCopyPath) | Out-Null
 
     $menuShares.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
@@ -985,6 +1019,11 @@ public class ListViewItemComparer : IComparer {
         $miShareConnect.Enabled = $actions.CanConnect
         $menuDisconnect.Enabled = $actions.CanDisconnect
         $miShareDisconnect.Enabled = $actions.CanDisconnect
+        $menuOpen.Enabled = $actions.CanOpen
+        $miShareOpen.Enabled = $actions.CanOpen
+        $menuCopyPath.Enabled = $hasSelection
+        $miShareCopyPath.Enabled = $hasSelection
+        $menuCopyPath.Text = if ($actions.Count -gt 1) { "Copy $($actions.Count) Paths" } else { 'Copy Path' }
 
         $menuConnect.Text = "Connect$suffix"
         $menuDisconnect.Text = "Disconnect$suffix"
@@ -1329,6 +1368,18 @@ public class ListViewItemComparer : IComparer {
             $e.SuppressKeyPress = $true
             $e.Handled = $true
         }
+        # Ctrl+O: Open the selected drive in Explorer
+        elseif ($e.Control -and -not $e.Shift -and $e.KeyCode -eq 'O') {
+            & $openSelectedShare
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+        # Ctrl+C in the list: Copy the path of the selected share(s)
+        elseif ($e.Control -and -not $e.Shift -and $e.KeyCode -eq 'C' -and $form.ActiveControl -eq $listView -and $listView.SelectedItems.Count -gt 0) {
+            Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
         # Ctrl+D: Disconnect All
         elseif ($e.Control -and $e.KeyCode -eq 'D') {
             $btnDisconnectAll.PerformClick()
@@ -1349,6 +1400,7 @@ public class ListViewItemComparer : IComparer {
     })
     
     # Initial population; connection states are checked once the window is shown.
+    Write-StartupStep -Text 'Loading your shares'
     $script:WinFormsConnectionStates = @{}
     Update-ShareList -Cached
 
@@ -1414,6 +1466,7 @@ public class ListViewItemComparer : IComparer {
     })
 
     Start-GuiRunner
+    Write-StartupStep -Text 'Drawing the window'
     try {
         Enable-GuiFormScaling -Form $form
         [void]$form.ShowDialog()

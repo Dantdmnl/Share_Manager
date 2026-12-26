@@ -191,7 +191,7 @@ function Show-FluentShortcuts {
     $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $groups = [ordered]@{
         'Navigation and filters' = @(@('Ctrl+N', 'Add a share'), @('Ctrl+F', 'Search'), @('Esc', 'Clear search'), @('F5 or Ctrl+R', 'Refresh'), @('Ctrl+Shift+F', 'Reset filters'))
-        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
+        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+O', 'Open in Explorer'), @('Ctrl+C', 'Copy path'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
         'Other' = @(@('Ctrl+Shift+K', 'Credential Center'), @('Ctrl+L', 'Switch to CLI'), @('F1', 'Keyboard shortcuts'))
     }
     $groupPanel = $window.FindName('Groups')
@@ -280,6 +280,7 @@ function Show-FluentGUI {
         Shows the Fluent main window. Returns $false, before showing anything, if it cannot be built.
     #>
     Write-ActionLog -Message "Entering GUI mode (Fluent)" -Level INFO -Category 'Startup'
+    Write-StartupStep -Text 'Building the window'
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -411,6 +412,13 @@ function Show-FluentGUI {
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8CD;"/></MenuItem.Icon>
               </MenuItem>
               <Separator/>
+              <MenuItem x:Name="CtxOpen" Header="Open in Explorer" InputGestureText="Ctrl+O">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE838;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="CtxCopyPath" Header="Copy path" InputGestureText="Ctrl+C">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
+              </MenuItem>
+              <Separator/>
               <MenuItem x:Name="CtxEdit" Header="Edit...">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE70F;"/></MenuItem.Icon>
               </MenuItem>
@@ -528,7 +536,7 @@ function Show-FluentGUI {
         $ui = @{}
         foreach ($name in @('SummaryText', 'CategoryBox', 'SearchBox', 'SearchPlaceholder', 'FavoritesToggle', 'AddButton',
                 'ConnectAllButton', 'DisconnectAllButton', 'RefreshButton', 'CredentialsButton', 'MoreButton', 'ShareList',
-                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
+                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxOpen', 'CtxCopyPath', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
                 'CtxFavoriteIcon', 'CtxDelete', 'PathColumn', 'EmptyState', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody', 'EmptyAction',
                 'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreExportCredentials',
                 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreLogText', 'MoreLogEvents',
@@ -736,6 +744,11 @@ function Show-FluentGUI {
             if ($ids.Count -eq 0) { return }
             Invoke-FluentCommand { Invoke-GuiToggleSelectedConnections -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         }
+        function Invoke-FluentOpenShare {
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -ne 1) { return }
+            Invoke-FluentCommand { Invoke-GuiOpenShare -ShareId $ids[0] -OnStatus $guiStatus }
+        }
         function Invoke-FluentDelete {
             Invoke-FluentCommand { if (Invoke-GuiRemoveShares -ShareIds (Get-FluentSelectedIds)) { Update-FluentShareList -Cached } }
         }
@@ -799,6 +812,9 @@ function Show-FluentGUI {
             $ui.CtxDelete.IsEnabled = $actions.Count -gt 0 -and -not $busy
             $ui.CtxConnect.IsEnabled = $actions.CanConnect -and -not $busy
             $ui.CtxDisconnect.IsEnabled = $actions.CanDisconnect -and -not $busy
+            $ui.CtxOpen.IsEnabled = $actions.CanOpen -and -not $busy
+            $ui.CtxCopyPath.IsEnabled = $actions.Count -gt 0
+            $ui.CtxCopyPath.Header = if ($many) { "Copy $($actions.Count) paths" } else { 'Copy path' }
             $suffix = if ($many) { " $($actions.Count) shares" } else { '' }
             $ui.CtxConnect.Header = "Connect$suffix"
             $ui.CtxDisconnect.Header = "Disconnect$suffix"
@@ -818,6 +834,8 @@ function Show-FluentGUI {
             if ($ids.Count -eq 0) { return }
             Invoke-FluentCommand { Invoke-GuiDisconnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         })
+        $ui.CtxOpen.Add_Click({ Invoke-FluentOpenShare })
+        $ui.CtxCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (Get-FluentSelectedIds) -OnStatus $guiStatus })
         $ui.CtxEdit.Add_Click({ Invoke-FluentEdit })
         $ui.CtxToggleEnabled.Add_Click({
             $ids = @(Get-FluentSelectedIds)
@@ -947,6 +965,11 @@ function Show-FluentGUI {
                 'D' { if ($ctrl) { $ui.DisconnectAllButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))) } else { $handled = $false } }
                 'K' { if ($ctrl -and $shift) { Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } } else { $handled = $false } }
                 'L' { if ($ctrl) { Invoke-FluentSwitchToCli } else { $handled = $false } }
+                'O' { if ($ctrl -and -not $shift) { Invoke-FluentOpenShare } else { $handled = $false } }
+                'C' {
+                    if ($ctrl -and -not $shift -and -not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Copy-GuiSharePath -ShareIds (Get-FluentSelectedIds) -OnStatus $guiStatus }
+                    else { $handled = $false }
+                }
                 'F1' { Show-FluentShortcuts }
                 'Delete' { if (-not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentDelete } else { $handled = $false } }
                 'Return' { if (-not $inText -and $ui.ShareList.IsKeyboardFocusWithin -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentToggleConnection } else { $handled = $false } }
@@ -1009,6 +1032,7 @@ function Show-FluentGUI {
             if ($hint) { Show-FluentStatus -Message $hint -DurationMs 8000 }
         })
 
+        Write-StartupStep -Text 'Loading your shares'
         Update-FluentShareList -Cached
     } catch {
         Write-ActionLog -Message "Fluent interface could not be built: $_" -Level WARN -Category 'GUI'
@@ -1018,6 +1042,7 @@ function Show-FluentGUI {
     }
 
     Start-GuiRunner
+    Write-StartupStep -Text 'Drawing the window'
     Hide-ConsoleWindow
     try {
         [void]$window.ShowDialog()

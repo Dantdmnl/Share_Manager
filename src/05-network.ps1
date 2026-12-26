@@ -74,57 +74,122 @@ function Test-ValidUncPath {
     return $true
 }
 
-function Test-ShareOnline {
-    param ([string]$SharePath)
-    
-    # Validate UNC format first
-    if (-not (Test-ValidUncPath -Path $SharePath)) {
-        return $false
-    }
-    
-    if ($SharePath -match '^\\\\([^\\]+)\\') {
-        $shareHost = $Matches[1]
-    }
-    else {
-        return $false
-    }
+function Resolve-ShareHostAddress {
+    <# .SYNOPSIS
+        The IP addresses of the server in a share path, or the address itself. Empty when the name is
+        not found or the lookup takes too long.
+    #>
+    param([Parameter(Mandatory = $true)][string]$HostName, [int]$TimeoutMs = 5000)
+    # Windows writes IPv6 addresses in paths as fe80--1.ipv6-literal.net (s before a scope number).
+    $literal = if ($HostName -match '^(.+)\.ipv6-literal\.net$') { $Matches[1] -replace 's(?=\d+$)', '%' -replace '-', ':' } else { $HostName }
+    $parsed = $null
+    # TryParse also reads a plain number as an address, but a server can be named 123.
+    if ($literal -match '^(\d{1,3}\.){3}\d{1,3}$|:' -and [System.Net.IPAddress]::TryParse($literal, [ref]$parsed)) { return $parsed }
     try {
-        $reachable = Test-Connection -ComputerName $shareHost -Count 1 -Quiet -ErrorAction SilentlyContinue
-        if ($reachable) { return $true }
+        $lookup = [System.Net.Dns]::GetHostAddressesAsync($HostName)
+        if ($lookup.Wait($TimeoutMs)) { return @($lookup.Result) }
+        Write-ActionLog -Message "Name lookup took longer than $TimeoutMs ms: $HostName" -Level DEBUG -Category 'Network'
+    } catch {
+        Write-ActionLog -Message "Name lookup failed for ${HostName}: $($_.Exception.GetBaseException().Message)" -Level DEBUG -Category 'Network'
     }
-    catch {
-        $reachable = $false
+}
+
+function Test-ShareHostPort {
+    <# .SYNOPSIS
+        Whether one of the addresses accepts a connection on one of the ports. Tries all of them at
+        the same time, so an address that does not answer does not hold up the others.
+    #>
+    param([Parameter(Mandatory = $true)][System.Net.IPAddress[]]$Address, [int[]]$Port = @(445, 139), [int]$TimeoutMs = 3000)
+    $clients = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpClient]
+    $pending = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        foreach ($ip in @($Address | Select-Object -First 8)) {
+            foreach ($number in $Port) {
+                try {
+                    $client = New-Object System.Net.Sockets.TcpClient -ArgumentList $ip.AddressFamily
+                    $clients.Add($client)
+                    $pending.Add($client.ConnectAsync($ip, $number))
+                } catch {
+                    Write-ActionLog -Message "Port check could not start: $($_.Exception.Message)" -Level DEBUG -Category 'Network'
+                }
+            }
+        }
+        while ($pending.Count -gt 0) {
+            $remaining = $TimeoutMs - [int]$timer.ElapsedMilliseconds
+            if ($remaining -le 0) { return $false }
+            $index = [System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), $remaining)
+            if ($index -lt 0) { return $false }
+            if ($pending[$index].Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { return $true }
+            $pending.RemoveAt($index)
+        }
+        return $false
+    } finally {
+        foreach ($client in $clients) { $client.Close() }
     }
+}
 
-    # Fallback for environments where ICMP is blocked: quick UNC probe with timeout.
-    $uncTimeout = Get-PreferenceValue -Name "UncProbeTimeoutSeconds" -Default 3 -AsInteger
-    if ($uncTimeout -lt 1) { $uncTimeout = 1 }
-    if ($uncTimeout -gt 30) { $uncTimeout = 30 }
-
+function Test-ShareFolder {
+    <# .SYNOPSIS
+        Whether Windows can open a share path, asked in a separate process that is stopped after the
+        timeout. For paths that do not use Windows file sharing, such as WebDAV and Remote Desktop drives.
+    #>
+    param([Parameter(Mandatory = $true)][string]$SharePath, [int]$TimeoutSeconds = 3)
     $job = $null
     try {
-        $job = Start-Job -ScriptBlock {
-            param($path)
-            Test-Path $path
-        } -ArgumentList $SharePath
-
-        $completed = Wait-Job -Job $job -Timeout $uncTimeout
-        if ($completed) {
-            $result = Receive-Job -Job $job -ErrorAction SilentlyContinue
-            return [bool]$result
-        }
+        $job = Start-Job -ScriptBlock { param($Path) Test-Path -LiteralPath $Path } -ArgumentList $SharePath
+        if (Wait-Job -Job $job -Timeout $TimeoutSeconds) { return [bool](Receive-Job -Job $job -ErrorAction SilentlyContinue) }
+    } catch {
+        Write-ActionLog -Message "Share folder check failed: $_" -Level DEBUG -Category 'Network'
+    } finally {
+        if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
     }
-    catch {
-        return $false
-    }
-    finally {
-        if ($job) {
-            try { Stop-Job -Job $job -ErrorAction Stop | Out-Null } catch { }
-            try { Remove-Job -Job $job -Force | Out-Null } catch { }
-        }
-    }
-
     return $false
+}
+
+function Get-ShareHostState {
+    <#
+    .SYNOPSIS
+        Whether the server of a share can be reached, and if not, why. Returns State, Reachable (a
+        connection attempt makes sense) and Message (for the user; $null when online).
+    .DESCRIPTION
+        Online: the server accepts file sharing connections (TCP port 445, or 139 on old devices).
+        NoFileSharing: the server answers a ping but not those ports. Windows can still have another
+        way in, such as SMB over QUIC, so one attempt is worthwhile.
+        Unreachable: nothing answers. NameNotFound: the server name has no address.
+    #>
+    param([string]$SharePath)
+    $newState = { param($State, $Reachable, $Message) [PSCustomObject]@{ State = $State; Reachable = $Reachable; Message = $Message } }
+    if (-not (Test-ValidUncPath -Path $SharePath) -or $SharePath -notmatch '^\\\\([^\\]+)\\') {
+        return (& $newState 'InvalidPath' $false 'The share path is not valid. Use \\server\share.')
+    }
+    $shareHost = $Matches[1]
+    $timeout = [Math]::Min(30, [Math]::Max(1, (Get-PreferenceValue -Name 'UncProbeTimeoutSeconds' -Default 3 -AsInteger)))
+
+    # \\server@SSL\share is WebDAV, which uses web ports.
+    $addresses = @(if (-not $shareHost.Contains('@')) { Resolve-ShareHostAddress -HostName $shareHost -TimeoutMs ([Math]::Max(5, $timeout) * 1000) })
+    if ($addresses.Count -eq 0) {
+        # Names such as \\tsclient (Remote Desktop) belong to Windows itself and have no address.
+        if (Test-ShareFolder -SharePath $SharePath -TimeoutSeconds $timeout) { return (& $newState 'Online' $true $null) }
+        if ($shareHost.Contains('@')) { return (& $newState 'Unreachable' $false 'The server does not answer. Check that it is on, and that you are on the right network or VPN.') }
+        return (& $newState 'NameNotFound' $false 'The server name was not found. Check the spelling, and that you are on the right network or VPN.')
+    }
+
+    # The ping runs at the same time as the port check, and only explains a failure.
+    $ping = New-Object System.Net.NetworkInformation.Ping
+    try {
+        $reply = $null
+        try { $reply = $ping.SendPingAsync($addresses[0], $timeout * 1000) }
+        catch { Write-ActionLog -Message "Ping could not start: $($_.Exception.Message)" -Level DEBUG -Category 'Network' }
+        if (Test-ShareHostPort -Address $addresses -TimeoutMs ($timeout * 1000)) { return (& $newState 'Online' $true $null) }
+        $answers = $false
+        try { $answers = $reply -and $reply.Wait($timeout * 1000) -and $reply.Result.Status -eq [System.Net.NetworkInformation.IPStatus]::Success }
+        catch { Write-ActionLog -Message "Ping failed: $($_.Exception.GetBaseException().Message)" -Level DEBUG -Category 'Network' }
+    } finally { $ping.Dispose() }
+    if ($answers) {
+        return (& $newState 'NoFileSharing' $true 'The server is on, but does not accept file sharing connections (port 445). Check that file sharing is on and that no firewall blocks it.')
+    }
+    return (& $newState 'Unreachable' $false 'The server does not answer. Check that it is on, and that you are on the right network or VPN.')
 }
 
 function Test-DrivePath {
@@ -411,16 +476,17 @@ function Connect-NetworkShare {
         }
     }
 
-    if (-not (Test-ShareOnline -SharePath $SharePath)) {
+    $hostState = Get-ShareHostState -SharePath $SharePath
+    if (-not $hostState.Reachable) {
         if ($UseGUI -and -not $Silent) {
-            [void](Show-GuiMessage -Message ("Share host not reachable. Skipping mapping.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
+            [void](Show-GuiMessage -Message $hostState.Message -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
         }
         elseif (-not $UseGUI) {
-            Write-Host "Share host not reachable. Skipping mapping." -ForegroundColor Yellow
+            Write-Host $hostState.Message -ForegroundColor Yellow
         }
-        Write-ActionLog -Message "Skipped mapping $DriveLetter -> $SharePath (offline)" -Level DEBUG
+        Write-ActionLog -Message "Skipped mapping $DriveLetter -> $SharePath ($($hostState.State))" -Level DEBUG
         if ($ReturnStatus) {
-            return @{ Success = $false; ErrorType = "Offline"; ErrorMessage = "Share host not reachable" }
+            return @{ Success = $false; ErrorType = $hostState.State; ErrorMessage = $hostState.Message }
         }
         return
     }
@@ -460,7 +526,8 @@ function Connect-NetworkShare {
         if ($netUseTimeout -gt 120) { $netUseTimeout = 120 }
 
         # Enhanced retry logic with exponential backoff
-        $maxAttempts = $script:MAX_CONNECTION_RETRIES
+        # A server without file sharing gets one attempt: Windows may know another way in.
+        $maxAttempts = if ($hostState.State -eq 'NoFileSharing') { 1 } else { $script:MAX_CONNECTION_RETRIES }
         $mapped = $false
         $lastError = $null
         
@@ -572,6 +639,10 @@ function Connect-NetworkShare {
         }
         else {
             # Classify final error for user message
+            if ($hostState.State -eq 'NoFileSharing' -and $failure.Retry) {
+                # Windows only reports a missing path or a timeout; the server check knows why.
+                $failure = [PSCustomObject]@{ ErrorType = $hostState.State; Retry = $true; Message = $hostState.Message }
+            }
             $errorType = $failure.ErrorType
             $errorMsg = if ($failure.Message) { $failure.Message } else { "Connection failed after $([Math]::Min($attempt, $maxAttempts)) attempts. Check path and credentials." }
 

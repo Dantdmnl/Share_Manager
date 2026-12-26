@@ -18,7 +18,7 @@ names: **Reconnect at sign-in**, **Reconnect dropped drives**, **Replace an exis
 
 | Option | Default | Range | What it does |
 | --- | --- | --- | --- |
-| UNC probe timeout | 3 s | 1-30 s | How long to wait for a server to answer before reporting it unreachable. |
+| UNC probe timeout | 3 s | 1-30 s | How long to wait for a server to accept a file sharing connection before reporting it unreachable. Raise it for slow VPNs. |
 | Net use timeout | 15 s | 5-120 s | How long a connection attempt may take. Raise it for slow VPNs. |
 
 ## Startup

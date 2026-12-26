@@ -362,11 +362,82 @@ finally {
         }
     }
 
+    Context "Server check" {
+        BeforeEach {
+            Mock Get-PreferenceValue { return $Default }
+            Mock Write-ActionLog { }
+        }
+
+        It "finds an open port among closed ones, and reports closed ports" {
+            $loopback = [System.Net.IPAddress]::Loopback
+            $listener = New-Object System.Net.Sockets.TcpListener($loopback, 0)
+            $listener.Start()
+            $open = $listener.LocalEndpoint.Port
+            try {
+                Test-ShareHostPort -Address $loopback -Port 1, $open -TimeoutMs 5000 | Should Be $true
+            } finally { $listener.Stop() }
+            Test-ShareHostPort -Address $loopback -Port $open -TimeoutMs 5000 | Should Be $false
+        }
+
+        It "stops waiting for a server that does not answer" {
+            $timer = [System.Diagnostics.Stopwatch]::StartNew()
+            Test-ShareHostPort -Address ([System.Net.IPAddress]'192.0.2.1') -TimeoutMs 500 | Should Be $false
+            $timer.ElapsedMilliseconds | Should BeLessThan 4000
+        }
+
+        It "reads addresses without a name lookup, also IPv6 addresses written for a path" {
+            [string](Resolve-ShareHostAddress -HostName '192.168.1.10') | Should Be '192.168.1.10'
+            [string](Resolve-ShareHostAddress -HostName 'fd00--1.ipv6-literal.net') | Should Be 'fd00::1'
+        }
+
+        It "is online when a file sharing port answers" {
+            Mock Resolve-ShareHostAddress { return [System.Net.IPAddress]::Loopback }
+            Mock Test-ShareHostPort { return $true }
+            Mock Test-ShareFolder { return $false }
+            $state = Get-ShareHostState -SharePath '\\nas\backup'
+            $state.State | Should Be 'Online'
+            $state.Message | Should BeNullOrEmpty
+            Assert-MockCalled Test-ShareFolder -Times 0 -Exactly -Scope It
+        }
+
+        It "tells a server without file sharing from one that is off" {
+            Mock Test-ShareHostPort { return $false }
+            Mock Resolve-ShareHostAddress { return [System.Net.IPAddress]::Loopback }
+            $answers = Get-ShareHostState -SharePath '\\nas\backup'
+            $answers.State | Should Be 'NoFileSharing'
+            $answers.Reachable | Should Be $true
+            Mock Get-PreferenceValue { return 1 }
+            Mock Resolve-ShareHostAddress { return [System.Net.IPAddress]'192.0.2.1' }
+            $off = Get-ShareHostState -SharePath '\\nas\backup'
+            $off.State | Should Be 'Unreachable'
+            $off.Reachable | Should Be $false
+        }
+
+        It "says when the server name is not found, unless Windows can open the path itself" {
+            Mock Resolve-ShareHostAddress { }
+            Mock Test-ShareFolder { return $false }
+            (Get-ShareHostState -SharePath '\\nsa\backup').State | Should Be 'NameNotFound'
+            Mock Test-ShareFolder { return $true }
+            (Get-ShareHostState -SharePath '\\tsclient\C').State | Should Be 'Online'
+        }
+
+        It "does not check file sharing ports for WebDAV paths" {
+            Mock Resolve-ShareHostAddress { throw 'must not be called' }
+            Mock Test-ShareFolder { return $true }
+            (Get-ShareHostState -SharePath '\\cloud.example@SSL\dav').State | Should Be 'Online'
+        }
+
+        It "rejects an invalid path without checking anything" {
+            Mock Resolve-ShareHostAddress { throw 'must not be called' }
+            (Get-ShareHostState -SharePath 'nas').State | Should Be 'InvalidPath'
+        }
+    }
+
     Context "Mapping reliability contract" {
         It "refreshes persistent credentials without deleting them or blocking explicit mapping" {
             Mock Get-PreferenceValue { if ($Name -eq 'PersistentMapping') { return $true }; return $Default }
             Mock Test-DrivePath { return $false }
-            Mock Test-ShareOnline { return $true }
+            Mock Get-ShareHostState { return [PSCustomObject]@{ State = 'Online'; Reachable = $true; Message = $null } }
             Mock Save-WindowsCredential { return [PSCustomObject]@{ ExitCode = 1; Output = 'synthetic failure' } }
             Mock Invoke-CmdKeyDelete { throw 'Must not delete credentials during connect' }
             Mock Invoke-NetUseWithCredential { return [PSCustomObject]@{ ExitCode = 0; Output = '' } }
@@ -390,7 +461,7 @@ finally {
             param($Code, $Text, $Type)
             Mock Get-PreferenceValue { return $Default }
             Mock Test-DrivePath { return $false }
-            Mock Test-ShareOnline { return $true }
+            Mock Get-ShareHostState { return [PSCustomObject]@{ State = 'Online'; Reachable = $true; Message = $null } }
             Mock Start-Sleep { }
             Mock Write-ActionLog { }
             $script:MappingFailure = [PSCustomObject]@{ ExitCode = $Code; Output = $Text }
@@ -407,7 +478,7 @@ finally {
         It "retries a network timeout" {
             Mock Get-PreferenceValue { return $Default }
             Mock Test-DrivePath { return $false }
-            Mock Test-ShareOnline { return $true }
+            Mock Get-ShareHostState { return [PSCustomObject]@{ State = 'Online'; Reachable = $true; Message = $null } }
             Mock Start-Sleep { }
             Mock Write-ActionLog { }
             Mock Invoke-NetUseWithCredential { return [PSCustomObject]@{ ExitCode = 1460; Output = 'net use timed out after 15s' } }
@@ -417,6 +488,42 @@ finally {
 
             $result.ErrorType | Should Be 'NetworkTimeout'
             Assert-MockCalled Invoke-NetUseWithCredential -Times $script:MAX_CONNECTION_RETRIES -Exactly -Scope It
+        }
+
+        It "does not try to connect to a server that is not there, and says why" {
+            Mock Get-PreferenceValue { return $Default }
+            Mock Test-DrivePath { return $false }
+            Mock Get-ShareHostState { return [PSCustomObject]@{ State = 'NameNotFound'; Reachable = $false; Message = 'The server name was not found.' } }
+            Mock Invoke-NetUseWithCredential { }
+            Mock Write-ActionLog { }
+            $credential = New-Object System.Management.Automation.PSCredential('test-user', (ConvertTo-SecureString 'synthetic' -AsPlainText -Force))
+
+            $result = Connect-NetworkShare -DriveLetter Z -SharePath '\\srv\docs' -Credential $credential -Silent -ReturnStatus
+
+            $result.Success | Should Be $false
+            $result.ErrorType | Should Be 'NameNotFound'
+            $result.ErrorMessage | Should Be 'The server name was not found.'
+            Assert-MockCalled Invoke-NetUseWithCredential -Times 0 -Exactly -Scope It
+        }
+
+        It "lets Windows try once when the server is on without file sharing, and explains a failure" {
+            Mock Get-PreferenceValue { return $Default }
+            Mock Test-DrivePath { return $false }
+            Mock Start-Sleep { }
+            Mock Write-ActionLog { }
+            Mock Get-ShareHostState { return [PSCustomObject]@{ State = 'NoFileSharing'; Reachable = $true; Message = 'No file sharing.' } }
+            $script:MappingFailure = [PSCustomObject]@{ ExitCode = 53; Output = 'System error 53 has occurred.' }
+            Mock Invoke-NetUseWithCredential { return $script:MappingFailure }
+            $credential = New-Object System.Management.Automation.PSCredential('test-user', (ConvertTo-SecureString 'synthetic' -AsPlainText -Force))
+
+            $result = Connect-NetworkShare -DriveLetter Z -SharePath '\\srv\docs' -Credential $credential -Silent -ReturnStatus
+            $result.ErrorType | Should Be 'NoFileSharing'
+            $result.ErrorMessage | Should Be 'No file sharing.'
+            Assert-MockCalled Invoke-NetUseWithCredential -Times 1 -Exactly -Scope It
+
+            # An answer about the account means Windows did reach the server: keep that message.
+            $script:MappingFailure = [PSCustomObject]@{ ExitCode = 1326; Output = 'System error 1326 has occurred.' }
+            (Connect-NetworkShare -DriveLetter Z -SharePath '\\srv\docs' -Credential $credential -Silent -ReturnStatus).ErrorType | Should Be 'Authentication'
         }
 
         It "keeps the server credential on disconnect while another share uses the same server" {
@@ -581,6 +688,28 @@ finally {
             Assert-MockCalled Invoke-GuiDisconnectSelectedShares -Times 1 -Exactly -Scope It
         }
 
+        It "opens a connected share in Explorer, and only a connected one" {
+            Mock Start-Process { }
+            Mock Get-ShareConfiguration { return ($script:SelShares | Where-Object { $_.Id -eq $ShareId }) }
+            Mock Test-ShareConnection { return ($DriveLetter -eq 'G') }
+            Invoke-GuiOpenShare -ShareId '1' -OnStatus $script:OnStatus
+            Assert-MockCalled Start-Process -Times 1 -Exactly -Scope It -ParameterFilter { $FilePath -like '*\explorer.exe' -and "$ArgumentList" -eq 'G:\' }
+            Invoke-GuiOpenShare -ShareId '2' -OnStatus $script:OnStatus
+            Assert-MockCalled Start-Process -Times 1 -Exactly -Scope It
+            $script:StatusLog[-1] | Should Match 'Connect Beta first'
+        }
+
+        It "copies the paths of the selected shares, one per line" {
+            $script:Copied = $null
+            Mock Set-GuiClipboardText { $script:Copied = $Text; return $true }
+            Copy-GuiSharePath -ShareIds @('1', '3') -OnStatus $script:OnStatus
+            $script:Copied | Should Be "\\nas\alpha`r`n\\nas\gamma"
+            $script:StatusLog[-1] | Should Be '2 paths copied'
+            Mock Set-GuiClipboardText { return $false }
+            Copy-GuiSharePath -ShareIds @('1') -OnStatus $script:OnStatus
+            $script:StatusLog[-1] | Should Match 'clipboard is in use'
+        }
+
         It "offers the actions that apply to a selection" {
             $rows = @(
                 [PSCustomObject]@{ Id = '1'; Enabled = $true; IsConnected = $true; IsFavorite = $true },
@@ -591,6 +720,9 @@ finally {
             $actions.CanDisconnect | Should Be $true
             $actions.Enable | Should Be $true
             $actions.Favorite | Should Be $false
+            $actions.CanOpen | Should Be $false
+            (Get-GuiSelectionActions -Rows $rows[0]).CanOpen | Should Be $true
+            (Get-GuiSelectionActions -Rows $rows[1]).CanOpen | Should Be $false
             $none = Get-GuiSelectionActions -Rows @()
             ($none.CanConnect -or $none.CanDisconnect -or $none.Enable) | Should Be $false
         }
@@ -1968,6 +2100,61 @@ finally {
             } finally { $ready.Dispose(); $script:StartupSignalName = $null }
         }
 
+        It "times each startup step and reads the lines another process wrote" {
+            $script:StartupSplash = $null; $script:StartupSignalName = $null
+            $script:StartupDoneSteps = $null; $script:StartupCurrentStep = $null
+            try {
+                Write-StartupStep -Text 'Choosing the window style'
+                $script:StartupCurrentStep.Started = $script:StartupCurrentStep.Started - 5000000
+                Write-StartupStep -Text 'Building the window'
+                $lines = @(Get-StartupStepLines)
+                $lines.Count | Should Be 2
+                $parsed = ConvertFrom-StartupStepLines -Lines $lines
+                $parsed.Done.Count | Should Be 1
+                [long]($parsed.Done[0].Split("`t")[2]) | Should Not BeLessThan 500
+                $parsed.Current.Text | Should Be 'Building the window'
+                (ConvertFrom-StartupStepLines -Lines @('', 'no tab', "Text`tnot a number")) | Should BeNullOrEmpty
+            } finally { $script:StartupDoneSteps = $null; $script:StartupCurrentStep = $null; $script:StartupFirstTicks = $null }
+        }
+
+        It "writes the steps to a file only for its own kind of signal name" {
+            (Get-StartupStatusPath -SignalName '') | Should BeNullOrEmpty
+            (Get-StartupStatusPath -SignalName 'Local\..\..\evil') | Should BeNullOrEmpty
+            $path = Get-StartupStatusPath -SignalName 'Local\ShareManagerStartup_0123456789abcdef0123456789abcdef'
+            [System.IO.Path]::GetFileName($path) | Should Be 'ShareManagerStartup_0123456789abcdef0123456789abcdef.status'
+        }
+
+        It "removes the steps file when the GUI is ready" {
+            $script:StartupSignalName = 'Local\ShareManagerStartup_' + [guid]::NewGuid().ToString('N')
+            $path = Get-StartupStatusPath -SignalName $script:StartupSignalName
+            try {
+                Write-StartupStep -Text 'Building the window'
+                Test-Path -LiteralPath $path | Should Be $true
+                Complete-StartupSplash
+                Test-Path -LiteralPath $path | Should Be $false
+            } finally {
+                $script:StartupSignalName = $null; $script:StartupDoneSteps = $null; $script:StartupCurrentStep = $null
+                Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "shows the steps of the process it started after its own" {
+            $script:StartupSignalName = $null; $script:StartupDoneSteps = $null
+            $script:StartupCurrentStep = @{ Text = 'Starting PowerShell 7.5.0 for the Windows 11 style'; Started = [long]1000000 }
+            $sync = @{ Status = ''; StatusStarted = [long]0; Steps = [string[]]@() }
+            $script:StartupSplash = @{ Sync = $sync }
+            $path = Join-Path $script:TestRoot 'child.status'
+            [System.IO.File]::WriteAllLines($path, [string[]]@("Choosing the window style`t31000000`t200", "Building the window`t33000000"))
+            try {
+                (Show-StartupChildSteps -Path $path) | Should Be $true
+                (Show-StartupChildSteps -Path (Join-Path $script:TestRoot 'missing.status')) | Should Be $false
+            } finally { $script:StartupSplash = $null; $script:StartupDoneSteps = $null; $script:StartupCurrentStep = $null }
+            @($sync.Steps).Count | Should Be 2
+            @($sync.Steps)[0] | Should Be "Starting PowerShell 7.5.0 for the Windows 11 style`t1000000`t3000"
+            $sync.Status | Should Be 'Building the window'
+            $sync.StatusStarted | Should Be 33000000
+        }
+
         It "shows no own startup window when a parent process shows one" {
             Mock Test-GuiAvailability { [PSCustomObject]@{ Available = $true; Reason = $null } }
             Mock Test-TerminalHostedConsole { $false }
@@ -2687,6 +2874,22 @@ finally {
             $script:GuiRunner | Should BeNullOrEmpty
             (Invoke-GuiRunner -ArgumentList @(2, 5) -ScriptBlock { param($a, $b) $a + $b }) | Should Be 7
             [int]$script:GuiRunnerDepth | Should Be 0
+        }
+
+        It "gives a request made during another one its own runner, instead of waiting forever" {
+            $script:GuiRunner = @{ InUse = $false; Stopped = $false }
+            try {
+                Mock New-GuiRunnerInstance { return @{ InUse = $false; Stopped = $false; Spare = $true } }
+                (Get-GuiFreeRunner).ContainsKey('Spare') | Should Be $false
+                $script:GuiRunner.InUse = $true
+                $spare = Get-GuiFreeRunner
+                $spare.Spare | Should Be $true
+                (Get-GuiFreeRunner).Spare | Should Be $true
+                Assert-MockCalled New-GuiRunnerInstance -Times 1 -Exactly -Scope It
+                $spare.InUse = $true
+                [void](Get-GuiFreeRunner)
+                Assert-MockCalled New-GuiRunnerInstance -Times 2 -Exactly -Scope It
+            } finally { $script:GuiRunner = $null; $script:GuiRunnerSpares = $null }
         }
 
         It "checks connection states for each drive letter once" {

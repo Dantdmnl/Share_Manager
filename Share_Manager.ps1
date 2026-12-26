@@ -164,9 +164,14 @@ $script:PowerShell7InstalledThisSession = $false
 # Startup window while the GUI loads, and the signal from a parent process that shows it.
 $script:StartupSplash = $null
 $script:StartupSignalName = $null
+# Startup steps, shown in the startup window and timed in the log (see Write-StartupStep).
+$script:StartupCurrentStep = $null
+$script:StartupDoneSteps = $null
+$script:StartupFirstTicks = $null
 $script:LastStartedProcess = $null
 # Background runner for GUI network work (see Invoke-GuiRunner). 'Inline' runs work on the GUI thread.
 $script:GuiRunner = $null
+$script:GuiRunnerSpares = $null
 $script:GuiRunnerMode = 'Background'
 $script:GuiRunnerDepth = 0
 $script:GuiBusyChanged = $null
@@ -1773,10 +1778,11 @@ function Get-DetailedShareStatus {
         return $null 
     }
     
+    $hostState = Get-ShareHostState -SharePath $share.SharePath
     $status = [PSCustomObject]@{
         Share = $share
         IsConnected = Test-ShareConnection -DriveLetter $share.DriveLetter
-        HostOnline = Test-ShareOnline -SharePath $share.SharePath
+        HostOnline = $hostState.State -eq 'Online'
         HasCredentials = $null -ne (Get-CredentialForShare -Username $share.Username)
         DriveAvailable = -not (Test-Path "$($share.DriveLetter):")
     }
@@ -1784,7 +1790,7 @@ function Get-DetailedShareStatus {
     # Determine issue if not connected
     if (-not $status.IsConnected) {
         if (-not $status.HostOnline) {
-            $status | Add-Member -NotePropertyName Issue -NotePropertyValue "Host offline or unreachable"
+            $status | Add-Member -NotePropertyName Issue -NotePropertyValue $hostState.Message
         } elseif (-not $status.HasCredentials) {
             $status | Add-Member -NotePropertyName Issue -NotePropertyValue "No credentials available"
         } elseif (-not $status.DriveAvailable) {
@@ -2769,57 +2775,122 @@ function Test-ValidUncPath {
     return $true
 }
 
-function Test-ShareOnline {
-    param ([string]$SharePath)
-    
-    # Validate UNC format first
-    if (-not (Test-ValidUncPath -Path $SharePath)) {
-        return $false
-    }
-    
-    if ($SharePath -match '^\\\\([^\\]+)\\') {
-        $shareHost = $Matches[1]
-    }
-    else {
-        return $false
-    }
+function Resolve-ShareHostAddress {
+    <# .SYNOPSIS
+        The IP addresses of the server in a share path, or the address itself. Empty when the name is
+        not found or the lookup takes too long.
+    #>
+    param([Parameter(Mandatory = $true)][string]$HostName, [int]$TimeoutMs = 5000)
+    # Windows writes IPv6 addresses in paths as fe80--1.ipv6-literal.net (s before a scope number).
+    $literal = if ($HostName -match '^(.+)\.ipv6-literal\.net$') { $Matches[1] -replace 's(?=\d+$)', '%' -replace '-', ':' } else { $HostName }
+    $parsed = $null
+    # TryParse also reads a plain number as an address, but a server can be named 123.
+    if ($literal -match '^(\d{1,3}\.){3}\d{1,3}$|:' -and [System.Net.IPAddress]::TryParse($literal, [ref]$parsed)) { return $parsed }
     try {
-        $reachable = Test-Connection -ComputerName $shareHost -Count 1 -Quiet -ErrorAction SilentlyContinue
-        if ($reachable) { return $true }
+        $lookup = [System.Net.Dns]::GetHostAddressesAsync($HostName)
+        if ($lookup.Wait($TimeoutMs)) { return @($lookup.Result) }
+        Write-ActionLog -Message "Name lookup took longer than $TimeoutMs ms: $HostName" -Level DEBUG -Category 'Network'
+    } catch {
+        Write-ActionLog -Message "Name lookup failed for ${HostName}: $($_.Exception.GetBaseException().Message)" -Level DEBUG -Category 'Network'
     }
-    catch {
-        $reachable = $false
+}
+
+function Test-ShareHostPort {
+    <# .SYNOPSIS
+        Whether one of the addresses accepts a connection on one of the ports. Tries all of them at
+        the same time, so an address that does not answer does not hold up the others.
+    #>
+    param([Parameter(Mandatory = $true)][System.Net.IPAddress[]]$Address, [int[]]$Port = @(445, 139), [int]$TimeoutMs = 3000)
+    $clients = New-Object System.Collections.Generic.List[System.Net.Sockets.TcpClient]
+    $pending = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        foreach ($ip in @($Address | Select-Object -First 8)) {
+            foreach ($number in $Port) {
+                try {
+                    $client = New-Object System.Net.Sockets.TcpClient -ArgumentList $ip.AddressFamily
+                    $clients.Add($client)
+                    $pending.Add($client.ConnectAsync($ip, $number))
+                } catch {
+                    Write-ActionLog -Message "Port check could not start: $($_.Exception.Message)" -Level DEBUG -Category 'Network'
+                }
+            }
+        }
+        while ($pending.Count -gt 0) {
+            $remaining = $TimeoutMs - [int]$timer.ElapsedMilliseconds
+            if ($remaining -le 0) { return $false }
+            $index = [System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), $remaining)
+            if ($index -lt 0) { return $false }
+            if ($pending[$index].Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { return $true }
+            $pending.RemoveAt($index)
+        }
+        return $false
+    } finally {
+        foreach ($client in $clients) { $client.Close() }
     }
+}
 
-    # Fallback for environments where ICMP is blocked: quick UNC probe with timeout.
-    $uncTimeout = Get-PreferenceValue -Name "UncProbeTimeoutSeconds" -Default 3 -AsInteger
-    if ($uncTimeout -lt 1) { $uncTimeout = 1 }
-    if ($uncTimeout -gt 30) { $uncTimeout = 30 }
-
+function Test-ShareFolder {
+    <# .SYNOPSIS
+        Whether Windows can open a share path, asked in a separate process that is stopped after the
+        timeout. For paths that do not use Windows file sharing, such as WebDAV and Remote Desktop drives.
+    #>
+    param([Parameter(Mandatory = $true)][string]$SharePath, [int]$TimeoutSeconds = 3)
     $job = $null
     try {
-        $job = Start-Job -ScriptBlock {
-            param($path)
-            Test-Path $path
-        } -ArgumentList $SharePath
-
-        $completed = Wait-Job -Job $job -Timeout $uncTimeout
-        if ($completed) {
-            $result = Receive-Job -Job $job -ErrorAction SilentlyContinue
-            return [bool]$result
-        }
+        $job = Start-Job -ScriptBlock { param($Path) Test-Path -LiteralPath $Path } -ArgumentList $SharePath
+        if (Wait-Job -Job $job -Timeout $TimeoutSeconds) { return [bool](Receive-Job -Job $job -ErrorAction SilentlyContinue) }
+    } catch {
+        Write-ActionLog -Message "Share folder check failed: $_" -Level DEBUG -Category 'Network'
+    } finally {
+        if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
     }
-    catch {
-        return $false
-    }
-    finally {
-        if ($job) {
-            try { Stop-Job -Job $job -ErrorAction Stop | Out-Null } catch { }
-            try { Remove-Job -Job $job -Force | Out-Null } catch { }
-        }
-    }
-
     return $false
+}
+
+function Get-ShareHostState {
+    <#
+    .SYNOPSIS
+        Whether the server of a share can be reached, and if not, why. Returns State, Reachable (a
+        connection attempt makes sense) and Message (for the user; $null when online).
+    .DESCRIPTION
+        Online: the server accepts file sharing connections (TCP port 445, or 139 on old devices).
+        NoFileSharing: the server answers a ping but not those ports. Windows can still have another
+        way in, such as SMB over QUIC, so one attempt is worthwhile.
+        Unreachable: nothing answers. NameNotFound: the server name has no address.
+    #>
+    param([string]$SharePath)
+    $newState = { param($State, $Reachable, $Message) [PSCustomObject]@{ State = $State; Reachable = $Reachable; Message = $Message } }
+    if (-not (Test-ValidUncPath -Path $SharePath) -or $SharePath -notmatch '^\\\\([^\\]+)\\') {
+        return (& $newState 'InvalidPath' $false 'The share path is not valid. Use \\server\share.')
+    }
+    $shareHost = $Matches[1]
+    $timeout = [Math]::Min(30, [Math]::Max(1, (Get-PreferenceValue -Name 'UncProbeTimeoutSeconds' -Default 3 -AsInteger)))
+
+    # \\server@SSL\share is WebDAV, which uses web ports.
+    $addresses = @(if (-not $shareHost.Contains('@')) { Resolve-ShareHostAddress -HostName $shareHost -TimeoutMs ([Math]::Max(5, $timeout) * 1000) })
+    if ($addresses.Count -eq 0) {
+        # Names such as \\tsclient (Remote Desktop) belong to Windows itself and have no address.
+        if (Test-ShareFolder -SharePath $SharePath -TimeoutSeconds $timeout) { return (& $newState 'Online' $true $null) }
+        if ($shareHost.Contains('@')) { return (& $newState 'Unreachable' $false 'The server does not answer. Check that it is on, and that you are on the right network or VPN.') }
+        return (& $newState 'NameNotFound' $false 'The server name was not found. Check the spelling, and that you are on the right network or VPN.')
+    }
+
+    # The ping runs at the same time as the port check, and only explains a failure.
+    $ping = New-Object System.Net.NetworkInformation.Ping
+    try {
+        $reply = $null
+        try { $reply = $ping.SendPingAsync($addresses[0], $timeout * 1000) }
+        catch { Write-ActionLog -Message "Ping could not start: $($_.Exception.Message)" -Level DEBUG -Category 'Network' }
+        if (Test-ShareHostPort -Address $addresses -TimeoutMs ($timeout * 1000)) { return (& $newState 'Online' $true $null) }
+        $answers = $false
+        try { $answers = $reply -and $reply.Wait($timeout * 1000) -and $reply.Result.Status -eq [System.Net.NetworkInformation.IPStatus]::Success }
+        catch { Write-ActionLog -Message "Ping failed: $($_.Exception.GetBaseException().Message)" -Level DEBUG -Category 'Network' }
+    } finally { $ping.Dispose() }
+    if ($answers) {
+        return (& $newState 'NoFileSharing' $true 'The server is on, but does not accept file sharing connections (port 445). Check that file sharing is on and that no firewall blocks it.')
+    }
+    return (& $newState 'Unreachable' $false 'The server does not answer. Check that it is on, and that you are on the right network or VPN.')
 }
 
 function Test-DrivePath {
@@ -3106,16 +3177,17 @@ function Connect-NetworkShare {
         }
     }
 
-    if (-not (Test-ShareOnline -SharePath $SharePath)) {
+    $hostState = Get-ShareHostState -SharePath $SharePath
+    if (-not $hostState.Reachable) {
         if ($UseGUI -and -not $Silent) {
-            [void](Show-GuiMessage -Message ("Share host not reachable. Skipping mapping.") -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
+            [void](Show-GuiMessage -Message $hostState.Message -Title ("Share Manager v$version") -Buttons 'OK' -Icon 'Warning')
         }
         elseif (-not $UseGUI) {
-            Write-Host "Share host not reachable. Skipping mapping." -ForegroundColor Yellow
+            Write-Host $hostState.Message -ForegroundColor Yellow
         }
-        Write-ActionLog -Message "Skipped mapping $DriveLetter -> $SharePath (offline)" -Level DEBUG
+        Write-ActionLog -Message "Skipped mapping $DriveLetter -> $SharePath ($($hostState.State))" -Level DEBUG
         if ($ReturnStatus) {
-            return @{ Success = $false; ErrorType = "Offline"; ErrorMessage = "Share host not reachable" }
+            return @{ Success = $false; ErrorType = $hostState.State; ErrorMessage = $hostState.Message }
         }
         return
     }
@@ -3155,7 +3227,8 @@ function Connect-NetworkShare {
         if ($netUseTimeout -gt 120) { $netUseTimeout = 120 }
 
         # Enhanced retry logic with exponential backoff
-        $maxAttempts = $script:MAX_CONNECTION_RETRIES
+        # A server without file sharing gets one attempt: Windows may know another way in.
+        $maxAttempts = if ($hostState.State -eq 'NoFileSharing') { 1 } else { $script:MAX_CONNECTION_RETRIES }
         $mapped = $false
         $lastError = $null
         
@@ -3267,6 +3340,10 @@ function Connect-NetworkShare {
         }
         else {
             # Classify final error for user message
+            if ($hostState.State -eq 'NoFileSharing' -and $failure.Retry) {
+                # Windows only reports a missing path or a timeout; the server check knows why.
+                $failure = [PSCustomObject]@{ ErrorType = $hostState.State; Retry = $true; Message = $hostState.Message }
+            }
             $errorType = $failure.ErrorType
             $errorMsg = if ($failure.Message) { $failure.Message } else { "Connection failed after $([Math]::Min($attempt, $maxAttempts)) attempts. Check path and credentials." }
 
@@ -4739,6 +4816,7 @@ function Resolve-GuiHost {
         $windowsPowerShell = Get-WindowsPowerShellPath
         if ($windowsPowerShell) {
             Write-ActionLog -Message 'Opening the standard window in Windows PowerShell 5.1' -Category 'Host'
+            Write-StartupStep -Text 'Starting Windows PowerShell 5.1 for the standard window'
             Start-ShareManagerProcess -Mode GUI -HostPath $windowsPowerShell -NoHostSwitch
             return 'Relaunched'
         }
@@ -4770,6 +4848,7 @@ function Select-GuiHost {
         }
         'Relaunch' {
             Write-Host "Opening Share Manager in PowerShell $($pwsh.Version)..." -ForegroundColor Cyan
+            Write-StartupStep -Text "Starting PowerShell $($pwsh.Version) for the Windows 11 style"
             Start-ShareManagerProcess -Mode GUI -HostPath $pwsh.Path -NoHostSwitch
             return 'Relaunched'
         }
@@ -4788,6 +4867,7 @@ function Select-GuiHost {
             if (-not (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade'))) { return 'Standard' }
             $ready = Get-PowerShell7Installation
             [void](Show-GuiMessage -Message 'PowerShell 7 is ready. Share Manager will reopen with the modern interface.' -Title 'Share Manager')
+            Write-StartupStep -Text "Starting PowerShell $($ready.Version) for the Windows 11 style"
             Start-ShareManagerProcess -Mode GUI -HostPath $ready.Path -NoHostSwitch
             return 'Relaunched'
         }
@@ -4807,7 +4887,7 @@ function Resolve-GuiHostWithHandoff {
         $env:SM_STARTUP_SIGNAL = $name
         try { $choice = Resolve-GuiHost -AllowOffer:$AllowOffer -NoHostSwitch:$NoHostSwitch -Theme $Theme }
         finally { $env:SM_STARTUP_SIGNAL = $null }
-        if ($choice -eq 'Relaunched') { Wait-StartupHandoff -Ready $ready }
+        if ($choice -eq 'Relaunched') { Wait-StartupHandoff -Ready $ready -StatusPath (Get-StartupStatusPath -SignalName $name) }
         return $choice
     } finally {
         $ready.Dispose()
@@ -4897,12 +4977,18 @@ function Start-GuiMode {
     if (-not $script:StartupSignalName) { Start-StartupSplash }
 
     try {
+        # In a process started by another one, the first step also says that this one is running.
+        Write-StartupStep -Text $(if ($script:StartupSignalName) { "PowerShell $($PSVersionTable.PSVersion) is running; choosing the window" } else { 'Choosing the window style' })
         # Move to PowerShell 7 before setup when it is installed. GUI setup defaults to Modern.
         $planTheme = if ($NeedsSetup) { 'Modern' } else { $null }
         $hostChoice = Resolve-GuiHostWithHandoff -NoHostSwitch:$NoHostSwitch -Theme $planTheme
         if ($hostChoice -eq 'Relaunched') { return }
-        if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
+        if ($hostChoice -eq 'Fluent') {
+            Write-StartupStep -Text 'Loading WPF and the Windows 11 theme'
+            Initialize-FluentGuiRuntime
+        }
         # Load the background runner while setup or the main window is prepared.
+        Write-StartupStep -Text 'Starting the background runner'
         Start-GuiRunner
 
         if ($NeedsSetup) {
@@ -4917,10 +5003,9 @@ function Start-GuiMode {
             if ($hostChoice -eq 'Relaunched') { return }
             if ($hostChoice -eq 'Fluent') { Initialize-FluentGuiRuntime }
         }
-        Set-StartupSplashStatus -Status 'Loading your shares...'
-
         # Ensure automap scripts exist and match this version when persistent mapping is enabled.
         if (Get-PreferenceValue -Name "PersistentMapping" -Default $false -AsBoolean) {
+            Write-StartupStep -Text 'Checking reconnect at logon'
             Install-LogonScript -Silent
         }
 
@@ -9054,13 +9139,18 @@ function Set-GuiForeground {
 
 function Get-StartupSplashSource {
     <# .SYNOPSIS
-        C# for the startup window. It draws and animates on its own background thread without running
-        PowerShell, so it cannot fail when PowerShell stops a pipeline, and it ends with the process.
+        C# for the startup window. It draws and animates on its own thread without running
+        PowerShell, so it keeps moving while PowerShell loads the window, and ends with the process.
+        It lists the startup steps: those done with a check mark and their time, the current one
+        with a spinner and the time it has taken so far.
     #>
     return @'
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -9071,7 +9161,9 @@ public sealed class ShareManagerSplash
     private readonly Color accent;
     private readonly ManualResetEvent closed = new ManualResetEvent(false);
 
-    // sync is shared with PowerShell: Status is the text to show, Close set to true closes the window.
+    // sync is shared with PowerShell. Status: the current step; StatusStarted: when it started
+    // (UTC ticks); Steps: the steps done, as "text<tab>start<tab>milliseconds"; Version: the
+    // script version; Close set to true closes the window.
     public ShareManagerSplash(IDictionary sync, bool dark, int accentRgb)
     {
         this.sync = sync;
@@ -9087,19 +9179,37 @@ public sealed class ShareManagerSplash
         thread.Start();
     }
 
-    public bool WaitClosed(int timeoutMilliseconds)
+    public bool WaitClosed(int timeoutMilliseconds) { return closed.WaitOne(timeoutMilliseconds); }
+
+    internal bool CloseRequested { get { object value = sync["Close"]; return value is bool && (bool)value; } }
+
+    internal string Status { get { return Convert.ToString(sync["Status"]); } }
+
+    internal string Version { get { return Convert.ToString(sync["Version"]); } }
+
+    internal long StatusStarted
     {
-        return closed.WaitOne(timeoutMilliseconds);
+        get
+        {
+            try { return Convert.ToInt64(sync["StatusStarted"], CultureInfo.InvariantCulture); }
+            catch (Exception) { return 0; }
+        }
     }
 
-    internal bool CloseRequested
+    internal List<string[]> Steps
     {
-        get { object value = sync["Close"]; return value is bool && (bool)value; }
-    }
-
-    internal string Status
-    {
-        get { return Convert.ToString(sync["Status"]); }
+        get
+        {
+            List<string[]> steps = new List<string[]>();
+            IEnumerable values = sync["Steps"] as IEnumerable;
+            if (values == null || values is string) { return steps; }
+            foreach (object value in values)
+            {
+                string text = Convert.ToString(value);
+                if (!string.IsNullOrEmpty(text)) { steps.Add(text.Split('\t')); }
+            }
+            return steps;
+        }
     }
 
     private void Run()
@@ -9108,15 +9218,12 @@ public sealed class ShareManagerSplash
         {
             if (!CloseRequested)
             {
-                using (SplashForm form = new SplashForm(this, dark, accent))
-                {
-                    Application.Run(form);
-                }
+                using (SplashForm form = new SplashForm(this, dark, accent)) { Application.Run(form); }
             }
         }
         catch (Exception exception)
         {
-            // The startup window is a courtesy: it never stops Share Manager. The reason goes to the log.
+            // The startup window is a courtesy: it never stops the script. The reason goes to the log.
             sync["Error"] = exception.Message;
         }
         finally
@@ -9127,6 +9234,7 @@ public sealed class ShareManagerSplash
 
     private sealed class SplashForm : Form
     {
+        private const int MaxRows = 8;
         private readonly ShareManagerSplash owner;
         private readonly Color textColor;
         private readonly Color mutedColor;
@@ -9135,6 +9243,7 @@ public sealed class ShareManagerSplash
         private readonly Color accentColor;
         private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
         private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly Font currentFont = new Font("Segoe UI Semibold", 9.5F);
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private int position;
 
@@ -9147,7 +9256,7 @@ public sealed class ShareManagerSplash
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(360, 132);
+            ClientSize = new Size(480, 312);
             ShowInTaskbar = true;
             Icon = SystemIcons.Application;
             BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
@@ -9185,27 +9294,112 @@ public sealed class ShareManagerSplash
             return graphics.DpiX / 96F;
         }
 
+        private static string FormatSeconds(double milliseconds)
+        {
+            double value = Math.Max(0, milliseconds);
+            if (value < 1000) { return Math.Round(value).ToString("0", CultureInfo.InvariantCulture) + " ms"; }
+            return (value / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " s";
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             float scale = GetScale(g);
             int width = ClientSize.Width;
             int height = ClientSize.Height;
+            int left = (int)(24 * scale);
+            int right = width - left;
             using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
-            // TextRenderer draws with GDI and follows the Windows ClearType setting.
-            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "Share Manager", titleFont, new Point(left, (int)(20 * scale)), textColor, TextFormatFlags.NoPadding);
+            string version = owner.Version;
+            if (!string.IsNullOrEmpty(version))
+            {
+                Rectangle versionBox = new Rectangle(left, (int)(20 * scale), right - left, (int)(28 * scale));
+                TextRenderer.DrawText(g, "Version " + version, textFont, versionBox, mutedColor, TextFormatFlags.NoPadding | TextFormatFlags.Right | TextFormatFlags.Bottom);
+            }
+
+            // The steps: the last few done, then the current one.
+            List<string[]> steps = owner.Steps;
+            string status = owner.Status;
+            bool hasCurrent = !string.IsNullOrEmpty(status);
+            int total = steps.Count + (hasCurrent ? 1 : 0);
+            int first = Math.Max(0, total - MaxRows);
+            int rowHeight = (int)(26 * scale);
+            int top = (int)(62 * scale);
+            int textLeft = left + (int)(24 * scale);
+            int timeWidth = (int)(64 * scale);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int row = 0;
+            for (int i = first; i < steps.Count; i++)
+            {
+                string[] parts = steps[i];
+                int y = top + row * rowHeight;
+                DrawCheck(g, left, y, rowHeight, scale);
+                TextRenderer.DrawText(g, parts[0], textFont, new Rectangle(textLeft, y, right - textLeft - timeWidth, rowHeight), mutedColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                double milliseconds;
+                if (parts.Length >= 3 && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out milliseconds))
+                {
+                    TextRenderer.DrawText(g, FormatSeconds(milliseconds), textFont, new Rectangle(right - timeWidth, y, timeWidth, rowHeight), mutedColor,
+                        TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                }
+                row++;
+            }
+            if (hasCurrent)
+            {
+                int y = top + row * rowHeight;
+                DrawSpinner(g, left, y, rowHeight, scale);
+                TextRenderer.DrawText(g, status, currentFont, new Rectangle(textLeft, y, right - textLeft - timeWidth, rowHeight), textColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                long started = owner.StatusStarted;
+                if (started > 0)
+                {
+                    double elapsed = (DateTime.UtcNow.Ticks - started) / 10000.0;
+                    TextRenderer.DrawText(g, FormatSeconds(elapsed), textFont, new Rectangle(right - timeWidth, y, timeWidth, rowHeight), textColor,
+                        TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
+
             // An indeterminate bar: a segment that slides along a thin track.
-            int barX = (int)(24 * scale);
-            int barY = height - (int)(30 * scale);
-            int barWidth = width - 2 * barX;
+            int barY = height - (int)(22 * scale);
+            int barWidth = right - left;
             int barHeight = Math.Max(2, (int)(3 * scale));
-            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, left, barY, barWidth, barHeight); }
             int segment = (int)(barWidth * 0.3);
-            int x = barX - segment + (position % (barWidth + segment));
-            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            int x = left - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(left, barY, barWidth, barHeight));
             using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
             g.ResetClip();
+        }
+
+        private void DrawCheck(Graphics g, int x, int y, int rowHeight, float scale)
+        {
+            float middle = y + rowHeight / 2F;
+            using (Pen pen = new Pen(accentColor, Math.Max(1.5F, 2F * scale)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + 2 * scale, middle),
+                    new PointF(x + 6 * scale, middle + 4 * scale),
+                    new PointF(x + 13 * scale, middle - 4 * scale) });
+            }
+        }
+
+        private void DrawSpinner(Graphics g, int x, int y, int rowHeight, float scale)
+        {
+            float size = 12 * scale;
+            RectangleF box = new RectangleF(x + 1 * scale, y + (rowHeight - size) / 2F, size, size);
+            float thickness = Math.Max(1.5F, 2F * scale);
+            using (Pen track = new Pen(trackColor, thickness)) { g.DrawEllipse(track, box); }
+            using (Pen arc = new Pen(accentColor, thickness))
+            {
+                arc.StartCap = LineCap.Round;
+                arc.EndCap = LineCap.Round;
+                g.DrawArc(arc, box, (position * 2) % 360, 100);
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -9215,6 +9409,7 @@ public sealed class ShareManagerSplash
                 timer.Dispose();
                 titleFont.Dispose();
                 textFont.Dispose();
+                currentFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -9225,11 +9420,10 @@ public sealed class ShareManagerSplash
 
 function Start-StartupSplash {
     <# .SYNOPSIS
-        Shows a small "Share Manager - Starting" window while the GUI loads, so slower PCs show
-        something at once. It runs on its own thread and keeps animating while this one works.
-        Complete-StartupSplash closes it. Where Add-Type is not allowed there is no startup window.
+        Shows the startup window while the window loads: each step (Write-StartupStep) as it
+        happens, with its time. Complete-StartupSplash closes it. Where Add-Type is not allowed
+        there is no startup window; the script works the same.
     #>
-    param([string]$Status = 'Starting...')
     if ($script:StartupSplash) { return }
     # Compiling the window takes a moment; another thread does it, so this one keeps loading.
     $starter = {
@@ -9237,9 +9431,9 @@ function Start-StartupSplash {
         if (-not ('ShareManagerSplash' -as [type])) {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
             $references = if ($PSVersionTable.PSEdition -eq 'Core') {
-                # The Windows Forms of PowerShell 7 spans several files; take them from PowerShell's own folder.
+                # The Windows Forms of PowerShell 7 spans several files; take them from its own folder.
                 @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
-                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections', 'System.Collections.NonGeneric')
             } else {
                 @('System.Windows.Forms', 'System.Drawing')
             }
@@ -9253,29 +9447,135 @@ function Start-StartupSplash {
             $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
             $accent = [int]((($abgr -band 255) -shl 16) -bor ((($abgr -shr 8) -band 255) -shl 8) -bor (($abgr -shr 16) -band 255))
         } catch { $accent = 0x0067C0 }
-        $window = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
+        $splash = New-Object ShareManagerSplash -ArgumentList $sync, $dark, $accent
         if (-not $sync.Close) {
-            $window.Start()
-            $sync.Window = $window
+            $splash.Start()
+            $sync.Window = $splash
         }
     }
     try {
-        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
+        $sync = [hashtable]::Synchronized(@{ Status = ''; StatusStarted = [long]0; Steps = [string[]]@(); Version = [string]$version; Close = $false; Window = $null })
         $runspace = [runspacefactory]::CreateRunspace()
         $runspace.Open()
         $shell = [powershell]::Create()
         $shell.Runspace = $runspace
         [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
         $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
+        Publish-StartupSteps
     } catch {
         Write-ActionLog -Message "Startup window unavailable: $_" -Level DEBUG -Category 'Startup'
         $script:StartupSplash = $null
     }
 }
 
-function Set-StartupSplashStatus {
-    param([string]$Status)
-    if ($script:StartupSplash) { $script:StartupSplash.Sync.Status = $Status }
+function Get-StartupStatusPath {
+    <# .SYNOPSIS
+        The file in which a process started by another one reports its startup steps, named after
+        the startup signal. $null for any other name: it comes from an environment variable.
+    #>
+    param([string]$SignalName)
+    if ($SignalName -notmatch '^Local\\(ShareManagerStartup_[0-9a-f]{32})$') { return $null }
+    return (Join-Path ([System.IO.Path]::GetTempPath()) ($Matches[1] + '.status'))
+}
+
+function Write-StartupStep {
+    <#
+    .SYNOPSIS
+        Starts a startup step. The startup window shows it with a spinner and its time so far, and
+        the steps before it with a check mark and the time each took; the log records each time.
+        A process started by another one writes its steps to a file whose startup window shows them.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Text)
+    $now = [DateTime]::UtcNow.Ticks
+    Complete-StartupStep -Now $now
+    $script:StartupCurrentStep = @{ Text = $Text; Started = $now }
+    if (-not $script:StartupFirstTicks) { $script:StartupFirstTicks = $now }
+    Publish-StartupSteps
+}
+
+function Complete-StartupStep {
+    <# .SYNOPSIS
+        Ends the current startup step and logs its time.
+    #>
+    param([long]$Now = [DateTime]::UtcNow.Ticks)
+    $current = $script:StartupCurrentStep
+    if (-not $current) { return }
+    $script:StartupCurrentStep = $null
+    $milliseconds = [long][Math]::Max(0, ($Now - $current.Started) / 10000)
+    if (-not $script:StartupDoneSteps) { $script:StartupDoneSteps = New-Object System.Collections.Generic.List[string] }
+    $script:StartupDoneSteps.Add(('{0}{1}{2}{1}{3}' -f $current.Text, "`t", $current.Started, $milliseconds))
+    Write-ActionLog -Message "Startup: $($current.Text) ($milliseconds ms)" -Level DEBUG -Category 'Startup'
+}
+
+function Get-StartupStepLines {
+    <# .SYNOPSIS
+        The startup steps as lines: those done as text, start (UTC ticks) and milliseconds, the
+        current one as text and start, all separated by tabs.
+    #>
+    $lines = @()
+    if ($script:StartupDoneSteps) { $lines += $script:StartupDoneSteps.ToArray() }
+    if ($script:StartupCurrentStep) { $lines += ('{0}{1}{2}' -f $script:StartupCurrentStep.Text, "`t", $script:StartupCurrentStep.Started) }
+    return [string[]]$lines
+}
+
+function ConvertFrom-StartupStepLines {
+    <# .SYNOPSIS
+        Reads lines of Get-StartupStepLines: Done (lines of the steps done) and Current (Text and
+        Started), or $null without steps. Pure function.
+    #>
+    param([string[]]$Lines = @())
+    $done = @()
+    $current = $null
+    foreach ($line in $Lines) {
+        $parts = ([string]$line).Split("`t")
+        $started = [long]0
+        if ($parts.Count -lt 2 -or -not $parts[0] -or -not [long]::TryParse($parts[1], [ref]$started)) { continue }
+        if ($parts.Count -ge 3) { $done += [string]$line } else { $current = @{ Text = $parts[0]; Started = $started } }
+    }
+    if (-not $done.Count -and -not $current) { return $null }
+    return @{ Done = [string[]]$done; Current = $current }
+}
+
+function Publish-StartupSteps {
+    <# .SYNOPSIS
+        Shows the startup steps in this process's startup window, and writes them to the status
+        file when another process started this one.
+    #>
+    param([string[]]$ExtraDone = @(), $Current = $script:StartupCurrentStep)
+    if ($script:StartupSplash) {
+        $sync = $script:StartupSplash.Sync
+        $own = @(Get-StartupStepLines | Where-Object { ([string]$_).Split("`t").Count -ge 3 })
+        $sync.Steps = [string[]]@($own + $ExtraDone)
+        if ($Current) { $sync.StatusStarted = [long]$Current.Started; $sync.Status = [string]$Current.Text }
+        else { $sync.Status = '' }
+    }
+    $path = Get-StartupStatusPath -SignalName $script:StartupSignalName
+    if ($path) {
+        try { [System.IO.File]::WriteAllLines($path, (Get-StartupStepLines)) }
+        catch { Write-ActionLog -Message "Startup status not written: $_" -Level DEBUG -Category 'Startup' }
+    }
+}
+
+function Show-StartupChildSteps {
+    <#
+    .SYNOPSIS
+        Shows the steps of the process this one started (from its status file) after this
+        process's own. This process's current step, starting it, ends when that one's first step
+        begins. Returns $true when there were steps.
+    #>
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $lines = @()
+    try { $lines = [System.IO.File]::ReadAllLines($Path) } catch { return $false }
+    $child = ConvertFrom-StartupStepLines -Lines $lines
+    if (-not $child) { return $false }
+    if ($script:StartupCurrentStep) {
+        $firstLine = if ($child.Done.Count) { $child.Done[0] } else { $null }
+        $firstStart = if ($firstLine) { [long]($firstLine.Split("`t")[1]) } else { [long]$child.Current.Started }
+        Complete-StartupStep -Now ([Math]::Max($firstStart, $script:StartupCurrentStep.Started))
+    }
+    Publish-StartupSteps -ExtraDone $child.Done -Current $child.Current
+    return $true
 }
 
 function Stop-StartupSplash {
@@ -9302,38 +9602,51 @@ function Stop-StartupSplash {
         Write-ActionLog -Message "Startup window cleanup failed: $_" -Level DEBUG -Category 'Startup'
     }
 }
+
 function Complete-StartupSplash {
     <# .SYNOPSIS
         The GUI is ready: closes this process's startup window, and tells the process that started
         this one (when it moved to another PowerShell) to close its startup window too.
     #>
+    Complete-StartupStep
+    if ($script:StartupFirstTicks) {
+        $total = [long](([DateTime]::UtcNow.Ticks - $script:StartupFirstTicks) / 10000)
+        Write-ActionLog -Message "Startup finished in $total ms" -Level DEBUG -Category 'Startup'
+        $script:StartupFirstTicks = $null
+    }
     Stop-StartupSplash
     if ($script:StartupSignalName) {
+        $name = $script:StartupSignalName
+        $script:StartupSignalName = $null
         try {
-            $signal = [System.Threading.EventWaitHandle]::OpenExisting($script:StartupSignalName)
+            $signal = [System.Threading.EventWaitHandle]::OpenExisting($name)
             [void]$signal.Set()
             $signal.Dispose()
         } catch {
             Write-ActionLog -Message "Startup signal unavailable: $_" -Level DEBUG -Category 'Startup'
         }
-        $script:StartupSignalName = $null
+        # The process that shows the steps deletes the file too; this covers one that stopped waiting.
+        $statusPath = Get-StartupStatusPath -SignalName $name
+        if ($statusPath) { Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue }
     }
 }
 
 function Wait-StartupHandoff {
     <# .SYNOPSIS
         After moving the GUI to another process, keeps the startup window until that process is
-        ready, ends, or the timeout passes.
+        ready, ends, or the timeout passes. Meanwhile the window shows the steps of that process too.
     #>
-    param([Parameter(Mandatory = $true)][System.Threading.EventWaitHandle]$Ready, [int]$TimeoutSeconds = 30)
-    if (-not $script:StartupSplash) { Start-StartupSplash -Status 'Opening Share Manager...' }
-    else { Set-StartupSplashStatus -Status 'Opening Share Manager...' }
+    param([Parameter(Mandatory = $true)][System.Threading.EventWaitHandle]$Ready, [string]$StatusPath, [int]$TimeoutSeconds = 30)
+    if (-not $script:StartupSplash) { Start-StartupSplash }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
-        if ($Ready.WaitOne(200)) { break }
+        if ($Ready.WaitOne(100)) { break }
         if ($script:LastStartedProcess -and $script:LastStartedProcess.HasExited) { break }
+        if ($StatusPath) { [void](Show-StartupChildSteps -Path $StatusPath) }
     }
+    Complete-StartupStep
     Stop-StartupSplash
+    if ($StatusPath) { Remove-Item -LiteralPath $StatusPath -Force -ErrorAction SilentlyContinue }
 }
 
 function Show-AddShareDialog {
@@ -10810,6 +11123,21 @@ function Show-PreferencesDialog {
 # script loaded as a library. The GUI thread keeps processing input and painting while it waits,
 # and prompts stay on the GUI thread. Without a runner (tests, CLI) the same work runs inline.
 
+function New-GuiRunnerInstance {
+    <# .SYNOPSIS
+        A runspace that starts loading this script's functions. Returns at once; Invoke-GuiRunner
+        waits for the loader the first time it uses the runner. Throws when no runspace can be made.
+    #>
+    $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
+    $runspace = [runspacefactory]::CreateRunspace($sessionState)
+    $runspace.Open()
+    $loader = [PowerShell]::Create()
+    $loader.Runspace = $runspace
+    [void]$loader.AddScript('param($Path) $ShareManagerLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
+    return @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false; Stopped = $false }
+}
+
 function Start-GuiRunner {
     <# .SYNOPSIS
         Starts loading the background runner. Returns at once; the first Invoke-GuiRunner waits for it.
@@ -10817,30 +11145,81 @@ function Start-GuiRunner {
     if ($script:GuiRunnerMode -eq 'Inline' -or $script:GuiRunner) { return }
     if (-not $script:ApplicationPath -or -not (Test-Path -LiteralPath $script:ApplicationPath)) { return }
     try {
-        $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-        try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
-        $runspace = [runspacefactory]::CreateRunspace($sessionState)
-        $runspace.Open()
-        $loader = [PowerShell]::Create()
-        $loader.Runspace = $runspace
-        [void]$loader.AddScript('param($Path) $ShareManagerLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
-        $script:GuiRunner = @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false }
+        $script:GuiRunner = New-GuiRunnerInstance
     } catch {
         Write-ActionLog -Message "Background runner unavailable; GUI work runs inline: $_" -Level WARN -Category 'GUI'
         $script:GuiRunner = $null
     }
 }
 
-function Stop-GuiRunner {
-    $runner = $script:GuiRunner
-    $script:GuiRunner = $null
-    if (-not $runner) { return }
+function Close-GuiRunnerInstance {
+    <# .SYNOPSIS
+        Disposes one runner, and takes a spare out of the spares.
+    #>
+    param($Runner)
+    if (-not $Runner) { return }
+    $Runner.Stopped = $true
+    if ($script:GuiRunnerSpares) { $script:GuiRunnerSpares = [object[]]@($script:GuiRunnerSpares | Where-Object { $_ -ne $Runner }) }
     try {
-        if ($runner.Loader) { $runner.Loader.Dispose() }
-        $runner.Runspace.Dispose()
+        if ($Runner.Loader) { $Runner.Loader.Dispose() }
+        $Runner.Runspace.Dispose()
     } catch {
         Write-ActionLog -Message "Background runner cleanup failed: $_" -Level DEBUG -Category 'GUI'
     }
+}
+
+function Get-GuiFreeRunner {
+    <# .SYNOPSIS
+        The runner for new work: the main one, or a spare when the main one is busy. $null when none
+        can be made; the work then runs inline.
+    #>
+    $runner = $script:GuiRunner
+    if (-not $runner -or -not $runner.InUse) { return $runner }
+    # Every request comes from the window's thread, so a runner in use belongs to an outer request
+    # that can only finish after this one returns: waiting for it would never end.
+    foreach ($spare in @($script:GuiRunnerSpares)) { if ($spare -and -not $spare.InUse -and -not $spare.Stopped) { return $spare } }
+    try {
+        $spare = New-GuiRunnerInstance
+        $script:GuiRunnerSpares = [object[]]@(@($script:GuiRunnerSpares | Where-Object { $_ }) + $spare)
+        Write-ActionLog -Message 'Background runner busy; another one is loaded' -Level DEBUG -Category 'GUI'
+        return $spare
+    } catch {
+        Write-ActionLog -Message "No spare background runner: $_" -Level DEBUG -Category 'GUI'
+        return $null
+    }
+}
+
+function Stop-GuiRunner {
+    foreach ($spare in @($script:GuiRunnerSpares)) { Close-GuiRunnerInstance -Runner $spare }
+    $script:GuiRunnerSpares = $null
+    $runner = $script:GuiRunner
+    $script:GuiRunner = $null
+    Close-GuiRunnerInstance -Runner $runner
+}
+
+function Wait-GuiRunnerReady {
+    <# .SYNOPSIS
+        Waits until a runner has loaded the script. Returns $false when it cannot be used.
+    #>
+    param([Parameter(Mandatory = $true)]$Runner)
+    if (-not $Runner.Ready) {
+        Wait-GuiAsyncResult -AsyncResult $Runner.Pending
+        # Another request that waited on the same load may have finished or stopped it meanwhile.
+        if (-not $Runner.Ready -and -not $Runner.Stopped) {
+            try {
+                [void]$Runner.Loader.EndInvoke($Runner.Pending)
+                if ($Runner.Loader.HadErrors -and $Runner.Loader.Streams.Error.Count) { throw $Runner.Loader.Streams.Error[0] }
+                $Runner.Ready = $true
+                $Runner.Loader.Dispose()
+                $Runner.Loader = $null
+                Write-ActionLog -Message 'Background runner ready' -Level DEBUG -Category 'GUI'
+            } catch {
+                Write-ActionLog -Message "Background runner failed to load; GUI work runs inline: $_" -Level WARN -Category 'GUI'
+                if ($Runner -eq $script:GuiRunner) { Stop-GuiRunner } else { Close-GuiRunnerInstance -Runner $Runner }
+            }
+        }
+    }
+    return ($Runner.Ready -and -not $Runner.Stopped)
 }
 
 function Wait-GuiAsyncResult {
@@ -10877,34 +11256,21 @@ function Invoke-GuiRunner {
         sees what it is given in -ArgumentList. Terminating errors propagate to the caller.
     #>
     param([Parameter(Mandatory = $true)][scriptblock]$ScriptBlock, [object[]]$ArgumentList = @())
-    $runner = $script:GuiRunner
-    if (-not $runner -or $script:GuiRunnerMode -eq 'Inline') { return (& $ScriptBlock @ArgumentList) }
+    $runner = if ($script:GuiRunnerMode -eq 'Inline') { $null } else { Get-GuiFreeRunner }
+    if (-not $runner) { return (& $ScriptBlock @ArgumentList) }
 
     $script:GuiRunnerDepth = [int]$script:GuiRunnerDepth + 1
     Update-GuiBusyState
     $worker = $null
     $claimed = $false
     try {
-        if (-not $runner.Ready) {
-            Wait-GuiAsyncResult -AsyncResult $runner.Pending
-            # Another request that waited on the load may have finished it meanwhile.
-            if (-not $script:GuiRunner) { return (& $ScriptBlock @ArgumentList) }
-            if (-not $runner.Ready) { try {
-                [void]$runner.Loader.EndInvoke($runner.Pending)
-                if ($runner.Loader.HadErrors -and $runner.Loader.Streams.Error.Count) { throw $runner.Loader.Streams.Error[0] }
-                $runner.Ready = $true
-                $runner.Loader.Dispose()
-                $runner.Loader = $null
-                Write-ActionLog -Message 'Background runner ready' -Level DEBUG -Category 'GUI'
-            } catch {
-                Write-ActionLog -Message "Background runner failed to load; GUI work runs inline: $_" -Level WARN -Category 'GUI'
-                Stop-GuiRunner
-                return (& $ScriptBlock @ArgumentList)
-            } }
+        # A runner runs one pipeline at a time. While this request waits for one to load, another
+        # request can take it; then this one needs the next free runner.
+        while ($true) {
+            if (-not $runner -or -not (Wait-GuiRunnerReady -Runner $runner)) { return (& $ScriptBlock @ArgumentList) }
+            if (-not $runner.InUse) { break }
+            $runner = Get-GuiFreeRunner
         }
-        # One pipeline at a time: a request made while another runs waits its turn.
-        # (RunspaceAvailability is not reliable for this, so the runner tracks its own use.)
-        while ($runner.InUse) { Wait-GuiAsyncResult -AsyncResult ([System.Threading.Tasks.Task]::Delay(30)) }
         $runner.InUse = $true
         $claimed = $true
         $worker = [PowerShell]::Create()
@@ -11438,10 +11804,62 @@ function Get-GuiSelectionActions {
         Count = $rows.Count
         CanConnect = @($enabled | Where-Object { -not $_.IsConnected }).Count -gt 0
         CanDisconnect = @($enabled | Where-Object { $_.IsConnected }).Count -gt 0
+        # One connected drive at a time, so a large selection does not open a pile of windows.
+        CanOpen = $rows.Count -eq 1 -and [bool]$rows[0].IsConnected
         # Disable when every selected share is enabled, otherwise enable the rest.
         Enable = $rows.Count -gt 0 -and $enabled.Count -lt $rows.Count
         # Remove from favorites when every selected share is one, otherwise add the rest.
         Favorite = @($rows | Where-Object { -not $_.IsFavorite }).Count -gt 0
+    }
+}
+
+function Invoke-GuiOpenShare {
+    <# .SYNOPSIS
+        Opens the drive of a connected share in Explorer.
+    #>
+    param([Parameter(Mandatory = $true)][string]$ShareId, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $target = Get-GuiShareTarget -ShareId $ShareId -OnStatus $OnStatus
+    if (-not $target) { return }
+    if (-not (Test-GuiShareConnection -DriveLetter $target.Share.DriveLetter)) {
+        & $OnStatus "Connect $($target.Name) first, then open it." 4000
+        return
+    }
+    try {
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "$($target.Share.DriveLetter):\" -ErrorAction Stop
+        & $OnStatus "Opened $($target.Share.DriveLetter): in Explorer" 2500
+    } catch {
+        Write-ActionLog -Message "Could not open Explorer: $_" -Level WARN -Category 'GUI'
+        & $OnStatus "Could not open Explorer for $($target.Name)" 4000
+    }
+}
+
+function Set-GuiClipboardText {
+    <# .SYNOPSIS
+        Copies text to the clipboard. Another app can hold the clipboard for a moment, so it retries,
+        and returns $false instead of throwing.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Text)
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        [System.Windows.Forms.Clipboard]::SetDataObject($Text, $true, 10, 100)
+        return $true
+    } catch {
+        Write-ActionLog -Message "Copy to the clipboard failed: $_" -Level DEBUG -Category 'GUI'
+        return $false
+    }
+}
+
+function Copy-GuiSharePath {
+    <# .SYNOPSIS
+        Copies the network paths of the selected shares, one per line.
+    #>
+    param([string[]]$ShareIds, [Parameter(Mandatory = $true)][scriptblock]$OnStatus)
+    $paths = @(Get-GuiSelectedShares -ShareIds $ShareIds | ForEach-Object { [string]$_.SharePath } | Where-Object { $_ })
+    if ($paths.Count -eq 0) { return }
+    if (Set-GuiClipboardText -Text ($paths -join "`r`n")) {
+        & $OnStatus $(if ($paths.Count -eq 1) { 'Path copied' } else { "$($paths.Count) paths copied" }) 2500
+    } else {
+        & $OnStatus 'The clipboard is in use by another app. Try again.' 4000
     }
 }
 
@@ -11696,7 +12114,7 @@ function Show-FluentShortcuts {
     $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $groups = [ordered]@{
         'Navigation and filters' = @(@('Ctrl+N', 'Add a share'), @('Ctrl+F', 'Search'), @('Esc', 'Clear search'), @('F5 or Ctrl+R', 'Refresh'), @('Ctrl+Shift+F', 'Reset filters'))
-        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
+        'Shares' = @(@('Enter or double-click', 'Connect or disconnect'), @('Ctrl+O', 'Open in Explorer'), @('Ctrl+C', 'Copy path'), @('Ctrl+A', 'Select all'), @('Ctrl+Shift+A', 'Connect all'), @('Ctrl+D', 'Disconnect all'), @('Delete', 'Delete selected shares'))
         'Other' = @(@('Ctrl+Shift+K', 'Credential Center'), @('Ctrl+L', 'Switch to CLI'), @('F1', 'Keyboard shortcuts'))
     }
     $groupPanel = $window.FindName('Groups')
@@ -11785,6 +12203,7 @@ function Show-FluentGUI {
         Shows the Fluent main window. Returns $false, before showing anything, if it cannot be built.
     #>
     Write-ActionLog -Message "Entering GUI mode (Fluent)" -Level INFO -Category 'Startup'
+    Write-StartupStep -Text 'Building the window'
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -11916,6 +12335,13 @@ function Show-FluentGUI {
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8CD;"/></MenuItem.Icon>
               </MenuItem>
               <Separator/>
+              <MenuItem x:Name="CtxOpen" Header="Open in Explorer" InputGestureText="Ctrl+O">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE838;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="CtxCopyPath" Header="Copy path" InputGestureText="Ctrl+C">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
+              </MenuItem>
+              <Separator/>
               <MenuItem x:Name="CtxEdit" Header="Edit...">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE70F;"/></MenuItem.Icon>
               </MenuItem>
@@ -12033,7 +12459,7 @@ function Show-FluentGUI {
         $ui = @{}
         foreach ($name in @('SummaryText', 'CategoryBox', 'SearchBox', 'SearchPlaceholder', 'FavoritesToggle', 'AddButton',
                 'ConnectAllButton', 'DisconnectAllButton', 'RefreshButton', 'CredentialsButton', 'MoreButton', 'ShareList',
-                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
+                'ShareMenu', 'CtxConnect', 'CtxDisconnect', 'CtxOpen', 'CtxCopyPath', 'CtxEdit', 'CtxToggleEnabled', 'CtxToggleEnabledIcon', 'CtxFavorite',
                 'CtxFavoriteIcon', 'CtxDelete', 'PathColumn', 'EmptyState', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody', 'EmptyAction',
                 'BusyBar', 'StatusText', 'VersionText', 'MoreCredentialCenter', 'MoreCredentialBackups', 'MoreExportCredentials',
                 'MoreImportMerge', 'MoreImportReplace', 'MorePreferences', 'MoreBackup', 'MoreLogText', 'MoreLogEvents',
@@ -12241,6 +12667,11 @@ function Show-FluentGUI {
             if ($ids.Count -eq 0) { return }
             Invoke-FluentCommand { Invoke-GuiToggleSelectedConnections -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         }
+        function Invoke-FluentOpenShare {
+            $ids = @(Get-FluentSelectedIds)
+            if ($ids.Count -ne 1) { return }
+            Invoke-FluentCommand { Invoke-GuiOpenShare -ShareId $ids[0] -OnStatus $guiStatus }
+        }
         function Invoke-FluentDelete {
             Invoke-FluentCommand { if (Invoke-GuiRemoveShares -ShareIds (Get-FluentSelectedIds)) { Update-FluentShareList -Cached } }
         }
@@ -12304,6 +12735,9 @@ function Show-FluentGUI {
             $ui.CtxDelete.IsEnabled = $actions.Count -gt 0 -and -not $busy
             $ui.CtxConnect.IsEnabled = $actions.CanConnect -and -not $busy
             $ui.CtxDisconnect.IsEnabled = $actions.CanDisconnect -and -not $busy
+            $ui.CtxOpen.IsEnabled = $actions.CanOpen -and -not $busy
+            $ui.CtxCopyPath.IsEnabled = $actions.Count -gt 0
+            $ui.CtxCopyPath.Header = if ($many) { "Copy $($actions.Count) paths" } else { 'Copy path' }
             $suffix = if ($many) { " $($actions.Count) shares" } else { '' }
             $ui.CtxConnect.Header = "Connect$suffix"
             $ui.CtxDisconnect.Header = "Disconnect$suffix"
@@ -12323,6 +12757,8 @@ function Show-FluentGUI {
             if ($ids.Count -eq 0) { return }
             Invoke-FluentCommand { Invoke-GuiDisconnectSelectedShares -ShareIds $ids -OnStatus $guiStatus -OnBusy $guiBusy; Update-FluentShareList }
         })
+        $ui.CtxOpen.Add_Click({ Invoke-FluentOpenShare })
+        $ui.CtxCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (Get-FluentSelectedIds) -OnStatus $guiStatus })
         $ui.CtxEdit.Add_Click({ Invoke-FluentEdit })
         $ui.CtxToggleEnabled.Add_Click({
             $ids = @(Get-FluentSelectedIds)
@@ -12452,6 +12888,11 @@ function Show-FluentGUI {
                 'D' { if ($ctrl) { $ui.DisconnectAllButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))) } else { $handled = $false } }
                 'K' { if ($ctrl -and $shift) { Invoke-FluentCommand { Show-CredentialsDialog -StartPage Credentials } } else { $handled = $false } }
                 'L' { if ($ctrl) { Invoke-FluentSwitchToCli } else { $handled = $false } }
+                'O' { if ($ctrl -and -not $shift) { Invoke-FluentOpenShare } else { $handled = $false } }
+                'C' {
+                    if ($ctrl -and -not $shift -and -not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Copy-GuiSharePath -ShareIds (Get-FluentSelectedIds) -OnStatus $guiStatus }
+                    else { $handled = $false }
+                }
                 'F1' { Show-FluentShortcuts }
                 'Delete' { if (-not $inText -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentDelete } else { $handled = $false } }
                 'Return' { if (-not $inText -and $ui.ShareList.IsKeyboardFocusWithin -and $ui.ShareList.SelectedItems.Count -gt 0) { Invoke-FluentToggleConnection } else { $handled = $false } }
@@ -12514,6 +12955,7 @@ function Show-FluentGUI {
             if ($hint) { Show-FluentStatus -Message $hint -DurationMs 8000 }
         })
 
+        Write-StartupStep -Text 'Loading your shares'
         Update-FluentShareList -Cached
     } catch {
         Write-ActionLog -Message "Fluent interface could not be built: $_" -Level WARN -Category 'GUI'
@@ -12523,6 +12965,7 @@ function Show-FluentGUI {
     }
 
     Start-GuiRunner
+    Write-StartupStep -Text 'Drawing the window'
     Hide-ConsoleWindow
     try {
         [void]$window.ShowDialog()
@@ -13716,6 +14159,7 @@ function Show-FluentProgress {
 
 function Show-GUI {
     Write-ActionLog -Message "Entering GUI mode" -Level INFO -Category 'Startup'
+    Write-StartupStep -Text 'Building the window'
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -14008,6 +14452,25 @@ public class ListViewItemComparer : IComparer {
     
     [void]$contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     
+    $openSelectedShare = {
+        $ids = & $getSelectedIds
+        if ($ids.Count -ne 1) { return }
+        Invoke-WinFormsCommand { Invoke-GuiOpenShare -ShareId $ids[0] -OnStatus $guiStatus }
+    }
+    $menuOpen = New-Object System.Windows.Forms.ToolStripMenuItem
+    $menuOpen.Text = "Open in Explorer"
+    $menuOpen.ShortcutKeyDisplayString = 'Ctrl+O'
+    $menuOpen.Add_Click({ & $openSelectedShare })
+    [void]$contextMenu.Items.Add($menuOpen)
+
+    $menuCopyPath = New-Object System.Windows.Forms.ToolStripMenuItem
+    $menuCopyPath.Text = "Copy Path"
+    $menuCopyPath.ShortcutKeyDisplayString = 'Ctrl+C'
+    $menuCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus })
+    [void]$contextMenu.Items.Add($menuCopyPath)
+
+    [void]$contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
     $menuEdit = New-Object System.Windows.Forms.ToolStripMenuItem
     $menuEdit.Text = "Edit..."
     $menuEdit.Add_Click({
@@ -14503,6 +14966,8 @@ public class ListViewItemComparer : IComparer {
         & $addShortcutRow 'Ctrl+A' 'Select all visible shares or active text' $groupSelection
         & $addShortcutRow 'Ctrl+Shift+A' 'Connect all enabled shares' $groupSelection
         & $addShortcutRow 'Ctrl+D' 'Disconnect all connected shares' $groupSelection
+        & $addShortcutRow 'Ctrl+O' 'Open the selected drive in Explorer' $groupSelection
+        & $addShortcutRow 'Ctrl+C' 'Copy the path of the selected share(s)' $groupSelection
         & $addShortcutRow 'Delete' 'Delete selected share(s)' $groupSelection
 
         & $addShortcutRow 'Ctrl+Shift+K' 'Open Credential Center' $groupCredentials
@@ -14582,6 +15047,18 @@ public class ListViewItemComparer : IComparer {
         $menuDisconnect.PerformClick()
     })
     $menuShares.DropDownItems.Add($miShareDisconnect) | Out-Null
+
+    $menuShares.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+    $miShareOpen = New-Object System.Windows.Forms.ToolStripMenuItem("&Open in Explorer")
+    $miShareOpen.ShortcutKeyDisplayString = 'Ctrl+O'
+    $miShareOpen.Add_Click({ & $openSelectedShare })
+    $menuShares.DropDownItems.Add($miShareOpen) | Out-Null
+
+    $miShareCopyPath = New-Object System.Windows.Forms.ToolStripMenuItem("Copy &Path")
+    $miShareCopyPath.ShortcutKeyDisplayString = 'Ctrl+C'
+    $miShareCopyPath.Add_Click({ Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus })
+    $menuShares.DropDownItems.Add($miShareCopyPath) | Out-Null
 
     $menuShares.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
@@ -14699,6 +15176,11 @@ public class ListViewItemComparer : IComparer {
         $miShareConnect.Enabled = $actions.CanConnect
         $menuDisconnect.Enabled = $actions.CanDisconnect
         $miShareDisconnect.Enabled = $actions.CanDisconnect
+        $menuOpen.Enabled = $actions.CanOpen
+        $miShareOpen.Enabled = $actions.CanOpen
+        $menuCopyPath.Enabled = $hasSelection
+        $miShareCopyPath.Enabled = $hasSelection
+        $menuCopyPath.Text = if ($actions.Count -gt 1) { "Copy $($actions.Count) Paths" } else { 'Copy Path' }
 
         $menuConnect.Text = "Connect$suffix"
         $menuDisconnect.Text = "Disconnect$suffix"
@@ -15043,6 +15525,18 @@ public class ListViewItemComparer : IComparer {
             $e.SuppressKeyPress = $true
             $e.Handled = $true
         }
+        # Ctrl+O: Open the selected drive in Explorer
+        elseif ($e.Control -and -not $e.Shift -and $e.KeyCode -eq 'O') {
+            & $openSelectedShare
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
+        # Ctrl+C in the list: Copy the path of the selected share(s)
+        elseif ($e.Control -and -not $e.Shift -and $e.KeyCode -eq 'C' -and $form.ActiveControl -eq $listView -and $listView.SelectedItems.Count -gt 0) {
+            Copy-GuiSharePath -ShareIds (& $getSelectedIds) -OnStatus $guiStatus
+            $e.SuppressKeyPress = $true
+            $e.Handled = $true
+        }
         # Ctrl+D: Disconnect All
         elseif ($e.Control -and $e.KeyCode -eq 'D') {
             $btnDisconnectAll.PerformClick()
@@ -15063,6 +15557,7 @@ public class ListViewItemComparer : IComparer {
     })
     
     # Initial population; connection states are checked once the window is shown.
+    Write-StartupStep -Text 'Loading your shares'
     $script:WinFormsConnectionStates = @{}
     Update-ShareList -Cached
 
@@ -15128,6 +15623,7 @@ public class ListViewItemComparer : IComparer {
     })
 
     Start-GuiRunner
+    Write-StartupStep -Text 'Drawing the window'
     try {
         Enable-GuiFormScaling -Form $form
         [void]$form.ShowDialog()

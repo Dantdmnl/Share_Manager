@@ -164,9 +164,14 @@ $script:PowerShell7InstalledThisSession = $false
 # Startup window while the GUI loads, and the signal from a parent process that shows it.
 $script:StartupSplash = $null
 $script:StartupSignalName = $null
+# Startup steps, shown in the startup window and timed in the log (see Write-StartupStep).
+$script:StartupCurrentStep = $null
+$script:StartupDoneSteps = $null
+$script:StartupFirstTicks = $null
 $script:LastStartedProcess = $null
 # Background runner for GUI network work (see Invoke-GuiRunner). 'Inline' runs work on the GUI thread.
 $script:GuiRunner = $null
+$script:GuiRunnerSpares = $null
 $script:GuiRunnerMode = 'Background'
 $script:GuiRunnerDepth = 0
 $script:GuiBusyChanged = $null

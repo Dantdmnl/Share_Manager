@@ -20,7 +20,9 @@ Find your problem below. If it is not listed, the [logs](#logs) usually say what
 | Wrong username or password | Change the password (edit the share, **Change password...**). Check the username format the server expects, such as `nas\anna`. Share Manager tries a wrong password only once, so repeated attempts do not lock the account. |
 | The server refused this account (locked out, disabled, password expired) | Sign in to the server or ask its administrator to unlock or renew the account, then connect again. |
 | Access denied | The username and password are right, but this account has no permission for the share. Ask the server's administrator. |
-| Server unreachable | Check that you are on the right network or VPN, and that `\\server` opens in Explorer. On a slow VPN, raise the [network timeouts](preferences.md#network-timeouts). |
+| The server name was not found | Check the spelling of the server in the path, and that you are on the right network or VPN. Try the server's IP address: if that works, the network cannot look up the name. |
+| The server does not answer | Check that the server is on, that you are on the right network or VPN, and that `\\server` opens in Explorer. On a slow VPN, raise the [network timeouts](preferences.md#network-timeouts). |
+| The server is on, but does not accept file sharing connections | Turn on file sharing (SMB) on the server or NAS, and allow TCP port 445 in its firewall and in any firewall or VPN between you and the server. |
 | Drive letter already in use | Turn on **Auto-unmap on letter change** to replace the existing mapping, or pick another letter. |
 | Multiple connections to a server with different usernames | Windows allows one username per server. Use the same username for all shares on that server, or use the server's IP address for one of them. |
 
